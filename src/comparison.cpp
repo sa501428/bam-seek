@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <map>
 #include <sstream>
 #include <tuple>
 
@@ -95,34 +94,87 @@ std::string evidence_item(const VariantEvidence& evidence, const bool force_zero
     return label + " (" + detail_text + ')';
 }
 
-std::string detected_paragraph(const std::string& bam, const std::vector<const VariantEvidence*>& variants) {
-    std::vector<std::string> labels;
-    labels.reserve(variants.size());
-    for (const auto* variant : variants) labels.push_back(evidence_item(*variant, false, true));
-    const bool plural = variants.size() > 1;
-    return "Targeted manual review of sequence reads from previous sample " + bam
-        + " from this patient shows that the " + natural_list(labels) + (plural
-            ? " variants reported in this sample were present at that time, but at VAFs below the validated threshold for calling variants and, therefore, were not reported at that time. Accordingly, their presence now represents an increase in relative abundance from the previous sample, but not de novo new mutations for this patient."
-            : " variant reported in this sample was present at that time, but at a VAF below the validated threshold for calling a variant and, therefore, was not reported at that time. Accordingly, its presence now represents an increase in relative abundance from the previous sample, but not a de novo new mutation for this patient.");
+bool retrospective_evidence_present(const VariantEvidence& evidence) {
+    // Preserve the established canned-comment rule: a non-zero independently
+    // grouped molecule is treated as prior evidence. Read counts remain visible
+    // in the accompanying evidence detail.
+    return evidence.molecule_counts_available && evidence.counts.alternate_molecules > 0;
 }
 
-std::string absent_paragraph(const std::string& bam, const std::vector<const VariantEvidence*>& variants) {
+struct RetrospectiveVariant {
+    VariantQuery query;
+    std::vector<const ComparativeEvidence*> observations;
+};
+
+RetrospectiveVariant& retrospective_group(
+    std::vector<RetrospectiveVariant>& groups, const ComparativeEvidence& observation) {
+    const auto found = std::find_if(groups.begin(), groups.end(), [&](const auto& group) {
+        return same_annotated_variant(group.query, observation.evidence.query);
+    });
+    if (found != groups.end()) return *found;
+    groups.push_back({observation.evidence.query, {}});
+    return groups.back();
+}
+
+std::string detected_variant_item(const RetrospectiveVariant& group) {
+    std::vector<std::string> observations;
+    for (const auto* item : group.observations) {
+        if (!retrospective_evidence_present(item->evidence)) continue;
+        observations.push_back(item->bam_name + ": " + evidence_item(item->evidence, false, true));
+    }
+    return observations.size() == 1 ? observations.front()
+                                    : annotated_name(group.query) + " [" + natural_list(observations) + ']';
+}
+
+std::string absent_variant_item(const RetrospectiveVariant& group) {
+    int reference_reads = 0;
+    int samples = 0;
+    for (const auto* item : group.observations) {
+        reference_reads += item->evidence.counts.reference_reads;
+        ++samples;
+    }
+    return annotated_name(group.query) + " (0 ALT reads across " + std::to_string(samples)
+        + (samples == 1 ? " historical sample; " : " historical samples; ")
+        + std::to_string(reference_reads) + " total REF reads)";
+}
+
+std::string detected_paragraph(const std::vector<RetrospectiveVariant>& variants) {
     std::vector<std::string> labels;
     labels.reserve(variants.size());
-    for (const auto* variant : variants) labels.push_back(evidence_item(*variant, true, false));
+    for (const auto& variant : variants) labels.push_back(detected_variant_item(variant));
     const bool plural = variants.size() > 1;
-    return "Targeted manual review of sequence reads from previous sample " + bam
-        + " from this patient shows that the " + natural_list(labels) + (plural
-            ? " variants reported in this sample were not present and, therefore, their presence in this sample represents new mutations for this patient."
-            : " variant reported in this sample was not present and, therefore, its presence in this sample represents a new mutation for this patient.");
+    return "Current variants with prior sub-threshold evidence — Targeted manual review of sequence reads from "
+        "previous samples from this patient shows that the " + natural_list(labels) + (plural
+            ? " variants reported in the current sample were present previously, but at VAFs below the validated threshold for calling variants and, therefore, were not reported at those times. Accordingly, their presence now represents an increase in relative abundance, but not de novo new mutations for this patient."
+            : " variant reported in the current sample was present previously, but at a VAF below the validated threshold for calling a variant and, therefore, was not reported at that time. Accordingly, its presence now represents an increase in relative abundance, but not a de novo new mutation for this patient.");
+}
+
+std::string absent_paragraph(const std::vector<RetrospectiveVariant>& variants) {
+    std::vector<std::string> labels;
+    labels.reserve(variants.size());
+    for (const auto& variant : variants) labels.push_back(absent_variant_item(variant));
+    const bool plural = variants.size() > 1;
+    return "Completely new variants — Targeted manual review of sequence reads from all previous samples from this "
+        "patient shows that the " + natural_list(labels) + (plural
+            ? " variants reported in the current sample were not present and, therefore, their presence in the current sample represents new mutations for this patient."
+            : " variant reported in the current sample was not present and, therefore, its presence in the current sample represents a new mutation for this patient.");
 }
 
 std::string lost_paragraph(const std::vector<const VariantEvidence*>& variants) {
     std::vector<std::string> labels;
+    std::vector<std::string> low_level_labels;
     labels.reserve(variants.size());
-    for (const auto* variant : variants) labels.push_back(evidence_item(*variant, false, true));
-    return "A detailed investigation in IGV does NOT identify the previously reported " + natural_list(labels)
+    for (const auto* variant : variants) {
+        labels.push_back(evidence_item(*variant, false, true));
+        if (retrospective_evidence_present(*variant)) low_level_labels.push_back(annotated_name(variant->query));
+    }
+    auto paragraph = "Historical variants not currently called — A detailed investigation in IGV does NOT identify the previously reported " + natural_list(labels)
         + (variants.size() > 1 ? " mutations" : " mutation") + " above the level of noise of the assay.";
+    if (!low_level_labels.empty()) {
+        paragraph += " Low-level evidence is present for " + natural_list(low_level_labels)
+            + ", but remains below the applicable calling/detection threshold.";
+    }
+    return paragraph;
 }
 
 }  // namespace
@@ -147,32 +199,29 @@ std::vector<ClassifiedVariant> classify_variants(
 }
 
 std::string comparison_narrative(const std::vector<ComparativeEvidence>& evidence) {
-    struct HistoricalBamEvidence {
-        std::vector<const VariantEvidence*> detected;
-        std::vector<const VariantEvidence*> absent;
-    };
-    std::map<std::string, HistoricalBamEvidence> historical_bams;
+    std::vector<RetrospectiveVariant> current_only;
     std::vector<const VariantEvidence*> lost_from_current;
     for (const auto& item : evidence) {
         if (item.variant_origin == VariantOrigin::both) continue;
         if (!item.bam_is_current && item.variant_origin == VariantOrigin::current) {
-            auto& group = historical_bams[item.bam_name];
-            if (item.evidence.molecule_counts_available && item.evidence.counts.alternate_molecules > 0) {
-                group.detected.push_back(&item.evidence);
-            } else {
-                group.absent.push_back(&item.evidence);
-            }
+            retrospective_group(current_only, item).observations.push_back(&item);
         } else if (item.bam_is_current && item.variant_origin == VariantOrigin::historical) {
             lost_from_current.push_back(&item.evidence);
         }
     }
 
     std::vector<std::string> paragraphs;
-    for (const auto& [bam, group] : historical_bams) {
-        if (!group.detected.empty()) paragraphs.push_back(detected_paragraph(bam, group.detected));
-        if (!group.absent.empty()) paragraphs.push_back(absent_paragraph(bam, group.absent));
-    }
     if (!lost_from_current.empty()) paragraphs.push_back(lost_paragraph(lost_from_current));
+    std::vector<RetrospectiveVariant> detected;
+    std::vector<RetrospectiveVariant> absent;
+    for (auto& group : current_only) {
+        const bool has_prior_evidence = std::any_of(group.observations.begin(), group.observations.end(), [](const auto* item) {
+            return retrospective_evidence_present(item->evidence);
+        });
+        (has_prior_evidence ? detected : absent).push_back(std::move(group));
+    }
+    if (!detected.empty()) paragraphs.push_back(detected_paragraph(detected));
+    if (!absent.empty()) paragraphs.push_back(absent_paragraph(absent));
 
     std::ostringstream joined;
     for (std::size_t index = 0; index < paragraphs.size(); ++index) {

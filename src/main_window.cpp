@@ -150,9 +150,14 @@ QString percent(const double fraction) {
 }
 
 QString variant_origin_label(const VariantOrigin origin) {
-    if (origin == VariantOrigin::current) return "Current";
-    if (origin == VariantOrigin::historical) return "Historical";
+    if (origin == VariantOrigin::current) return "Current only";
+    if (origin == VariantOrigin::historical) return "Historical only";
     return "Both";
+}
+
+bool evidence_present(const VariantEvidence& evidence) {
+    return evidence.counts.alternate_reads > 0
+        || (evidence.molecule_counts_available && evidence.counts.alternate_molecules > 0);
 }
 
 QString compact_resource_label(const QString& path, const QFont& font) {
@@ -211,6 +216,11 @@ QFrame#Card {
     border: 1px solid @BORDER@;
     border-radius: 14px;
 }
+QFrame#SampleCard {
+    background: @SAMPLE_CARD@;
+    border: 1px solid @BORDER@;
+    border-radius: 11px;
+}
 QFrame#SummaryPanel {
     background: @SUMMARY@;
     border: 1px solid @SUMMARY_BORDER@;
@@ -219,6 +229,7 @@ QFrame#SummaryPanel {
 QScrollArea { border: 0; background: @BG@; }
 QScrollArea > QWidget > QWidget { background: @BG@; }
 QLabel#SectionTitle { font-size: 16px; font-weight: 650; color: @TAB_SELECTED@; }
+QLabel#SampleName { font-size: 14px; font-weight: 650; color: @TAB_SELECTED@; }
 QLabel#MutedLabel { color: @MUTED@; }
 QLabel#Pill {
     color: @PILL_TEXT@;
@@ -235,6 +246,14 @@ QLabel#CurrentRole, QLabel#HistoricalRole {
 }
 QLabel#CurrentRole { color: @CURRENT_TEXT@; background: @CURRENT_BG@; border: 1px solid @CURRENT_BORDER@; }
 QLabel#HistoricalRole { color: @HISTORY_TEXT@; background: @HISTORY_BG@; border: 1px solid @HISTORY_BORDER@; }
+QLabel#CategoryCurrent, QLabel#CategoryHistorical, QLabel#CategoryBoth {
+    border-radius: 8px;
+    padding: 3px 9px;
+    font-weight: 650;
+}
+QLabel#CategoryCurrent { color: @CAT_CURRENT_TEXT@; background: @CAT_CURRENT_BG@; border: 1px solid @CAT_CURRENT_BORDER@; }
+QLabel#CategoryHistorical { color: @CAT_HISTORY_TEXT@; background: @CAT_HISTORY_BG@; border: 1px solid @CAT_HISTORY_BORDER@; }
+QLabel#CategoryBoth { color: @CAT_BOTH_TEXT@; background: @CAT_BOTH_BG@; border: 1px solid @CAT_BOTH_BORDER@; }
 QPlainTextEdit, QLineEdit, QComboBox, QListWidget, QTableWidget {
     background: @FIELD@;
     color: @TEXT@;
@@ -315,6 +334,7 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
     replace("@TAB_SELECTED@", "#f4f7fb", "#172033", dark);
     replace("@TAB_HOVER@", "#cfd7e6", "#344054", dark);
     replace("@CARD@", "#111824", "#ffffff", dark);
+    replace("@SAMPLE_CARD@", "#0d141f", "#fbfcfe", dark);
     replace("@BORDER@", "#222d3d", "#d9e0ea", dark);
     replace("@PILL_TEXT@", "#b9afff", "#5b48d6", dark);
     replace("@PILL_BG@", "#211d43", "#eeebff", dark);
@@ -325,6 +345,15 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
     replace("@HISTORY_TEXT@", "#8fddd2", "#087568", dark);
     replace("@HISTORY_BG@", "#102f31", "#e5f7f4", dark);
     replace("@HISTORY_BORDER@", "#245254", "#b9e4de", dark);
+    replace("@CAT_CURRENT_TEXT@", "#c9c2ff", "#563fd1", dark);
+    replace("@CAT_CURRENT_BG@", "#28224e", "#efedff", dark);
+    replace("@CAT_CURRENT_BORDER@", "#4a4084", "#d3ccff", dark);
+    replace("@CAT_HISTORY_TEXT@", "#ffd18a", "#9a5b05", dark);
+    replace("@CAT_HISTORY_BG@", "#392710", "#fff4db", dark);
+    replace("@CAT_HISTORY_BORDER@", "#6a4820", "#f1d59b", dark);
+    replace("@CAT_BOTH_TEXT@", "#88e1d4", "#087568", dark);
+    replace("@CAT_BOTH_BG@", "#102f31", "#e5f7f4", dark);
+    replace("@CAT_BOTH_BORDER@", "#245254", "#b9e4de", dark);
     replace("@FIELD@", "#0c121c", "#f8fafc", dark);
     replace("@FIELD_BORDER@", "#273244", "#ccd5e1", dark);
     replace("@SELECT@", "#5146a8", "#dcd8ff", dark);
@@ -484,31 +513,22 @@ MainWindow::MainWindow() {
     auto* results_layout = new QVBoxLayout(results_card);
     results_layout->setContentsMargins(14, 12, 14, 14);
     results_layout->setSpacing(8);
-    results_layout->addWidget(section_title("VAF results", results_card));
-    results_ = new QTableWidget(results_card);
-    results_->setColumnCount(13);
-    results_->setHorizontalHeaderLabels({"Sample", "BAM", "Variant set", "Variant", "ALT reads", "REF reads", "VAF",
-        "ALT mol.", "REF mol.", "Mol. VAF", "Other/N", "Ambig.", "F / R"});
-    const QStringList result_header_tips{"Current or historical sample", "BAM source", "Variant input set", "Variant",
-        "Alternate-supporting reads", "Reference-supporting reads", "Read variant allele frequency",
-        "Alternate-supporting molecules", "Reference-supporting molecules", "Molecule variant allele frequency",
-        "OTHER/N reads", "Ambiguous molecules", "ALT forward / reverse reads"};
-    for (int column = 0; column < result_header_tips.size(); ++column) {
-        results_->horizontalHeaderItem(column)->setToolTip(result_header_tips[column]);
-    }
-    results_->setAlternatingRowColors(true);
-    results_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    results_->setSelectionMode(QAbstractItemView::SingleSelection);
-    results_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    results_->setShowGrid(false);
-    results_->verticalHeader()->setVisible(false);
-    results_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    results_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-    results_->horizontalHeader()->resizeSection(1, 190);
-    results_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
-    results_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    results_->setMinimumHeight(100);
-    results_layout->addWidget(results_, 1);
+    auto* results_header = new QHBoxLayout();
+    results_header->addWidget(section_title("Variant lookback by sample", results_card));
+    results_header->addStretch(1);
+    results_header->addWidget(role_label("Current only", "CategoryCurrent", results_card));
+    results_header->addWidget(role_label("Historical only", "CategoryHistorical", results_card));
+    results_header->addWidget(role_label("Both", "CategoryBoth", results_card));
+    results_layout->addLayout(results_header);
+    results_layout->addWidget(muted_label(
+        "Current sample first, followed by each historical BAM. Category badges describe how each variant relates to the current and historical call sets.",
+        results_card));
+    sample_results_container_ = new QWidget(results_card);
+    sample_results_layout_ = new QVBoxLayout(sample_results_container_);
+    sample_results_layout_->setContentsMargins(0, 4, 0, 4);
+    sample_results_layout_->setSpacing(10);
+    sample_results_layout_->addWidget(muted_label("Run the analysis to review results by sample.", sample_results_container_));
+    results_layout->addWidget(sample_results_container_);
     phasing_title_ = section_title("Read-based phasing", results_card);
     phasing_title_->setVisible(false);
     results_layout->addWidget(phasing_title_);
@@ -796,22 +816,26 @@ void MainWindow::apply_theme() {
             item->setForeground(item->checkState() == Qt::Checked ? current_color : historical_color);
         }
     }
-    if (results_ != nullptr) {
+    if (!result_tables_.empty()) {
         const QColor accent(dark_mode_ ? "#b8adff" : "#5b48d6");
-        const QColor current_color(dark_mode_ ? "#c8c1ff" : "#5541c8");
-        const QColor historical_color(dark_mode_ ? "#8fddd2" : "#087568");
-        for (int row = 0; row < results_->rowCount(); ++row) {
-            if (results_->item(row, 0) != nullptr) {
-                results_->item(row, 0)->setForeground(results_->item(row, 0)->data(Qt::UserRole).toBool()
-                    ? current_color : historical_color);
+        const QColor current_color(dark_mode_ ? "#c9c2ff" : "#563fd1");
+        const QColor historical_color(dark_mode_ ? "#ffd18a" : "#9a5b05");
+        const QColor both_color(dark_mode_ ? "#88e1d4" : "#087568");
+        const QColor current_background(dark_mode_ ? "#28224e" : "#efedff");
+        const QColor historical_background(dark_mode_ ? "#392710" : "#fff4db");
+        const QColor both_background(dark_mode_ ? "#102f31" : "#e5f7f4");
+        for (auto* table : result_tables_) {
+            for (int row = 0; row < table->rowCount(); ++row) {
+                if (table->item(row, 0) != nullptr) {
+                    const auto origin = static_cast<VariantOrigin>(table->item(row, 0)->data(Qt::UserRole).toInt());
+                    table->item(row, 0)->setForeground(origin == VariantOrigin::current ? current_color
+                        : origin == VariantOrigin::historical ? historical_color : both_color);
+                    table->item(row, 0)->setBackground(origin == VariantOrigin::current ? current_background
+                        : origin == VariantOrigin::historical ? historical_background : both_background);
+                }
+                if (table->item(row, 5) != nullptr) table->item(row, 5)->setForeground(accent);
+                if (table->item(row, 8) != nullptr) table->item(row, 8)->setForeground(accent);
             }
-            if (results_->item(row, 2) != nullptr) {
-                const auto origin = static_cast<VariantOrigin>(results_->item(row, 2)->data(Qt::UserRole).toInt());
-                results_->item(row, 2)->setForeground(origin == VariantOrigin::current ? current_color
-                    : origin == VariantOrigin::historical ? historical_color : accent);
-            }
-            if (results_->item(row, 6) != nullptr) results_->item(row, 6)->setForeground(accent);
-            if (results_->item(row, 9) != nullptr) results_->item(row, 9)->setForeground(accent);
         }
     }
     if (phasing_results_ != nullptr) {
@@ -1122,7 +1146,15 @@ void MainWindow::clear_results() {
     result_variant_origins_.clear();
     phase_results_.clear();
     phase_result_bam_paths_.clear();
-    results_->setRowCount(0);
+    while (sample_results_layout_ != nullptr && sample_results_layout_->count() > 0) {
+        auto* item = sample_results_layout_->takeAt(0);
+        delete item->widget();
+        delete item;
+    }
+    result_tables_.clear();
+    if (sample_results_layout_ != nullptr) {
+        sample_results_layout_->addWidget(muted_label("Run the analysis to review results by sample.", sample_results_container_));
+    }
     phasing_results_->setRowCount(0);
     phasing_title_->setVisible(false);
     phasing_results_->setVisible(false);
@@ -1327,7 +1359,12 @@ void MainWindow::show_results() {
 }
 
 void MainWindow::render_results() {
-    results_->setRowCount(0);
+    while (sample_results_layout_->count() > 0) {
+        auto* item = sample_results_layout_->takeAt(0);
+        delete item->widget();
+        delete item;
+    }
+    result_tables_.clear();
     std::vector<std::size_t> order(last_batch_.results.size());
     for (std::size_t index = 0; index < order.size(); ++index) order[index] = index;
     std::sort(order.begin(), order.end(), [this](const std::size_t left, const std::size_t right) {
@@ -1345,6 +1382,15 @@ void MainWindow::render_results() {
 
     std::vector<ComparativeEvidence> narrative_evidence;
     narrative_evidence.reserve(last_batch_.results.size());
+    QString active_bam;
+    QTableWidget* active_table = nullptr;
+    const QStringList result_headers{"Classification", "Variant", "Evidence", "ALT reads", "REF reads", "VAF",
+        "ALT mol.", "REF mol.", "Mol. VAF", "Other/N", "Ambig.", "F / R"};
+    const QStringList result_header_tips{"Relationship to the current and historical call sets", "Variant",
+        "Whether any alternate read or molecule evidence was observed", "Alternate-supporting reads",
+        "Reference-supporting reads", "Read variant allele frequency", "Alternate-supporting molecules",
+        "Reference-supporting molecules", "Molecule variant allele frequency", "OTHER/N reads",
+        "Ambiguous molecules", "ALT forward / reverse reads"};
     for (const auto source_row : order) {
         const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[source_row]);
         if (evidence == nullptr) continue;
@@ -1352,11 +1398,50 @@ void MainWindow::render_results() {
         const auto& bam_path = result_bam_paths_[bam_index];
         const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
         const auto origin = result_variant_origins_[source_row];
-        const int row = results_->rowCount();
-        results_->insertRow(row);
+        if (active_table == nullptr || active_bam != bam_path) {
+            active_bam = bam_path;
+            auto* sample_card = new QFrame(sample_results_container_);
+            sample_card->setObjectName("SampleCard");
+            auto* sample_layout = new QVBoxLayout(sample_card);
+            sample_layout->setContentsMargins(12, 10, 12, 12);
+            sample_layout->setSpacing(8);
+            auto* sample_header = new QHBoxLayout();
+            auto* sample_name = new QLabel(resource_label(bam_path), sample_card);
+            sample_name->setObjectName("SampleName");
+            sample_name->setToolTip(sanitized_resource_uri(bam_path));
+            sample_header->addWidget(sample_name);
+            sample_header->addStretch(1);
+            sample_header->addWidget(role_label(current_bam ? "Current sample" : "Historical sample",
+                current_bam ? "CurrentRole" : "HistoricalRole", sample_card));
+            sample_layout->addLayout(sample_header);
+            auto* source = muted_label(sanitized_resource_uri(bam_path), sample_card);
+            source->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            sample_layout->addWidget(source);
+            active_table = new QTableWidget(sample_card);
+            active_table->setColumnCount(result_headers.size());
+            active_table->setHorizontalHeaderLabels(result_headers);
+            for (int column = 0; column < result_header_tips.size(); ++column) {
+                active_table->horizontalHeaderItem(column)->setToolTip(result_header_tips[column]);
+            }
+            active_table->setAlternatingRowColors(true);
+            active_table->setSelectionBehavior(QAbstractItemView::SelectRows);
+            active_table->setSelectionMode(QAbstractItemView::SingleSelection);
+            active_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+            active_table->setShowGrid(false);
+            active_table->verticalHeader()->setVisible(false);
+            active_table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+            active_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+            active_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            active_table->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            sample_layout->addWidget(active_table);
+            sample_results_layout_->addWidget(sample_card);
+            result_tables_.push_back(active_table);
+        }
+        const int row = active_table->rowCount();
+        active_table->insertRow(row);
         const auto& count = evidence->counts;
-        const QList<QString> values{current_bam ? "Current" : "Historical", compact_resource_label(bam_path, results_->font()),
-            variant_origin_label(origin), display_query(evidence->query),
+        const QList<QString> values{variant_origin_label(origin), display_query(evidence->query),
+            evidence_present(*evidence) ? "Present" : "Not detected",
             QString::number(count.alternate_reads), QString::number(count.reference_reads), percent(count.allele_fraction()),
             evidence->molecule_counts_available ? QString::number(count.alternate_molecules) : "N/A",
             evidence->molecule_counts_available ? QString::number(count.reference_molecules) : "N/A",
@@ -1374,14 +1459,18 @@ void MainWindow::render_results() {
             .arg(count.depth());
         for (int column = 0; column < values.size(); ++column) {
             auto* item = new QTableWidgetItem(values[column]);
-            item->setTextAlignment(column >= 4 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
-            if (column == 0) item->setData(Qt::UserRole, current_bam);
-            if (column == 1) item->setToolTip(sanitized_resource_uri(bam_path));
-            if (column == 2) item->setData(Qt::UserRole, static_cast<int>(origin));
-            if (column == 3 || (column >= 4 && column <= 10)) item->setToolTip(diagnostic);
-            results_->setItem(row, column, item);
+            item->setTextAlignment(column >= 2 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
+            if (column == 0) item->setData(Qt::UserRole, static_cast<int>(origin));
+            if (column == 1 || (column >= 2 && column <= 9)) item->setToolTip(diagnostic);
+            active_table->setItem(row, column, item);
         }
+        active_table->setMinimumHeight(90);
+        active_table->setMaximumHeight(390);
+        active_table->setFixedHeight(std::min(390, 42 + active_table->rowCount() * 34));
         narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam, origin, *evidence});
+    }
+    if (result_tables_.empty()) {
+        sample_results_layout_->addWidget(muted_label("No variant evidence rows were returned.", sample_results_container_));
     }
 
     phasing_results_->setRowCount(0);

@@ -22,6 +22,7 @@ class QPlainTextEdit;
 class QPushButton;
 class QTableWidget;
 class QTabWidget;
+class QVBoxLayout;
 
 namespace bamseek {
 
@@ -74,7 +75,9 @@ private:
     QPlainTextEdit* current_query_text_{};
     QPlainTextEdit* historical_query_text_{};
     QPlainTextEdit* summary_text_{};
-    QTableWidget* results_{};
+    QWidget* sample_results_container_{};
+    QVBoxLayout* sample_results_layout_{};
+    std::vector<QTableWidget*> result_tables_;
     QLabel* phasing_title_{};
     QTableWidget* phasing_results_{};
     QTabWidget* tabs_{};

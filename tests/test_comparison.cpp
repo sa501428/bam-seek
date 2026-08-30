@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <string_view>
 
 namespace {
 
@@ -24,6 +25,16 @@ bamseek::ComparativeEvidence evidence(const bamseek::VariantQuery& query, const 
     observed.counts = counts;
     observed.molecule_counts_available = true;
     return {bam, current_bam, origin, std::move(observed)};
+}
+
+std::size_t occurrences(const std::string& text, const std::string_view needle) {
+    std::size_t count = 0;
+    std::size_t offset = 0;
+    while ((offset = text.find(needle, offset)) != std::string::npos) {
+        ++count;
+        offset += needle.size();
+    }
+    return count;
 }
 
 }  // namespace
@@ -52,11 +63,14 @@ int main() {
         evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 120, 0),
     };
     const auto narrative = bamseek::comparison_narrative(results);
-    if (narrative.find("previous sample old-A.bam") == std::string::npos
-        || narrative.find("JAK2 c.1849G>T (p.V617F, 2/100 consensus reads, 1 molecule)") == std::string::npos
-        || narrative.find("NOTCH1 c.7330C>T (p.Q2444*, 0/75 consensus reads)") == std::string::npos
-        || narrative.find("previous sample old-B.bam") == std::string::npos
+    if (narrative.find("Historical variants not currently called —") == std::string::npos
+        || narrative.find("Current variants with prior sub-threshold evidence —") == std::string::npos
+        || narrative.find("old-A.bam: JAK2 c.1849G>T (p.V617F, 2/100 consensus reads, 1 molecule)") == std::string::npos
+        || narrative.find("Completely new variants —") == std::string::npos
+        || narrative.find("NOTCH1 c.7330C>T (0 ALT reads across 1 historical sample; 75 total REF reads)") == std::string::npos
         || narrative.find("previously reported TET2 c.5162T>G (p.L1721W, 0/120 consensus reads, 0 molecules) mutation") == std::string::npos
+        || occurrences(narrative, "Current variants with prior sub-threshold evidence —") != 1
+        || occurrences(narrative, "Completely new variants —") != 1
         || narrative.find("TP53") != std::string::npos) {
         std::cerr << narrative << '\n';
         return EXIT_FAILURE;
@@ -69,10 +83,24 @@ int main() {
         evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 120, 0),
         evidence(historical_second, "current.bam", true, bamseek::VariantOrigin::historical, 1, 119, 1),
     });
-    if (plural_narrative.find("variants reported in this sample were present") == std::string::npos
+    if (plural_narrative.find("variants reported in the current sample were present previously") == std::string::npos
         || plural_narrative.find("Accordingly, their presence now represents") == std::string::npos
-        || plural_narrative.find("mutations above the level of noise") == std::string::npos) {
+        || plural_narrative.find("mutations above the level of noise") == std::string::npos
+        || plural_narrative.find("Low-level evidence is present for ASXL1 c.1934dupG, but remains below") == std::string::npos) {
         std::cerr << "Plural comparison grammar failed\n" << plural_narrative << '\n';
+        return EXIT_FAILURE;
+    }
+
+    const auto multi_sample_narrative = bamseek::comparison_narrative({
+        evidence(current_a, "old-A.bam", false, bamseek::VariantOrigin::current, 2, 98, 1),
+        evidence(current_a, "old-B.bam", false, bamseek::VariantOrigin::current, 1, 99, 1),
+        evidence(current_b, "old-A.bam", false, bamseek::VariantOrigin::current, 0, 75, 0),
+        evidence(current_b, "old-B.bam", false, bamseek::VariantOrigin::current, 0, 80, 0),
+    });
+    if (occurrences(multi_sample_narrative, "Current variants with prior sub-threshold evidence —") != 1
+        || occurrences(multi_sample_narrative, "Completely new variants —") != 1
+        || multi_sample_narrative.find("0 ALT reads across 2 historical samples; 155 total REF reads") == std::string::npos) {
+        std::cerr << "Category-level multi-sample aggregation failed\n" << multi_sample_narrative << '\n';
         return EXIT_FAILURE;
     }
 
