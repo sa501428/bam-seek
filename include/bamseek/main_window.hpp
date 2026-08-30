@@ -79,6 +79,9 @@ private:
     QWidget* sample_results_container_{};
     QVBoxLayout* sample_results_layout_{};
     std::vector<QTableWidget*> result_tables_;
+    QWidget* phasing_findings_section_{};
+    QLabel* phasing_findings_summary_{};
+    QTableWidget* phasing_findings_{};
     QLabel* phasing_title_{};
     QTableWidget* phasing_results_{};
     QTabWidget* tabs_{};

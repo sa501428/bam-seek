@@ -84,6 +84,48 @@ QString display_phase_name(const PhaseClassification classification) {
     return "Indeterminate";
 }
 
+QString phase_finding_name(const PhaseClassification classification) {
+    switch (classification) {
+        case PhaseClassification::cis: return "Phased — cis";
+        case PhaseClassification::trans: return "Phased — trans";
+        case PhaseClassification::indeterminate: return "Not resolved";
+        case PhaseClassification::too_far_apart: return "Not directly phaseable";
+    }
+    return "Not resolved";
+}
+
+int phase_finding_rank(const PhaseClassification classification) {
+    switch (classification) {
+        case PhaseClassification::cis: return 0;
+        case PhaseClassification::trans: return 1;
+        case PhaseClassification::indeterminate: return 2;
+        case PhaseClassification::too_far_apart: return 3;
+    }
+    return 2;
+}
+
+QString phase_interpretation(const PhaseEvidence& phase) {
+    QString result;
+    switch (phase.classification) {
+        case PhaseClassification::cis:
+            result = "Resolved in cis.";
+            break;
+        case PhaseClassification::trans:
+            result = "Resolved in trans.";
+            break;
+        case PhaseClassification::indeterminate:
+            result = phase.direct_phasing_possible
+                ? "Direct linkage was observed, but the phase was not resolved."
+                : "The phase was not resolved.";
+            break;
+        case PhaseClassification::too_far_apart:
+            result = "Not directly phaseable.";
+            break;
+    }
+    if (!phase.reason.empty()) result += " " + QString::fromStdString(phase.reason);
+    return result;
+}
+
 bool same_genomic_allele(const VariantQuery& left, const VariantQuery& right) {
     auto left_contig = normalized_gene(left.contig);
     auto right_contig = normalized_gene(right.contig);
@@ -539,7 +581,38 @@ MainWindow::MainWindow() {
     sample_results_layout_->setSpacing(10);
     sample_results_layout_->addWidget(muted_label("Run the analysis to review results by sample.", sample_results_container_));
     results_layout->addWidget(sample_results_container_);
-    phasing_title_ = section_title("Read-based phasing", results_card);
+
+    phasing_findings_section_ = new QWidget(results_card);
+    auto* phasing_findings_layout = new QVBoxLayout(phasing_findings_section_);
+    phasing_findings_layout->setContentsMargins(0, 8, 0, 4);
+    phasing_findings_layout->setSpacing(8);
+    phasing_findings_layout->addWidget(section_title("Phasing findings", phasing_findings_section_));
+    phasing_findings_summary_ = muted_label({}, phasing_findings_section_);
+    phasing_findings_layout->addWidget(phasing_findings_summary_);
+    phasing_findings_ = new QTableWidget(phasing_findings_section_);
+    phasing_findings_->setColumnCount(5);
+    phasing_findings_->setHorizontalHeaderLabels({"Finding", "Sample", "Gene", "Variant pair", "Interpretation"});
+    const QStringList finding_header_tips{"Whether the pair was resolved or could not be phased", "Current or historical sample",
+        "Gene containing the evaluated pair", "Variants evaluated together", "Plain-language reason for the finding"};
+    for (int column = 0; column < finding_header_tips.size(); ++column) {
+        phasing_findings_->horizontalHeaderItem(column)->setToolTip(finding_header_tips[column]);
+    }
+    phasing_findings_->setAlternatingRowColors(true);
+    phasing_findings_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    phasing_findings_->setSelectionMode(QAbstractItemView::SingleSelection);
+    phasing_findings_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    phasing_findings_->setShowGrid(false);
+    phasing_findings_->verticalHeader()->setVisible(false);
+    phasing_findings_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    phasing_findings_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    phasing_findings_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+    phasing_findings_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    phasing_findings_->setMinimumHeight(100);
+    phasing_findings_layout->addWidget(phasing_findings_);
+    phasing_findings_section_->setVisible(false);
+    results_layout->addWidget(phasing_findings_section_);
+
+    phasing_title_ = section_title("Molecule-level phasing evidence", results_card);
     phasing_title_->setVisible(false);
     results_layout->addWidget(phasing_title_);
     phasing_results_ = new QTableWidget(results_card);
@@ -860,6 +933,20 @@ void MainWindow::apply_theme() {
             if (phasing_results_->item(row, 5) != nullptr) phasing_results_->item(row, 5)->setForeground(accent);
         }
     }
+    if (phasing_findings_ != nullptr) {
+        const QColor cis_color(dark_mode_ ? "#88e1d4" : "#087568");
+        const QColor trans_color(dark_mode_ ? "#c9c2ff" : "#563fd1");
+        const QColor unresolved_color(dark_mode_ ? "#ffd18a" : "#9a5b05");
+        const QColor unphaseable_color(dark_mode_ ? "#f1a5ad" : "#c24155");
+        for (int row = 0; row < phasing_findings_->rowCount(); ++row) {
+            auto* item = phasing_findings_->item(row, 0);
+            if (item == nullptr) continue;
+            const auto classification = static_cast<PhaseClassification>(item->data(Qt::UserRole).toInt());
+            item->setForeground(classification == PhaseClassification::cis ? cis_color
+                : classification == PhaseClassification::trans ? trans_color
+                : classification == PhaseClassification::indeterminate ? unresolved_color : unphaseable_color);
+        }
+    }
 }
 
 void MainWindow::set_receiver_enabled(const bool enabled) {
@@ -1166,6 +1253,9 @@ void MainWindow::clear_results() {
         sample_results_layout_->addWidget(muted_label("Run the analysis to review results by sample.", sample_results_container_));
     }
     phasing_results_->setRowCount(0);
+    phasing_findings_->setRowCount(0);
+    phasing_findings_summary_->clear();
+    phasing_findings_section_->setVisible(false);
     phasing_title_->setVisible(false);
     phasing_results_->setVisible(false);
     summary_text_->clear();
@@ -1506,6 +1596,7 @@ void MainWindow::render_results() {
     }
 
     phasing_results_->setRowCount(0);
+    phasing_findings_->setRowCount(0);
     std::vector<std::size_t> phase_order(phase_results_.size());
     for (std::size_t index = 0; index < phase_order.size(); ++index) phase_order[index] = index;
     std::sort(phase_order.begin(), phase_order.end(), [this](const std::size_t left, const std::size_t right) {
@@ -1522,6 +1613,48 @@ void MainWindow::render_results() {
         return std::tie(left_phase.gene, left_phase.first.position, left_phase.second.position)
             < std::tie(right_phase.gene, right_phase.first.position, right_phase.second.position);
     });
+
+    auto findings_order = phase_order;
+    std::stable_sort(findings_order.begin(), findings_order.end(), [this](const std::size_t left, const std::size_t right) {
+        const auto left_rank = phase_finding_rank(phase_results_[left].classification);
+        const auto right_rank = phase_finding_rank(phase_results_[right].classification);
+        return left_rank < right_rank;
+    });
+    int cis_findings = 0;
+    int trans_findings = 0;
+    int unresolved_findings = 0;
+    int unphaseable_findings = 0;
+    for (const auto source_row : findings_order) {
+        const auto& phase = phase_results_[source_row];
+        const auto& bam_path = phase_result_bam_paths_[static_cast<qsizetype>(source_row)];
+        const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
+        switch (phase.classification) {
+            case PhaseClassification::cis: ++cis_findings; break;
+            case PhaseClassification::trans: ++trans_findings; break;
+            case PhaseClassification::indeterminate: ++unresolved_findings; break;
+            case PhaseClassification::too_far_apart: ++unphaseable_findings; break;
+        }
+        const int row = phasing_findings_->rowCount();
+        phasing_findings_->insertRow(row);
+        const auto pair = display_query(phase.first) + "  ↔  " + display_query(phase.second);
+        const QList<QString> values{phase_finding_name(phase.classification),
+            (current_bam ? "Current · " : "Historical · ") + compact_resource_label(bam_path, phasing_findings_->font()),
+            phase.gene.empty() ? "Unannotated" : QString::fromStdString(phase.gene), pair,
+            phase_interpretation(phase)};
+        for (int column = 0; column < values.size(); ++column) {
+            auto* item = new QTableWidgetItem(values[column]);
+            item->setTextAlignment(column == 0 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
+            if (column == 0) item->setData(Qt::UserRole, static_cast<int>(phase.classification));
+            if (column == 1) item->setToolTip(sanitized_resource_uri(bam_path));
+            if (column >= 3) item->setToolTip(phase_interpretation(phase));
+            phasing_findings_->setItem(row, column, item);
+        }
+    }
+    phasing_findings_summary_->setText(QString(
+        "%1 sample-level pair finding(s): %2 phased in cis, %3 phased in trans, %4 not resolved, and %5 not directly phaseable.")
+        .arg(phase_results_.size()).arg(cis_findings).arg(trans_findings).arg(unresolved_findings).arg(unphaseable_findings));
+    phasing_findings_->setFixedHeight(std::min(330, 42 + phasing_findings_->rowCount() * 38));
+
     std::vector<ComparativePhaseEvidence> narrative_phasing;
     narrative_phasing.reserve(phase_results_.size());
     for (const auto source_row : phase_order) {
@@ -1558,6 +1691,7 @@ void MainWindow::render_results() {
         narrative_phasing.push_back({resource_label(bam_path).toStdString(), current_bam, phase});
     }
     const bool has_phasing = !phase_results_.empty();
+    phasing_findings_section_->setVisible(has_phasing);
     phasing_title_->setVisible(has_phasing);
     phasing_results_->setVisible(has_phasing);
     apply_theme();
