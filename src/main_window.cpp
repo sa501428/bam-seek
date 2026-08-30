@@ -1,6 +1,7 @@
 #include <bamseek/main_window.hpp>
 
 #include <bamseek/igv_command_receiver.hpp>
+#include <bamseek/igv_js_server.hpp>
 #include <bamseek/query.hpp>
 
 #include <QApplication>
@@ -9,6 +10,7 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDoubleValidator>
+#include <QDesktopServices>
 #include <QDragEnterEvent>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -303,6 +305,8 @@ QPushButton#DangerButton:disabled {
     border-color: @DISABLED_BORDER@;
 }
 QPushButton#ThemeButton { padding: 5px 11px; margin: 5px 2px 5px 8px; }
+QPushButton#IgvButton { padding: 5px 10px; color: @IGV_TEXT@; background: @IGV_BG@; border-color: @IGV_BORDER@; }
+QPushButton#IgvButton:hover { background: @IGV_HOVER@; border-color: @IGV_HOVER_BORDER@; }
 QHeaderView::section {
     background: @HEADER@;
     color: @HEADER_TEXT@;
@@ -367,6 +371,11 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
     replace("@BUTTON_HOVER@", "#222d3d", "#f5f7fb", dark);
     replace("@BUTTON_HOVER_BORDER@", "#46546b", "#aeb9c8", dark);
     replace("@BUTTON_PRESSED@", "#151d29", "#e9edf3", dark);
+    replace("@IGV_TEXT@", "#c9c2ff", "#563fd1", dark);
+    replace("@IGV_BG@", "#28224e", "#efedff", dark);
+    replace("@IGV_BORDER@", "#4a4084", "#d3ccff", dark);
+    replace("@IGV_HOVER@", "#342d63", "#e5e1ff", dark);
+    replace("@IGV_HOVER_BORDER@", "#6559a8", "#b9aeff", dark);
     replace("@DISABLED_TEXT@", "#586477", "#98a2b3", dark);
     replace("@DISABLED_BG@", "#111722", "#f1f3f6", dark);
     replace("@DISABLED_BORDER@", "#202938", "#e1e5eb", dark);
@@ -387,6 +396,7 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
 }  // namespace
 
 MainWindow::MainWindow() {
+    igv_js_server_ = new IgvJsServer(this);
     setWindowTitle("BAM Seek — variant allele frequency");
     setAcceptDrops(true);
     resize(1440, 980);
@@ -1385,12 +1395,12 @@ void MainWindow::render_results() {
     QString active_bam;
     QTableWidget* active_table = nullptr;
     const QStringList result_headers{"Classification", "Variant", "Evidence", "ALT reads", "REF reads", "VAF",
-        "ALT mol.", "REF mol.", "Mol. VAF", "Other/N", "Ambig.", "F / R"};
+        "ALT mol.", "REF mol.", "Mol. VAF", "Other/N", "Ambig.", "F / R", "Review"};
     const QStringList result_header_tips{"Relationship to the current and historical call sets", "Variant",
         "Whether any alternate read or molecule evidence was observed", "Alternate-supporting reads",
         "Reference-supporting reads", "Read variant allele frequency", "Alternate-supporting molecules",
         "Reference-supporting molecules", "Molecule variant allele frequency", "OTHER/N reads",
-        "Ambiguous molecules", "ALT forward / reverse reads"};
+        "Ambiguous molecules", "ALT forward / reverse reads", "Open this BAM at this variant in igv.js"};
     for (const auto source_row : order) {
         const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[source_row]);
         if (evidence == nullptr) continue;
@@ -1464,6 +1474,28 @@ void MainWindow::render_results() {
             if (column == 1 || (column >= 2 && column <= 9)) item->setToolTip(diagnostic);
             active_table->setItem(row, column, item);
         }
+        auto* igv_button = new QPushButton("Open IGV", active_table);
+        igv_button->setObjectName("IgvButton");
+        igv_button->setToolTip("Open an igv.js review window for this BAM and variant");
+        const auto loaded_index = loaded_bam_paths_.indexOf(bam_path);
+        const auto index_path = loaded_index >= 0 && loaded_index < loaded_index_paths_.size()
+            ? loaded_index_paths_[loaded_index] : QString{};
+        const auto query = evidence->query;
+        connect(igv_button, &QPushButton::clicked, this, [this, bam_path, index_path, query] {
+            const auto url = igv_js_server_->session_url(bam_path, index_path, query, resource_label(bam_path));
+            if (url.isEmpty()) {
+                QMessageBox::warning(this, "Unable to start IGV review",
+                    "The local IGV review server could not start: " + igv_js_server_->error_string());
+                return;
+            }
+            if (!QDesktopServices::openUrl(url)) {
+                QMessageBox::warning(this, "Unable to open browser",
+                    "The default system browser could not be opened for the IGV review.");
+            } else {
+                status_->setText("Opened " + display_query(query) + " from " + resource_label(bam_path) + " in igv.js.");
+            }
+        });
+        active_table->setCellWidget(row, result_headers.size() - 1, igv_button);
         active_table->setMinimumHeight(90);
         active_table->setMaximumHeight(390);
         active_table->setFixedHeight(std::min(390, 42 + active_table->rowCount() * 34));

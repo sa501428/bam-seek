@@ -44,8 +44,10 @@ if(BAM_SEEK_BUILD_GUI)
     qt_add_executable(bam-seek
         src/main.cpp
         src/igv_command_receiver.cpp
+        src/igv_js_server.cpp
         src/main_window.cpp
         include/bamseek/igv_command_receiver.hpp
+        include/bamseek/igv_js_server.hpp
         include/bamseek/main_window.hpp
     )
     qt_add_resources(bam-seek bam_seek_resources
@@ -100,6 +102,15 @@ if(BAM_SEEK_BUILD_GUI)
         target_include_directories(bam_seek_receiver_tests PRIVATE include)
         target_link_libraries(bam_seek_receiver_tests PRIVATE Qt6::Core Qt6::Network)
         add_test(NAME bam_seek_receiver_tests COMMAND bam_seek_receiver_tests)
+
+        add_executable(bam_seek_igv_js_tests
+            tests/test_igv_js_server.cpp
+            src/igv_js_server.cpp
+            include/bamseek/igv_js_server.hpp
+        )
+        target_include_directories(bam_seek_igv_js_tests PRIVATE include)
+        target_link_libraries(bam_seek_igv_js_tests PRIVATE bamseek::core Qt6::Core Qt6::Network)
+        add_test(NAME bam_seek_igv_js_tests COMMAND bam_seek_igv_js_tests)
 
         add_executable(bam_seek_pileup_tests
             tests/test_pileup_view.cpp

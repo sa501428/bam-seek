@@ -27,6 +27,7 @@ class QVBoxLayout;
 namespace bamseek {
 
 class IgvCommandReceiver;
+class IgvJsServer;
 
 class MainWindow final : public QMainWindow {
 public:
@@ -94,6 +95,7 @@ private:
     QLineEdit* upstream_port_{};
     QLabel* receiver_status_{};
     IgvCommandReceiver* command_receiver_{};
+    IgvJsServer* igv_js_server_{};
     bool dark_mode_ = true;
 
     BatchEvidence last_batch_;

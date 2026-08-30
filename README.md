@@ -36,6 +36,8 @@ Each BAM and variant receives a separate result row containing:
 - OTHER/N reads and ambiguous paired fragments, which are reported but excluded from the VAF denominators
 - a copy-ready current-versus-historical comparison narrative
 
+Every variant row also has an **Open IGV** button. It opens a focused igv.js review in the default system browser at that variant for that row's BAM. The view starts with the coverage and alignment tracks visible, first-of-pair strand coloring, soft-clipped and mismatched bases shown, alignments sorted by the base at the variant, duplicate and vendor-failed reads filtered, the center guide visible, and read downsampling disabled. Local BAMs and indexes are made available to that browser tab through a random, short-lived URL on a loopback-only HTTP server inside BAM Seek; they are not uploaded. HTTPS BAMs remain remote and must permit browser cross-origin range requests. The page uses the hosted hg38 reference and loads the pinned igv.js browser library from jsDelivr, so opening the review requires network access even for a local BAM.
+
 When a named gene contains two or more distinct variants, BAM Seek also evaluates every pair automatically in every loaded BAM. The read-based phasing table and copy-ready narrative report the genomic distance, number of informative independent molecules, `AB`, `Ab`, `aB`, and `ab` molecule counts, and one of four results:
 
 - **Cis** when sufficient ALT/ALT (`AB`) molecules link both variants with no more than the configured conflict fraction.
@@ -61,7 +63,7 @@ Configure IGV's command listener for the selected forwarding port (default `6015
 
 ## Read-only operation
 
-VAF calculation is read-only and runs on the local machine. BAM Seek does not upload data, create indexes, modify BAMs, or export audit files. Remote servers necessarily receive HTTPS range requests while BAMs are prepared and queried, so only approved remote sources should be used. HTTP and other URL schemes are rejected. The copy-ready result paragraph is the primary export surface and is placed on the system clipboard only when requested.
+VAF calculation is read-only and runs on the local machine. BAM Seek does not upload data, create indexes, modify BAMs, or export audit files. The optional igv.js review server binds only to `127.0.0.1`, uses unguessable session paths, and streams local BAM/index byte ranges only while BAM Seek is running. Remote servers necessarily receive HTTPS range requests while BAMs are prepared, queried, or reviewed in igv.js, so only approved remote sources should be used. HTTP and other BAM URL schemes are rejected. The copy-ready result paragraph is placed on the system clipboard only when requested.
 
 ## Build
 
