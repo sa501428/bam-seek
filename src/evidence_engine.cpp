@@ -6,9 +6,12 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <queue>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace bamseek {
 namespace {
@@ -482,6 +485,15 @@ std::string phase_name(const PhaseClassification classification) {
     return "indeterminate";
 }
 
+std::string dev_local_phase_name(const DevLocalPhaseClassification classification) {
+    switch (classification) {
+        case DevLocalPhaseClassification::cis: return "cis";
+        case DevLocalPhaseClassification::trans: return "trans";
+        case DevLocalPhaseClassification::unresolved: return "unresolved";
+    }
+    return "unresolved";
+}
+
 EvidenceEngine::EvidenceEngine(igv::Resource resource) : reader_(open_allowed_alignments(resource)) {
     if (!reader_->indexed()) throw std::runtime_error("An indexed BAM, CRAM, or SAM resource is required (.bai, .csi, or .crai).");
     if (resource.reference_uri) reference_ = igv::open_fasta({.uri = *resource.reference_uri});
@@ -687,6 +699,579 @@ PhaseEvidence EvidenceEngine::phase_pair(
         }
     }
     return evidence;
+}
+
+std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
+    const std::vector<VariantQuery>& variants, const FilterSettings& filters) const {
+    validate_filters(filters);
+    if (variants.size() < 2) return {};
+    constexpr double minimum_rare_marker_fraction = 0.02;
+    constexpr double maximum_rare_marker_fraction = 0.20;
+    constexpr double minimum_common_marker_fraction = 0.30;
+    const int minimum_marker_support = std::max(3, filters.minimum_phasing_support);
+    const int minimum_marker_base_quality = std::max(30, filters.minimum_base_quality);
+    const int minimum_marker_mapping_quality = std::max(30, filters.minimum_mapping_quality);
+
+    std::vector<VariantQuery> resolved = variants;
+    for (auto& variant : resolved) {
+        validate_variant_shape(variant);
+        const auto contig = resolve_contig(reader_->sequences(), variant.contig);
+        if (!contig) throw std::invalid_argument("Dev local phasing contig is not present in the alignment header: " + variant.contig);
+        variant.contig = *contig;
+        const auto sequence = std::find_if(reader_->sequences().begin(), reader_->sequences().end(), [&](const auto& item) {
+            return item.name == variant.contig;
+        });
+        if (sequence == reader_->sequences().end()
+            || variant.position + static_cast<std::int64_t>(variant.reference.size()) > sequence->length) {
+            throw std::invalid_argument("Dev local phasing variant is outside the contig bounds.");
+        }
+    }
+    std::sort(resolved.begin(), resolved.end(), [](const auto& left, const auto& right) {
+        return std::tie(left.contig, left.position, left.reference, left.alternate)
+            < std::tie(right.contig, right.position, right.reference, right.alternate);
+    });
+    resolved.erase(std::unique(resolved.begin(), resolved.end(), [](const auto& left, const auto& right) {
+        return left.contig == right.contig && left.position == right.position
+            && left.reference == right.reference && left.alternate == right.alternate;
+    }), resolved.end());
+    if (resolved.size() < 2) return {};
+
+    std::vector<igv::Alignment> alignments;
+    std::unordered_set<std::string> seen_alignments;
+    for (const auto& variant : resolved) {
+        for (auto alignment : reader_->get(variant.query_window(0))) {
+            if (!include_alignment(alignment, filters)) continue;
+            const auto key = alignment_record_key(alignment);
+            if (seen_alignments.insert(key).second) alignments.push_back(std::move(alignment));
+        }
+    }
+
+    // Recruit reads iteratively through high-confidence rare markers. This is deliberately bounded to the
+    // targeted interval: amplicon gaps remain gaps rather than being hidden by an unbounded regional scan.
+    const bool one_contig = std::all_of(resolved.begin(), resolved.end(), [&](const auto& variant) {
+        return variant.contig == resolved.front().contig;
+    });
+    if (one_contig && !alignments.empty()) {
+        const auto interval_start = resolved.front().position;
+        const auto interval_end = resolved.back().position
+            + static_cast<std::int64_t>(std::max(resolved.back().reference.size(), resolved.back().alternate.size()));
+        std::set<std::int64_t> queried_positions;
+        std::unordered_set<std::string> queried_mates;
+        for (const auto& variant : resolved) queried_positions.insert(variant.position);
+        constexpr std::size_t maximum_recruited_alignments = 100000;
+        constexpr std::size_t maximum_marker_queries = 2000;
+        constexpr int maximum_recruitment_rounds = 32;
+        for (int round = 0; round < maximum_recruitment_rounds; ++round) {
+            const auto alignment_snapshot_size = alignments.size();
+            for (std::size_t index = 0; index < alignment_snapshot_size; ++index) {
+                const auto& alignment = alignments[index];
+                if (alignment.name.empty() || !alignment.mate
+                    || alignment.mate->contig != resolved.front().contig
+                    || alignment.mate->start < interval_start || alignment.mate->start >= interval_end
+                    || (alignment.flags & (flag_paired | flag_proper_pair)) != (flag_paired | flag_proper_pair)) continue;
+                const auto mate_query_key = alignment.name + '|' + std::to_string(alignment.mate->start);
+                if (!queried_mates.insert(mate_query_key).second) continue;
+                const auto read_name = alignment.name;
+                const auto read_flags = alignment.flags;
+                const auto mate_contig = alignment.mate->contig;
+                const auto mate_start = alignment.mate->start;
+                for (auto mate : reader_->get({mate_contig, mate_start, mate_start + 1})) {
+                    const bool opposite_mates = ((read_flags & flag_first_mate) != 0 && (mate.flags & flag_second_mate) != 0)
+                        || ((read_flags & flag_second_mate) != 0 && (mate.flags & flag_first_mate) != 0);
+                    if (mate.name != read_name || !opposite_mates || !include_alignment(mate, filters)) continue;
+                    const auto key = alignment_record_key(mate);
+                    if (seen_alignments.insert(key).second) alignments.push_back(std::move(mate));
+                }
+            }
+            std::vector<const igv::Alignment*> round_pointers;
+            round_pointers.reserve(alignments.size());
+            for (const auto& alignment : alignments) round_pointers.push_back(&alignment);
+            const auto round_tag = choose_tag(round_pointers, filters);
+            std::unordered_map<std::string, std::vector<const igv::Alignment*>> round_groups;
+            for (const auto& alignment : alignments) {
+                auto key = round_tag.empty() ? std::string{} : molecule_key(alignment, round_tag);
+                if (key.empty()) {
+                    const bool proper_pair = !alignment.name.empty()
+                        && (alignment.flags & (flag_paired | flag_proper_pair)) == (flag_paired | flag_proper_pair);
+                    key = proper_pair ? "pair|" + alignment.name : alignment_record_key(alignment);
+                }
+                round_groups[key].push_back(&alignment);
+            }
+            std::map<std::int64_t, std::map<char, int>> round_site_counts;
+            std::map<std::int64_t, std::map<char, std::uint8_t>> round_site_strands;
+            for (const auto& [identifier, records] : round_groups) {
+                (void)identifier;
+                std::map<std::int64_t, std::map<char, int>> votes;
+                std::map<std::int64_t, std::map<char, std::uint8_t>> vote_strands;
+                for (const auto* alignment : records) {
+                    if (alignment->mapping_quality < minimum_marker_mapping_quality) continue;
+                    const auto strand = static_cast<std::uint8_t>((alignment->flags & flag_reverse) != 0 ? 2 : 1);
+                    for (const auto& [position, base_and_quality] : layout_for(*alignment).bases) {
+                        const auto base = base_and_quality.first;
+                        if (position < interval_start || position >= interval_end
+                            || base_and_quality.second < minimum_marker_base_quality
+                            || (base != 'A' && base != 'C' && base != 'G' && base != 'T')) continue;
+                        ++votes[position][base];
+                        vote_strands[position][base] |= strand;
+                    }
+                }
+                for (const auto& [position, base_votes] : votes) {
+                    auto best = base_votes.end();
+                    int second_best = 0;
+                    for (auto vote = base_votes.begin(); vote != base_votes.end(); ++vote) {
+                        if (best == base_votes.end() || vote->second > best->second) {
+                            if (best != base_votes.end()) second_best = std::max(second_best, best->second);
+                            best = vote;
+                        } else {
+                            second_best = std::max(second_best, vote->second);
+                        }
+                    }
+                    if (best != base_votes.end() && best->second > second_best) {
+                        ++round_site_counts[position][best->first];
+                        round_site_strands[position][best->first] |= vote_strands[position][best->first];
+                    }
+                }
+            }
+            std::vector<std::int64_t> frontier;
+            for (const auto& [position, counts] : round_site_counts) {
+                if (queried_positions.contains(position)) continue;
+                std::vector<std::pair<char, int>> supported;
+                int total = 0;
+                for (const auto& [base, count] : counts) {
+                    total += count;
+                    if (count >= minimum_marker_support) supported.emplace_back(base, count);
+                }
+                if (supported.size() != 2 || total == 0) continue;
+                std::sort(supported.begin(), supported.end(), [](const auto& left, const auto& right) {
+                    return left.second > right.second;
+                });
+                const auto rare_fraction = static_cast<double>(supported[1].second) / static_cast<double>(total);
+                const bool rare_candidate = rare_fraction >= minimum_rare_marker_fraction
+                    && rare_fraction <= maximum_rare_marker_fraction
+                    && round_site_strands[position][supported[1].first] == 3;
+                const bool common_candidate = rare_fraction >= minimum_common_marker_fraction
+                    && round_site_strands[position][supported[0].first] == 3
+                    && round_site_strands[position][supported[1].first] == 3;
+                if (rare_candidate || common_candidate) frontier.push_back(position);
+            }
+            if (frontier.empty()) break;
+            bool added = false;
+            for (const auto position : frontier) {
+                if (queried_positions.size() >= maximum_marker_queries) break;
+                queried_positions.insert(position);
+                for (auto alignment : reader_->get({resolved.front().contig, position, position + 1})) {
+                    if (!include_alignment(alignment, filters)) continue;
+                    const auto key = alignment_record_key(alignment);
+                    if (seen_alignments.insert(key).second) {
+                        alignments.push_back(std::move(alignment));
+                        added = true;
+                        if (alignments.size() >= maximum_recruited_alignments) break;
+                    }
+                }
+                if (alignments.size() >= maximum_recruited_alignments) break;
+            }
+            if (!added || alignments.size() >= maximum_recruited_alignments
+                || queried_positions.size() >= maximum_marker_queries) break;
+        }
+    }
+    std::vector<const igv::Alignment*> alignment_pointers;
+    alignment_pointers.reserve(alignments.size());
+    for (const auto& alignment : alignments) alignment_pointers.push_back(&alignment);
+    const auto selected_tag = choose_tag(alignment_pointers, filters);
+
+    std::unordered_map<std::string, std::vector<const igv::Alignment*>> grouped_alignments;
+    int reads_missing_tag = 0;
+    bool used_fragment_fallback = false;
+    for (const auto& alignment : alignments) {
+        auto molecule_id = selected_tag.empty() ? std::string{} : molecule_key(alignment, selected_tag);
+        if (molecule_id.empty()) {
+            if (!selected_tag.empty()) ++reads_missing_tag;
+            const bool proper_pair = !alignment.name.empty()
+                && (alignment.flags & (flag_paired | flag_proper_pair)) == (flag_paired | flag_proper_pair);
+            molecule_id = proper_pair ? "pair|" + alignment.name : alignment_record_key(alignment);
+            used_fragment_fallback = true;
+        }
+        grouped_alignments[molecule_id].push_back(&alignment);
+    }
+
+    struct MoleculeObservations {
+        std::vector<Allele> targets;
+        std::map<std::int64_t, char> bases;
+        std::map<std::int64_t, std::uint8_t> base_strands;
+    };
+    std::vector<MoleculeObservations> molecules;
+    molecules.reserve(grouped_alignments.size());
+    for (const auto& [identifier, records] : grouped_alignments) {
+        (void)identifier;
+        MoleculeObservations molecule;
+        molecule.targets.resize(resolved.size(), Allele::no_call);
+        for (std::size_t target = 0; target < resolved.size(); ++target) {
+            std::vector<Allele> calls;
+            for (const auto* alignment : records) {
+                const auto call = call_allele(*alignment, resolved[target]);
+                if (call.allele != Allele::no_call && call.minimum_base_quality >= filters.minimum_base_quality) {
+                    calls.push_back(call.allele);
+                }
+            }
+            if (!calls.empty()) molecule.targets[target] = consensus_allele(calls);
+        }
+        std::map<std::int64_t, std::map<char, int>> base_votes;
+        std::map<std::int64_t, std::map<char, std::uint8_t>> base_vote_strands;
+        for (const auto* alignment : records) {
+            if (alignment->mapping_quality < minimum_marker_mapping_quality) continue;
+            const auto strand = static_cast<std::uint8_t>((alignment->flags & flag_reverse) != 0 ? 2 : 1);
+            const auto layout = layout_for(*alignment);
+            for (const auto& [position, base_and_quality] : layout.bases) {
+                const auto base = base_and_quality.first;
+                if (base_and_quality.second < minimum_marker_base_quality
+                    || (base != 'A' && base != 'C' && base != 'G' && base != 'T')) continue;
+                ++base_votes[position][base];
+                base_vote_strands[position][base] |= strand;
+            }
+        }
+        for (const auto& [position, votes] : base_votes) {
+            auto best = votes.end();
+            int second_best = 0;
+            for (auto vote = votes.begin(); vote != votes.end(); ++vote) {
+                if (best == votes.end() || vote->second > best->second) {
+                    if (best != votes.end()) second_best = std::max(second_best, best->second);
+                    best = vote;
+                } else {
+                    second_best = std::max(second_best, vote->second);
+                }
+            }
+            if (best != votes.end() && best->second > second_best) {
+                molecule.bases[position] = best->first;
+                molecule.base_strands[position] = base_vote_strands[position][best->first];
+            }
+        }
+        molecules.push_back(std::move(molecule));
+    }
+
+    const auto overlaps_target = [&](const std::int64_t position) {
+        return std::any_of(resolved.begin(), resolved.end(), [&](const auto& variant) {
+            const auto length = std::max(variant.reference.size(), variant.alternate.size());
+            return variant.position <= position
+                && position < variant.position + static_cast<std::int64_t>(length);
+        });
+    };
+    std::map<std::int64_t, std::map<char, int>> site_counts;
+    std::map<std::int64_t, std::map<char, std::uint8_t>> site_strands;
+    for (const auto& molecule : molecules) {
+        for (const auto& [position, base] : molecule.bases) {
+            if (!overlaps_target(position)) {
+                ++site_counts[position][base];
+                site_strands[position][base] |= molecule.base_strands.at(position);
+            }
+        }
+    }
+    struct Marker {
+        std::int64_t position{};
+        char common_allele{};
+        char rare_allele{};
+        int rare_support{};
+        int total_depth{};
+    };
+    std::vector<Marker> markers;
+    for (const auto& [position, counts] : site_counts) {
+        std::vector<std::pair<char, int>> supported;
+        int total = 0;
+        for (const auto& [base, count] : counts) {
+            total += count;
+            if (count >= minimum_marker_support) supported.emplace_back(base, count);
+        }
+        if (supported.size() != 2 || total == 0) continue;
+        std::sort(supported.begin(), supported.end(), [](const auto& left, const auto& right) {
+            return left.second != right.second ? left.second > right.second : left.first < right.first;
+        });
+        const auto rare_fraction = static_cast<double>(supported[1].second) / static_cast<double>(total);
+        if (rare_fraction < minimum_rare_marker_fraction || rare_fraction > maximum_rare_marker_fraction
+            || site_strands[position][supported[1].first] != 3) continue;
+        markers.push_back({position, supported[0].first, supported[1].first, supported[1].second, total});
+    }
+
+    const auto marker_present = [&](const MoleculeObservations& molecule, const std::size_t marker) {
+        const auto base = molecule.bases.find(markers[marker].position);
+        return base != molecule.bases.end() && base->second == markers[marker].rare_allele;
+    };
+    struct Anchor { std::size_t marker{}; int support{}; };
+    std::vector<std::vector<Anchor>> anchors(resolved.size());
+    for (std::size_t target = 0; target < resolved.size(); ++target) {
+        for (std::size_t marker = 0; marker < markers.size(); ++marker) {
+            int cooccurring_molecules = 0;
+            for (const auto& molecule : molecules) {
+                if (molecule.targets[target] == Allele::alternate && marker_present(molecule, marker)) {
+                    ++cooccurring_molecules;
+                }
+            }
+            if (cooccurring_molecules >= minimum_marker_support) anchors[target].push_back({marker, cooccurring_molecules});
+        }
+    }
+
+    struct Edge { std::size_t marker{}; int support{}; };
+    std::vector<std::vector<Edge>> graph(markers.size());
+    for (std::size_t first = 0; first < markers.size(); ++first) {
+        for (std::size_t second = first + 1; second < markers.size(); ++second) {
+            int cooccurring_molecules = 0;
+            for (const auto& molecule : molecules) {
+                if (marker_present(molecule, first) && marker_present(molecule, second)) ++cooccurring_molecules;
+            }
+            if (cooccurring_molecules < minimum_marker_support) continue;
+            graph[first].push_back({second, cooccurring_molecules});
+            graph[second].push_back({first, cooccurring_molecules});
+        }
+    }
+
+    const auto find_rare_path = [&](const std::size_t start, const std::size_t finish) {
+        struct PathResult { bool found{}; std::vector<std::size_t> markers; };
+        PathResult result;
+        std::vector<int> parent(markers.size(), -1);
+        std::queue<std::size_t> pending;
+        parent[start] = static_cast<int>(start);
+        pending.push(start);
+        while (!pending.empty() && parent[finish] < 0) {
+            const auto current = pending.front();
+            pending.pop();
+            for (const auto& edge : graph[current]) {
+                if (parent[edge.marker] >= 0) continue;
+                parent[edge.marker] = static_cast<int>(current);
+                pending.push(edge.marker);
+            }
+        }
+        if (parent[finish] < 0) return result;
+        result.found = true;
+        for (auto current = finish;; current = static_cast<std::size_t>(parent[current])) {
+            result.markers.push_back(current);
+            if (current == start) break;
+        }
+        std::reverse(result.markers.begin(), result.markers.end());
+        return result;
+    };
+
+    struct CommonMarker {
+        std::int64_t position{};
+        char allele[2]{};
+    };
+    std::vector<CommonMarker> common_markers;
+    for (const auto& [position, counts] : site_counts) {
+        std::vector<std::pair<char, int>> supported;
+        int total = 0;
+        for (const auto& [base, count] : counts) {
+            total += count;
+            if (count >= minimum_marker_support) supported.emplace_back(base, count);
+        }
+        if (supported.size() != 2 || total == 0) continue;
+        std::sort(supported.begin(), supported.end(), [](const auto& left, const auto& right) {
+            return left.second != right.second ? left.second > right.second : left.first < right.first;
+        });
+        const auto minor_fraction = static_cast<double>(supported[1].second) / static_cast<double>(total);
+        if (minor_fraction < minimum_common_marker_fraction
+            || site_strands[position][supported[0].first] != 3
+            || site_strands[position][supported[1].first] != 3) continue;
+        common_markers.push_back({position, {supported[0].first, supported[1].first}});
+    }
+    const auto common_marker_allele = [&](const MoleculeObservations& molecule, const std::size_t marker) {
+        const auto base = molecule.bases.find(common_markers[marker].position);
+        if (base == molecule.bases.end()) return -1;
+        if (base->second == common_markers[marker].allele[0]) return 0;
+        if (base->second == common_markers[marker].allele[1]) return 1;
+        return -1;
+    };
+    struct CommonAnchor { std::size_t marker{}; int allele{}; int support{}; int conflict{}; };
+    std::vector<std::vector<CommonAnchor>> common_anchors(resolved.size());
+    for (std::size_t target = 0; target < resolved.size(); ++target) {
+        for (std::size_t marker = 0; marker < common_markers.size(); ++marker) {
+            int counts[2]{};
+            for (const auto& molecule : molecules) {
+                if (molecule.targets[target] != Allele::alternate) continue;
+                const auto allele = common_marker_allele(molecule, marker);
+                if (allele >= 0) ++counts[allele];
+            }
+            const int selected = counts[1] > counts[0] ? 1 : 0;
+            const int support = counts[selected];
+            const int conflict = counts[1 - selected];
+            const int informative = support + conflict;
+            if (support >= minimum_marker_support && informative > 0
+                && static_cast<double>(conflict) / static_cast<double>(informative)
+                    <= filters.maximum_phasing_conflict_fraction) {
+                common_anchors[target].push_back({marker, selected, support, conflict});
+            }
+        }
+    }
+    struct CommonEdge { std::size_t marker{}; int parity{}; };
+    std::vector<std::vector<CommonEdge>> common_graph(common_markers.size());
+    for (std::size_t first = 0; first < common_markers.size(); ++first) {
+        for (std::size_t second = first + 1; second < common_markers.size(); ++second) {
+            int counts[2][2]{};
+            for (const auto& molecule : molecules) {
+                const auto left = common_marker_allele(molecule, first);
+                const auto right = common_marker_allele(molecule, second);
+                if (left >= 0 && right >= 0) ++counts[left][right];
+            }
+            const int diagonal = counts[0][0] + counts[1][1];
+            const int off_diagonal = counts[0][1] + counts[1][0];
+            const int informative = diagonal + off_diagonal;
+            if (informative == 0) continue;
+            int parity = -1;
+            if (counts[0][0] >= minimum_marker_support && counts[1][1] >= minimum_marker_support
+                && static_cast<double>(off_diagonal) / static_cast<double>(informative)
+                    <= filters.maximum_phasing_conflict_fraction) parity = 0;
+            if (counts[0][1] >= minimum_marker_support && counts[1][0] >= minimum_marker_support
+                && static_cast<double>(diagonal) / static_cast<double>(informative)
+                    <= filters.maximum_phasing_conflict_fraction) parity = parity < 0 ? 1 : -1;
+            if (parity < 0) continue;
+            common_graph[first].push_back({second, parity});
+            common_graph[second].push_back({first, parity});
+        }
+    }
+    const auto find_common_path = [&](const std::size_t start, const std::size_t finish) {
+        struct PathResult { bool found{}; bool conflicted{}; int parity{}; std::vector<std::size_t> markers; };
+        PathResult result;
+        std::vector<int> parent(common_markers.size(), -1);
+        std::vector<int> parity(common_markers.size(), -1);
+        std::queue<std::size_t> pending;
+        parent[start] = static_cast<int>(start);
+        parity[start] = 0;
+        pending.push(start);
+        while (!pending.empty()) {
+            const auto current = pending.front();
+            pending.pop();
+            for (const auto& edge : common_graph[current]) {
+                const int expected = parity[current] ^ edge.parity;
+                if (parity[edge.marker] >= 0) {
+                    if (parity[edge.marker] != expected) result.conflicted = true;
+                    continue;
+                }
+                parent[edge.marker] = static_cast<int>(current);
+                parity[edge.marker] = expected;
+                pending.push(edge.marker);
+            }
+        }
+        if (parity[finish] < 0) return result;
+        result.found = true;
+        result.parity = parity[finish];
+        for (auto current = finish;; current = static_cast<std::size_t>(parent[current])) {
+            result.markers.push_back(current);
+            if (current == start) break;
+        }
+        std::reverse(result.markers.begin(), result.markers.end());
+        return result;
+    };
+
+    std::vector<DevLocalPhaseEvidence> results;
+    const auto molecule_label = selected_tag.empty() ? "paired fragments by read name" : selected_tag;
+    for (std::size_t first = 0; first < resolved.size(); ++first) {
+        for (std::size_t second = first + 1; second < resolved.size(); ++second) {
+            DevLocalPhaseEvidence evidence;
+            evidence.first = resolved[first];
+            evidence.second = resolved[second];
+            evidence.gene = resolved[first].gene.empty() ? resolved[second].gene : resolved[first].gene;
+            evidence.discovered_snps = static_cast<int>(markers.size());
+            evidence.common_snps = static_cast<int>(common_markers.size());
+            evidence.molecule_tag_used = molecule_label + (!selected_tag.empty() && used_fragment_fallback ? " + pair fallback" : "");
+            evidence.reads_missing_molecule_tag = reads_missing_tag;
+            if (resolved[first].contig != resolved[second].contig) {
+                evidence.reason = "The variants are on different contigs.";
+                results.push_back(std::move(evidence));
+                continue;
+            }
+            evidence.genomic_distance = std::abs(resolved[first].position - resolved[second].position);
+            int cis_chains = 0;
+            std::vector<std::size_t> best_path;
+            for (const auto& left : anchors[first]) {
+                for (const auto& right : anchors[second]) {
+                    const auto path = find_rare_path(left.marker, right.marker);
+                    if (!path.found) continue;
+                    ++cis_chains;
+                    if (best_path.empty() || path.markers.size() < best_path.size()) {
+                        best_path = path.markers;
+                    }
+                }
+            }
+            int trans_chains = 0;
+            int same_haplotype_common_chains = 0;
+            int conflicted_common_chains = 0;
+            std::vector<std::size_t> best_common_path;
+            int best_common_first_allele = 0;
+            for (const auto& left : common_anchors[first]) {
+                for (const auto& right : common_anchors[second]) {
+                    const auto path = find_common_path(left.marker, right.marker);
+                    if (!path.found) continue;
+                    if (path.conflicted) {
+                        ++conflicted_common_chains;
+                        continue;
+                    }
+                    if ((left.allele ^ path.parity) != right.allele) ++trans_chains;
+                    else ++same_haplotype_common_chains;
+                    if (best_common_path.empty() || path.markers.size() < best_common_path.size()) {
+                        best_common_path = path.markers;
+                        best_common_first_allele = left.allele;
+                    }
+                }
+            }
+            if (cis_chains > 0 && trans_chains == 0) {
+                evidence.classification = DevLocalPhaseClassification::cis;
+                evidence.supporting_chains = cis_chains;
+            } else if (trans_chains > 0 && cis_chains == 0 && same_haplotype_common_chains == 0
+                && conflicted_common_chains == 0) {
+                evidence.classification = DevLocalPhaseClassification::trans;
+                evidence.supporting_chains = trans_chains;
+            } else {
+                evidence.supporting_chains = std::max(cis_chains, trans_chains);
+            }
+            if (evidence.classification == DevLocalPhaseClassification::unresolved) {
+                if (cis_chains > 0 && trans_chains > 0) {
+                    evidence.reason = "High-confidence rare-marker cis evidence conflicts with common-marker trans evidence.";
+                } else if (trans_chains > 0 && (same_haplotype_common_chains > 0 || conflicted_common_chains > 0)) {
+                    evidence.reason = "Common-marker haplotype evidence is internally inconsistent, so trans is not called.";
+                } else if (markers.empty() && common_markers.empty()) {
+                    evidence.reason = "No high-confidence rare or common marker passed the molecule, frequency, quality, strand, and biallelic-site filters; sparse or amplicon-limited coverage may also prevent local phasing.";
+                } else if (!markers.empty() && (anchors[first].empty() || anchors[second].empty())) {
+                    evidence.reason = "High-confidence rare markers were found, but one or both pathogenic ALT alleles lacked repeated positive co-occurrence with a marker.";
+                } else if (!common_markers.empty()
+                    && (common_anchors[first].empty() || common_anchors[second].empty())) {
+                    evidence.reason = "High-confidence common markers were found, but both pathogenic ALT groups were not specifically anchored to marker alleles.";
+                } else {
+                    evidence.reason = "The available marker evidence did not positively connect both ALT alleles in cis or place them on opposite common-marker haplotypes.";
+                }
+            } else if (evidence.classification == DevLocalPhaseClassification::cis) {
+                evidence.reason = "Both pathogenic ALT alleles connect through repeated positive co-occurrence with the same chain of high-confidence rare markers; this supports cis linkage.";
+            } else {
+                evidence.reason = "The pathogenic ALT groups specifically anchor to opposite alleles of a supported common-marker haplotype chain; this supports trans phase.";
+            }
+            if (evidence.classification == DevLocalPhaseClassification::cis && !best_path.empty()) {
+                std::ostringstream description;
+                for (std::size_t index = 0; index < best_path.size(); ++index) {
+                    const auto marker = best_path[index];
+                    evidence.chain_positions.push_back(markers[marker].position);
+                    if (index > 0) description << " -> ";
+                    description << resolved[first].contig << ':' << (markers[marker].position + 1)
+                                << markers[marker].rare_allele;
+                }
+                evidence.chain_description = description.str();
+            } else if (evidence.classification == DevLocalPhaseClassification::trans && !best_common_path.empty()) {
+                std::ostringstream description;
+                int allele = best_common_first_allele;
+                for (std::size_t index = 0; index < best_common_path.size(); ++index) {
+                    const auto marker = best_common_path[index];
+                    evidence.chain_positions.push_back(common_markers[marker].position);
+                    if (index > 0) {
+                        const auto previous = best_common_path[index - 1];
+                        const auto edge = std::find_if(common_graph[previous].begin(), common_graph[previous].end(), [&](const auto& item) {
+                            return item.marker == marker;
+                        });
+                        if (edge != common_graph[previous].end()) allele ^= edge->parity;
+                        description << " -> ";
+                    }
+                    description << resolved[first].contig << ':' << (common_markers[marker].position + 1)
+                                << common_markers[marker].allele[allele];
+                }
+                evidence.chain_description = description.str();
+            }
+            results.push_back(std::move(evidence));
+        }
+    }
+    return results;
 }
 
 PileupData EvidenceEngine::pileup(const VariantQuery& query, const FilterSettings& filters, const std::int64_t padding) const {

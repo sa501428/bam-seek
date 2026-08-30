@@ -190,6 +190,51 @@ int main() {
         return EXIT_FAILURE;
     }
 
+    const auto local_phase = evidence_engine.dev_local_phase({
+        phase_variant("LOCAL1 c.102A>C", 101, "C"),
+        phase_variant("LOCAL1 c.126A>C", 125, "C")}, phase_filters);
+    if (local_phase.size() != 1
+        || local_phase.front().classification != bamseek::DevLocalPhaseClassification::cis
+        || local_phase.front().discovered_snps < 2
+        || local_phase.front().supporting_chains < 1
+        || local_phase.front().chain_positions.size() < 2
+        || bamseek::dev_local_phase_name(local_phase.front().classification) != "cis") {
+        std::cerr << "Dev local phasing must recruit bridge reads through high-confidence rare markers\n";
+        return EXIT_FAILURE;
+    }
+
+    auto stricter_local_filters = phase_filters;
+    stricter_local_filters.minimum_phasing_support = 4;
+    const auto under_supported_local_phase = evidence_engine.dev_local_phase({
+        phase_variant("LOCAL1 c.102A>C", 101, "C"),
+        phase_variant("LOCAL1 c.126A>C", 125, "C")}, stricter_local_filters);
+    if (under_supported_local_phase.size() != 1
+        || under_supported_local_phase.front().classification != bamseek::DevLocalPhaseClassification::unresolved) {
+        std::cerr << "Rare marker chains below the configured high-confidence support must remain unresolved\n";
+        return EXIT_FAILURE;
+    }
+
+    const auto local_opposite_alleles = evidence_engine.dev_local_phase({
+        phase_variant("LOCAL3 c.142A>C", 141, "C"),
+        phase_variant("LOCAL3 c.166A>C", 165, "C")}, phase_filters);
+    if (local_opposite_alleles.size() != 1
+        || local_opposite_alleles.front().classification != bamseek::DevLocalPhaseClassification::trans
+        || local_opposite_alleles.front().common_snps < 2
+        || local_opposite_alleles.front().supporting_chains < 1
+        || bamseek::dev_local_phase_name(local_opposite_alleles.front().classification) != "trans") {
+        std::cerr << "Dev local phasing must use specific opposite common-marker haplotypes to support trans\n";
+        return EXIT_FAILURE;
+    }
+
+    const auto local_unresolved = evidence_engine.dev_local_phase({
+        phase_variant("LOCAL2 c.69A>T", 68, "T"),
+        phase_variant("LOCAL2 c.96A>C", 95, "C")}, phase_filters);
+    if (local_unresolved.size() != 1
+        || local_unresolved.front().classification != bamseek::DevLocalPhaseClassification::unresolved) {
+        std::cerr << "Amplicon or coverage gaps must remain unresolved in dev local phasing\n";
+        return EXIT_FAILURE;
+    }
+
     const auto alias_cache_key = bamseek::evidence_cache_key(
         bamseek::VariantQuery{"1:85 A>AT", "1", 84, "A", "AT"}, raw_filters);
     const auto canonical_cache_key = bamseek::evidence_cache_key(

@@ -84,6 +84,15 @@ QString display_phase_name(const PhaseClassification classification) {
     return "Indeterminate";
 }
 
+QString display_dev_local_phase_name(const DevLocalPhaseClassification classification) {
+    switch (classification) {
+        case DevLocalPhaseClassification::cis: return "Cis-linked";
+        case DevLocalPhaseClassification::trans: return "Trans";
+        case DevLocalPhaseClassification::unresolved: return "Unresolved";
+    }
+    return "Unresolved";
+}
+
 QString phase_finding_name(const PhaseClassification classification) {
     switch (classification) {
         case PhaseClassification::cis: return "Phased — cis";
@@ -639,6 +648,45 @@ MainWindow::MainWindow() {
     phasing_results_->setMinimumHeight(100);
     phasing_results_->setVisible(false);
     results_layout->addWidget(phasing_results_, 1);
+
+    dev_local_phasing_section_ = new QWidget(results_card);
+    auto* dev_local_layout = new QVBoxLayout(dev_local_phasing_section_);
+    dev_local_layout->setContentsMargins(0, 12, 0, 4);
+    dev_local_layout->setSpacing(8);
+    dev_local_layout->addWidget(section_title("Dev local phasing (experimental)", dev_local_phasing_section_));
+    dev_local_phasing_summary_ = muted_label(
+        "Uses high-confidence rare alleles as positive cis barcodes and high-confidence common markers only to place "
+        "pathogenic ALT groups on opposite haplotypes for trans. It does not replace direct molecule-level phasing.",
+        dev_local_phasing_section_);
+    dev_local_phasing_summary_->setWordWrap(true);
+    dev_local_layout->addWidget(dev_local_phasing_summary_);
+    dev_local_phasing_results_ = new QTableWidget(dev_local_phasing_section_);
+    dev_local_phasing_results_->setColumnCount(9);
+    dev_local_phasing_results_->setHorizontalHeaderLabels(
+        {"Sample", "BAM", "Gene", "Variant pair", "Dev phase", "Rare markers", "Common markers", "Supported chains", "Example marker chain"});
+    const QStringList dev_header_tips{"Current or historical sample", "BAM source", "Gene", "Pair evaluated",
+        "Experimental local phase inference", "High-confidence 2–20% non-major alleles used only for positive cis linkage",
+        "High-confidence 30–50% biallelic sites used only for opposite-haplotype trans evidence",
+        "Marker chains meeting all support and consistency rules", "Shortest supported marker path"};
+    for (int column = 0; column < dev_header_tips.size(); ++column) {
+        dev_local_phasing_results_->horizontalHeaderItem(column)->setToolTip(dev_header_tips[column]);
+    }
+    dev_local_phasing_results_->setAlternatingRowColors(true);
+    dev_local_phasing_results_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    dev_local_phasing_results_->setSelectionMode(QAbstractItemView::SingleSelection);
+    dev_local_phasing_results_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    dev_local_phasing_results_->setShowGrid(false);
+    dev_local_phasing_results_->verticalHeader()->setVisible(false);
+    dev_local_phasing_results_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    dev_local_phasing_results_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+    dev_local_phasing_results_->horizontalHeader()->resizeSection(1, 190);
+    dev_local_phasing_results_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    dev_local_phasing_results_->horizontalHeader()->setSectionResizeMode(8, QHeaderView::Stretch);
+    dev_local_phasing_results_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    dev_local_phasing_results_->setMinimumHeight(100);
+    dev_local_layout->addWidget(dev_local_phasing_results_);
+    dev_local_phasing_section_->setVisible(false);
+    results_layout->addWidget(dev_local_phasing_section_);
     auto* summary_panel = new QFrame(results_card);
     summary_panel->setObjectName("SummaryPanel");
     auto* summary_layout = new QVBoxLayout(summary_panel);
@@ -947,6 +995,23 @@ void MainWindow::apply_theme() {
                 : classification == PhaseClassification::indeterminate ? unresolved_color : unphaseable_color);
         }
     }
+    if (dev_local_phasing_results_ != nullptr) {
+        const QColor current_color(dark_mode_ ? "#c8c1ff" : "#5541c8");
+        const QColor historical_color(dark_mode_ ? "#8fddd2" : "#087568");
+        const QColor cis_color(dark_mode_ ? "#88e1d4" : "#087568");
+        const QColor trans_color(dark_mode_ ? "#c9c2ff" : "#563fd1");
+        const QColor unresolved_color(dark_mode_ ? "#ffd18a" : "#9a5b05");
+        for (int row = 0; row < dev_local_phasing_results_->rowCount(); ++row) {
+            if (auto* sample = dev_local_phasing_results_->item(row, 0)) {
+                sample->setForeground(sample->data(Qt::UserRole).toBool() ? current_color : historical_color);
+            }
+            if (auto* phase = dev_local_phasing_results_->item(row, 4)) {
+                const auto classification = static_cast<DevLocalPhaseClassification>(phase->data(Qt::UserRole).toInt());
+                phase->setForeground(classification == DevLocalPhaseClassification::cis ? cis_color
+                    : classification == DevLocalPhaseClassification::trans ? trans_color : unresolved_color);
+            }
+        }
+    }
 }
 
 void MainWindow::set_receiver_enabled(const bool enabled) {
@@ -1229,7 +1294,7 @@ void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
     }
     refreshing_bam_list_ = false;
     apply_theme();
-    const bool has_results = !last_batch_.results.empty() || !phase_results_.empty();
+    const bool has_results = !last_batch_.results.empty() || !phase_results_.empty() || !dev_local_phase_results_.empty();
     if (has_results) render_results();
     status_->setText(current_bam_path_.isEmpty()
         ? QString("No current BAM selected; all BAMs are historical.%1").arg(has_results ? " Existing evidence reused." : "")
@@ -1243,6 +1308,8 @@ void MainWindow::clear_results() {
     result_variant_origins_.clear();
     phase_results_.clear();
     phase_result_bam_paths_.clear();
+    dev_local_phase_results_.clear();
+    dev_local_phase_result_bam_paths_.clear();
     while (sample_results_layout_ != nullptr && sample_results_layout_->count() > 0) {
         auto* item = sample_results_layout_->takeAt(0);
         delete item->widget();
@@ -1258,6 +1325,8 @@ void MainWindow::clear_results() {
     phasing_findings_section_->setVisible(false);
     phasing_title_->setVisible(false);
     phasing_results_->setVisible(false);
+    dev_local_phasing_results_->setRowCount(0);
+    dev_local_phasing_section_->setVisible(false);
     summary_text_->clear();
     copy_summary_button_->setEnabled(false);
 }
@@ -1353,6 +1422,12 @@ void MainWindow::run_queries() {
     if (phase_pair_limit_reached) {
         errors.push_back("[Phasing] Pairwise phasing is limited to 10,000 variant pairs per run.");
     }
+    std::vector<std::vector<VariantQuery>> dev_local_phasing_groups;
+    dev_local_phasing_groups.reserve(variants_by_gene.size());
+    for (const auto& [gene, variants] : variants_by_gene) {
+        (void)gene;
+        if (variants.size() >= 2) dev_local_phasing_groups.push_back(variants);
+    }
     last_filters_ = filters();
     const auto bams = loaded_bam_paths_;
     const auto engines = loaded_engines_;
@@ -1364,10 +1439,11 @@ void MainWindow::run_queries() {
     loaded_bams_->setEnabled(false);
     current_query_text_->setEnabled(false);
     historical_query_text_->setEnabled(false);
-    status_->setText(QString("Calculating %1 variant(s) and %2 phase pair(s) across %3 prepared BAM(s)…")
-        .arg(classified.size()).arg(phasing_pairs.size()).arg(bams.size()));
+    status_->setText(QString("Calculating %1 variant(s), %2 direct phase pair(s), and %3 dev-local gene group(s) across %4 prepared BAM(s)…")
+        .arg(classified.size()).arg(phasing_pairs.size()).arg(dev_local_phasing_groups.size()).arg(bams.size()));
     watcher_.setFuture(QtConcurrent::run([classified = std::move(classified), errors = std::move(errors),
                                           phasing_pairs = std::move(phasing_pairs),
+                                          dev_local_phasing_groups = std::move(dev_local_phasing_groups),
                                           filter_values = last_filters_, bams, engines,
                                           cache_snapshot = std::move(cache_snapshot)] {
         MultiBamBatch combined;
@@ -1427,6 +1503,31 @@ void MainWindow::run_queries() {
                 }
                 combined.phase_result_bams.append(bam);
             }
+            for (const auto& variants : dev_local_phasing_groups) {
+                ++combined.dev_local_phase_calculations;
+                try {
+                    auto local_results = engines[source_index]->dev_local_phase(variants, filter_values);
+                    for (auto& result : local_results) {
+                        combined.dev_local_phase_results.push_back(std::move(result));
+                        combined.dev_local_phase_result_bams.append(bam);
+                    }
+                } catch (const std::exception& error) {
+                    const auto message = sanitized_error(error.what(), bam);
+                    for (std::size_t first = 0; first < variants.size(); ++first) {
+                        for (std::size_t second = first + 1; second < variants.size(); ++second) {
+                            if (same_genomic_allele(variants[first], variants[second])) continue;
+                            DevLocalPhaseEvidence failed;
+                            failed.first = variants[first];
+                            failed.second = variants[second];
+                            failed.gene = variants[first].gene.empty() ? variants[second].gene : variants[first].gene;
+                            failed.reason = message;
+                            combined.dev_local_phase_results.push_back(std::move(failed));
+                            combined.dev_local_phase_result_bams.append(bam);
+                        }
+                    }
+                    combined.batch.errors.push_back("[" + resource_label(bam).toStdString() + "] [Dev local phasing] " + message);
+                }
+            }
         }
         return combined;
     }));
@@ -1443,6 +1544,8 @@ void MainWindow::show_results() {
     result_variant_origins_ = std::move(combined.result_variant_origins);
     phase_results_ = std::move(combined.phase_results);
     phase_result_bam_paths_ = std::move(combined.phase_result_bams);
+    dev_local_phase_results_ = std::move(combined.dev_local_phase_results);
+    dev_local_phase_result_bam_paths_ = std::move(combined.dev_local_phase_result_bams);
     run_button_->setEnabled(true);
     load_bams_button_->setEnabled(true);
     loaded_bams_->setEnabled(true);
@@ -1450,9 +1553,10 @@ void MainWindow::show_results() {
     historical_query_text_->setEnabled(true);
     refresh_loaded_bams();
     render_results();
-    status_->setText(QString("%1 VAF result(s) and %2 phase result(s) ready · %3 reused · %4 calculated · %5 issue(s)")
-        .arg(last_batch_.results.size()).arg(phase_results_.size()).arg(combined.cache_hits)
-        .arg(combined.calculations + combined.phase_calculations).arg(last_batch_.errors.size()));
+    status_->setText(QString("%1 VAF, %2 direct phase, and %3 dev-local phase result(s) ready · %4 reused · %5 calculated · %6 issue(s)")
+        .arg(last_batch_.results.size()).arg(phase_results_.size()).arg(dev_local_phase_results_.size()).arg(combined.cache_hits)
+        .arg(combined.calculations + combined.phase_calculations + combined.dev_local_phase_calculations)
+        .arg(last_batch_.errors.size()));
     if (!queued_receiver_bams_.isEmpty()) {
         QTimer::singleShot(0, this, [this] { load_queued_receiver_bams(); });
     }
@@ -1694,6 +1798,66 @@ void MainWindow::render_results() {
     phasing_findings_section_->setVisible(has_phasing);
     phasing_title_->setVisible(has_phasing);
     phasing_results_->setVisible(has_phasing);
+
+    dev_local_phasing_results_->setRowCount(0);
+    std::vector<std::size_t> local_order(dev_local_phase_results_.size());
+    for (std::size_t index = 0; index < local_order.size(); ++index) local_order[index] = index;
+    std::sort(local_order.begin(), local_order.end(), [this](const std::size_t left, const std::size_t right) {
+        const auto& left_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(left)];
+        const auto& right_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(right)];
+        const bool left_current = !current_bam_path_.isEmpty() && left_path == current_bam_path_;
+        const bool right_current = !current_bam_path_.isEmpty() && right_path == current_bam_path_;
+        if (left_current != right_current) return left_current;
+        const auto left_bam = resource_label(left_path).toCaseFolded();
+        const auto right_bam = resource_label(right_path).toCaseFolded();
+        if (left_bam != right_bam) return left_bam < right_bam;
+        const auto& left_phase = dev_local_phase_results_[left];
+        const auto& right_phase = dev_local_phase_results_[right];
+        return std::tie(left_phase.gene, left_phase.first.position, left_phase.second.position)
+            < std::tie(right_phase.gene, right_phase.first.position, right_phase.second.position);
+    });
+    int local_cis = 0;
+    int local_trans = 0;
+    int local_unresolved = 0;
+    for (const auto source_row : local_order) {
+        const auto& phase = dev_local_phase_results_[source_row];
+        const auto& bam_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(source_row)];
+        const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
+        if (phase.classification == DevLocalPhaseClassification::cis) ++local_cis;
+        else if (phase.classification == DevLocalPhaseClassification::trans) ++local_trans;
+        else ++local_unresolved;
+        const int row = dev_local_phasing_results_->rowCount();
+        dev_local_phasing_results_->insertRow(row);
+        const auto pair = display_query(phase.first) + "  ↔  " + display_query(phase.second);
+        const QList<QString> values{current_bam ? "Current" : "Historical",
+            compact_resource_label(bam_path, dev_local_phasing_results_->font()),
+            phase.gene.empty() ? "Unannotated" : QString::fromStdString(phase.gene), pair,
+            display_dev_local_phase_name(phase.classification), QString::number(phase.discovered_snps),
+            QString::number(phase.common_snps), QString::number(phase.supporting_chains),
+            phase.chain_description.empty() ? "—" : QString::fromStdString(phase.chain_description)};
+        const auto diagnostic = QString("%1\nTumor ALT anchors only: yes\nHigh-confidence rare markers: %2\n"
+                                        "High-confidence common markers: %3\nSupported chains: %4\n"
+                                        "Common same-haplotype evidence cannot call cis: yes\nMolecule grouping: %5\n"
+                                        "Reads missing selected tag: %6")
+            .arg(QString::fromStdString(phase.reason)).arg(phase.discovered_snps)
+            .arg(phase.common_snps).arg(phase.supporting_chains).arg(QString::fromStdString(phase.molecule_tag_used))
+            .arg(phase.reads_missing_molecule_tag);
+        for (int column = 0; column < values.size(); ++column) {
+            auto* item = new QTableWidgetItem(values[column]);
+            item->setTextAlignment(column >= 4 && column <= 7 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
+            if (column == 0) item->setData(Qt::UserRole, current_bam);
+            if (column == 1) item->setToolTip(sanitized_resource_uri(bam_path));
+            if (column == 4) item->setData(Qt::UserRole, static_cast<int>(phase.classification));
+            if (column >= 3) item->setToolTip(diagnostic);
+            dev_local_phasing_results_->setItem(row, column, item);
+        }
+    }
+    dev_local_phasing_summary_->setText(QString(
+        "Experimental tumor-context inference: %1 cis-linked through rare positive barcodes, %2 trans through opposite "
+        "common-marker haplotypes, and %3 unresolved. Common same-haplotype linkage never produces a cis call.")
+        .arg(local_cis).arg(local_trans).arg(local_unresolved));
+    dev_local_phasing_results_->setFixedHeight(std::min(330, 42 + dev_local_phasing_results_->rowCount() * 38));
+    dev_local_phasing_section_->setVisible(!dev_local_phase_results_.empty());
     apply_theme();
     QString issue_text;
     for (const auto& error : last_batch_.errors) issue_text += QString::fromStdString(error) + '\n';

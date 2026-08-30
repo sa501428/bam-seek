@@ -16,6 +16,7 @@ namespace bamseek {
 enum class MoleculeMode { raw_reads, auto_detect, selected_tag };
 enum class Allele { reference, alternate, other, no_call };
 enum class PhaseClassification { cis, trans, indeterminate, too_far_apart };
+enum class DevLocalPhaseClassification { cis, trans, unresolved };
 
 struct FilterSettings {
     int minimum_mapping_quality = 20;
@@ -118,6 +119,22 @@ struct PhaseEvidence {
     std::string reason;
 };
 
+struct DevLocalPhaseEvidence {
+    VariantQuery first;
+    VariantQuery second;
+    std::string gene;
+    std::int64_t genomic_distance = -1;
+    DevLocalPhaseClassification classification = DevLocalPhaseClassification::unresolved;
+    int discovered_snps{};
+    int common_snps{};
+    int supporting_chains{};
+    std::vector<std::int64_t> chain_positions;
+    std::string chain_description;
+    std::string molecule_tag_used;
+    int reads_missing_molecule_tag{};
+    std::string reason;
+};
+
 using QueryEvidence = std::variant<VariantEvidence, RegionEvidence>;
 
 struct BatchEvidence {
@@ -143,6 +160,8 @@ public:
     [[nodiscard]] BatchEvidence evaluate(const std::vector<Query>& queries, const FilterSettings& filters) const;
     [[nodiscard]] PhaseEvidence phase_pair(
         const VariantQuery& first, const VariantQuery& second, const FilterSettings& filters) const;
+    [[nodiscard]] std::vector<DevLocalPhaseEvidence> dev_local_phase(
+        const std::vector<VariantQuery>& variants, const FilterSettings& filters) const;
     [[nodiscard]] PileupData pileup(const VariantQuery& query, const FilterSettings& filters, std::int64_t padding = 80) const;
 
 private:
@@ -152,5 +171,6 @@ private:
 
 [[nodiscard]] std::string allele_name(Allele allele);
 [[nodiscard]] std::string phase_name(PhaseClassification classification);
+[[nodiscard]] std::string dev_local_phase_name(DevLocalPhaseClassification classification);
 
 }  // namespace bamseek
