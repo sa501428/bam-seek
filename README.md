@@ -27,6 +27,8 @@ For report-style rows, `IGV` may be at the start of the row, combined with the c
 
 Repeated variants are evaluated once. BAM Seek considers annotations duplicates when their gene matches and either their coding or protein notation matches; unannotated genomic inputs fall back to chromosome, position, REF, and ALT. A variant entered in both boxes is labeled **Both** in the results and excluded from the comparison narrative.
 
+The **Disease panel** tab is always included in a run, even when the current and historical variant boxes are empty. It checks a fixed GRCh37/hg19 hotspot set and organizes the results under NHL, CLL/MCL, myeloma, LPL/Waldenstrom, hairy-cell leukemia, hairy-cell variant, T-LGL/neutropenia, MPN, MPN with neutrophilia, CML/Ph+ BALL on TKI, and mastocytosis/core-binding-factor leukemia/eosinophilia. Each row reports read VAF, ALT and total informative molecules, molecule VAF, detection status, and an **Open IGV** action. Repeated hotspots are calculated once per BAM and displayed in each applicable disease group. The TP53 whole-gene item is labeled as pipeline-managed rather than represented by a misleading single hotspot. Disease-panel IGV links explicitly load hg19; manually entered variants retain the existing hg38 IGV default.
+
 Each BAM and variant receives a separate result row containing:
 
 - ALT read count and informative read depth

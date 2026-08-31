@@ -74,11 +74,11 @@ IgvJsServer::IgvJsServer(QObject* parent) : QObject(parent), server_(new QTcpSer
 }
 
 QUrl IgvJsServer::session_url(const QString& bam_path, const QString& index_path,
-                              const VariantQuery& query, const QString& sample_name) {
+                              const VariantQuery& query, const QString& sample_name, const QString& genome) {
     if (!server_->isListening() && !server_->listen(QHostAddress("127.0.0.1"), 0)) return {};
     const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
     while (sessions_.size() >= 128) sessions_.erase(sessions_.begin());
-    sessions_.insert(token, {bam_path, index_path, query, sample_name});
+    sessions_.insert(token, {bam_path, index_path, query, sample_name, genome});
     return QUrl(endpoint_url(server_, "/session/" + token));
 }
 
@@ -154,7 +154,7 @@ void IgvJsServer::serve_session(QTcpSocket* socket, const QString& token, const 
         {"sort", QJsonObject{{"chr", QString::fromStdString(session.query.contig)},
                               {"position", position}, {"option", "BASE"}, {"direction", "ASC"}}}};
     if (!index_url.isEmpty()) track.insert("indexURL", index_url);
-    const QJsonObject options{{"genome", "hg38"}, {"locus", QString("%1:%2-%3")
+    const QJsonObject options{{"genome", session.genome}, {"locus", QString("%1:%2-%3")
         .arg(QString::fromStdString(session.query.contig)).arg(locus_start).arg(locus_end)},
         {"showNavigation", true}, {"showRuler", true}, {"showCenterGuide", true},
         {"tracks", QJsonArray{track}}};

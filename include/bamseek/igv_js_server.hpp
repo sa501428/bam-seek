@@ -20,7 +20,8 @@ public:
     explicit IgvJsServer(QObject* parent = nullptr);
 
     [[nodiscard]] QUrl session_url(
-        const QString& bam_path, const QString& index_path, const VariantQuery& query, const QString& sample_name);
+        const QString& bam_path, const QString& index_path, const VariantQuery& query, const QString& sample_name,
+        const QString& genome = "hg19");
     [[nodiscard]] QString error_string() const;
 
 private:
@@ -29,6 +30,7 @@ private:
         QString index_path;
         VariantQuery query;
         QString sample_name;
+        QString genome;
     };
 
     void accept_connections();

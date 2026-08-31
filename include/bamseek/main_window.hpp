@@ -52,6 +52,7 @@ private:
     void run_queries();
     void show_results();
     void render_results();
+    void render_disease_panel();
     void copy_summary();
     void toggle_theme();
     void apply_theme();
@@ -88,6 +89,8 @@ private:
     QLabel* dev_local_phasing_summary_{};
     QTableWidget* dev_local_phasing_results_{};
     QTabWidget* tabs_{};
+    QWidget* disease_panel_container_{};
+    QVBoxLayout* disease_panel_layout_{};
     QLabel* status_{};
     QPushButton* run_button_{};
     QPushButton* copy_summary_button_{};
@@ -114,6 +117,8 @@ private:
     std::vector<std::shared_ptr<EvidenceEngine>> loaded_engines_;
     QStringList result_bam_paths_;
     std::vector<VariantOrigin> result_variant_origins_;
+    std::vector<VariantEvidence> disease_panel_results_;
+    QStringList disease_panel_result_bam_paths_;
     std::vector<PhaseEvidence> phase_results_;
     QStringList phase_result_bam_paths_;
     std::vector<DevLocalPhaseEvidence> dev_local_phase_results_;
@@ -134,6 +139,8 @@ private:
         BatchEvidence batch;
         QStringList result_bams;
         std::vector<VariantOrigin> result_variant_origins;
+        std::vector<VariantEvidence> disease_panel_results;
+        QStringList disease_panel_result_bams;
         std::vector<PhaseEvidence> phase_results;
         QStringList phase_result_bams;
         std::vector<DevLocalPhaseEvidence> dev_local_phase_results;

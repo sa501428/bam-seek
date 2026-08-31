@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
     QNetworkAccessManager manager;
     const auto page = get(manager, QNetworkRequest(session_url));
     const QList<QByteArray> required{
+        "\"genome\":\"hg38\"",
         "\"colorBy\":\"firstOfPairStrand\"", "\"showSoftClips\":true", "\"showMismatches\":true",
         "\"downsample\":false", "\"samplingDepth\":1000000000", "\"showCoverage\":true",
         "\"showAlignments\":true", "\"duplicates\":true", "\"vendorFailed\":true",
@@ -83,6 +84,13 @@ int main(int argc, char** argv) {
             std::cerr << "IGV page is missing configuration: " << value.constData() << '\n';
             return EXIT_FAILURE;
         }
+    }
+
+    const auto hg19_url = server.session_url(bam_path, index_path, query, "sample.bam", "hg19");
+    const auto hg19_page = get(manager, QNetworkRequest(hg19_url));
+    if (hg19_page.status != 200 || !hg19_page.body.contains("\"genome\":\"hg19\"")) {
+        std::cerr << "IGV page did not preserve the requested reference build\n";
+        return EXIT_FAILURE;
     }
 
     const auto token = session_url.path().section('/', -1);

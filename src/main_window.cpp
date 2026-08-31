@@ -1,5 +1,6 @@
 #include <bamseek/main_window.hpp>
 
+#include <bamseek/disease_panel.hpp>
 #include <bamseek/igv_command_receiver.hpp>
 #include <bamseek/igv_js_server.hpp>
 #include <bamseek/query.hpp>
@@ -709,6 +710,34 @@ MainWindow::MainWindow() {
     results_layout->addWidget(summary_panel);
     analysis_layout->addWidget(results_card, 1);
 
+    auto* disease_panel_page = new QScrollArea(tabs_);
+    disease_panel_page->setWidgetResizable(true);
+    disease_panel_page->setFrameShape(QFrame::NoFrame);
+    disease_panel_page->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    auto* disease_panel_content = new QWidget(disease_panel_page);
+    disease_panel_content->setObjectName("AppRoot");
+    disease_panel_page->setWidget(disease_panel_content);
+    auto* disease_page_layout = new QVBoxLayout(disease_panel_content);
+    disease_page_layout->setContentsMargins(4, 14, 8, 8);
+    disease_page_layout->setSpacing(14);
+    auto* disease_intro = new QFrame(disease_panel_content);
+    disease_intro->setObjectName("Card");
+    auto* disease_intro_layout = new QVBoxLayout(disease_intro);
+    disease_intro_layout->setContentsMargins(18, 16, 18, 16);
+    disease_intro_layout->addWidget(section_title("Always-on disease panel", disease_intro));
+    disease_intro_layout->addWidget(muted_label(
+        "Every VAF run checks these fixed GRCh37/hg19 alleles in every prepared BAM. Results are grouped by disease; repeated hotspots appear in each applicable group. Molecule counts use the grouping selected in Settings.",
+        disease_intro));
+    disease_page_layout->addWidget(disease_intro);
+    disease_panel_container_ = new QWidget(disease_panel_content);
+    disease_panel_layout_ = new QVBoxLayout(disease_panel_container_);
+    disease_panel_layout_->setContentsMargins(0, 0, 0, 0);
+    disease_panel_layout_->setSpacing(12);
+    disease_panel_layout_->addWidget(muted_label(
+        "Add at least one BAM and click Calculate VAFs to populate the disease panel.", disease_panel_container_));
+    disease_page_layout->addWidget(disease_panel_container_);
+    disease_page_layout->addStretch(1);
+
     auto* settings_page = new QScrollArea(tabs_);
     settings_page->setWidgetResizable(true);
     settings_page->setFrameShape(QFrame::NoFrame);
@@ -859,6 +888,7 @@ MainWindow::MainWindow() {
     settings_layout->addWidget(receiver_card, 1);
 
     tabs_->addTab(analysis_page, "VAF workspace");
+    tabs_->addTab(disease_panel_page, "Disease panel");
     tabs_->addTab(settings_page, "Settings");
     root_layout->addWidget(tabs_);
     setCentralWidget(root);
@@ -1294,8 +1324,12 @@ void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
     }
     refreshing_bam_list_ = false;
     apply_theme();
-    const bool has_results = !last_batch_.results.empty() || !phase_results_.empty() || !dev_local_phase_results_.empty();
-    if (has_results) render_results();
+    const bool has_results = !last_batch_.results.empty() || !disease_panel_results_.empty()
+        || !phase_results_.empty() || !dev_local_phase_results_.empty();
+    if (has_results) {
+        render_results();
+        render_disease_panel();
+    }
     status_->setText(current_bam_path_.isEmpty()
         ? QString("No current BAM selected; all BAMs are historical.%1").arg(has_results ? " Existing evidence reused." : "")
         : resource_label(current_bam_path_) + " designated as current."
@@ -1306,6 +1340,8 @@ void MainWindow::clear_results() {
     last_batch_ = {};
     result_bam_paths_.clear();
     result_variant_origins_.clear();
+    disease_panel_results_.clear();
+    disease_panel_result_bam_paths_.clear();
     phase_results_.clear();
     phase_result_bam_paths_.clear();
     dev_local_phase_results_.clear();
@@ -1318,6 +1354,15 @@ void MainWindow::clear_results() {
     result_tables_.clear();
     if (sample_results_layout_ != nullptr) {
         sample_results_layout_->addWidget(muted_label("Run the analysis to review results by sample.", sample_results_container_));
+    }
+    while (disease_panel_layout_ != nullptr && disease_panel_layout_->count() > 0) {
+        auto* item = disease_panel_layout_->takeAt(0);
+        delete item->widget();
+        delete item;
+    }
+    if (disease_panel_layout_ != nullptr) {
+        disease_panel_layout_->addWidget(muted_label(
+            "Add at least one BAM and click Calculate VAFs to populate the disease panel.", disease_panel_container_));
     }
     phasing_results_->setRowCount(0);
     phasing_findings_->setRowCount(0);
@@ -1367,7 +1412,7 @@ void MainWindow::run_queries() {
         || !molecule_tag.back().isLetterOrNumber())) {
         QMessageBox::warning(this, "Invalid molecule tag",
             "A specific BAM molecule tag must contain exactly two characters: a letter followed by a letter or number.");
-        tabs_->setCurrentIndex(1);
+        tabs_->setCurrentIndex(2);
         molecule_tag_->setFocus();
         return;
     }
@@ -1388,11 +1433,7 @@ void MainWindow::run_queries() {
     collect(current_parsed, current_variants, "Current variants");
     collect(historical_parsed, historical_variants, "Historical variants");
     auto classified = classify_variants(current_variants, historical_variants);
-    if (classified.empty()) {
-        QMessageBox::warning(this, "No valid variants", QString::fromStdString(errors.empty()
-            ? "Enter at least one current or historical variant." : errors.front()));
-        return;
-    }
+    const auto panel_variants = unique_disease_panel_variants();
     std::map<std::string, std::vector<VariantQuery>> variants_by_gene;
     for (const auto& item : classified) {
         if (!item.query.gene.empty()) variants_by_gene[normalized_gene(item.query.gene)].push_back(item.query);
@@ -1439,9 +1480,11 @@ void MainWindow::run_queries() {
     loaded_bams_->setEnabled(false);
     current_query_text_->setEnabled(false);
     historical_query_text_->setEnabled(false);
-    status_->setText(QString("Calculating %1 variant(s), %2 direct phase pair(s), and %3 dev-local gene group(s) across %4 prepared BAM(s)…")
-        .arg(classified.size()).arg(phasing_pairs.size()).arg(dev_local_phasing_groups.size()).arg(bams.size()));
+    status_->setText(QString("Calculating %1 entered variant(s), %2 disease-panel hotspot(s), %3 direct phase pair(s), and %4 dev-local gene group(s) across %5 prepared BAM(s)…")
+        .arg(classified.size()).arg(panel_variants.size()).arg(phasing_pairs.size())
+        .arg(dev_local_phasing_groups.size()).arg(bams.size()));
     watcher_.setFuture(QtConcurrent::run([classified = std::move(classified), errors = std::move(errors),
+                                          panel_variants,
                                           phasing_pairs = std::move(phasing_pairs),
                                           dev_local_phasing_groups = std::move(dev_local_phasing_groups),
                                           filter_values = last_filters_, bams, engines,
@@ -1484,6 +1527,51 @@ void MainWindow::run_queries() {
                 } catch (const std::exception& error) {
                     combined.batch.errors.push_back("[" + resource_label(bam).toStdString() + "] "
                         + sanitized_error(error.what(), bam));
+                }
+            }
+            for (const auto& query : panel_variants) {
+                const auto pair_key = evidence_cache_key(query, filter_values);
+                const auto calculated_bam = combined.cache_updates.find(bam_key);
+                if (calculated_bam != combined.cache_updates.end()) {
+                    const auto calculated = calculated_bam->second.find(pair_key);
+                    if (calculated != calculated_bam->second.end()) {
+                        auto evidence = calculated->second;
+                        evidence.query = query;
+                        combined.disease_panel_results.push_back(std::move(evidence));
+                        combined.disease_panel_result_bams.append(bam);
+                        ++combined.cache_hits;
+                        continue;
+                    }
+                }
+                if (cached_bam != cache_snapshot.end()) {
+                    const auto cached = cached_bam->second.find(pair_key);
+                    if (cached != cached_bam->second.end()) {
+                        auto evidence = cached->second;
+                        evidence.query = query;
+                        combined.disease_panel_results.push_back(std::move(evidence));
+                        combined.disease_panel_result_bams.append(bam);
+                        ++combined.cache_hits;
+                        continue;
+                    }
+                }
+                ++combined.calculations;
+                try {
+                    auto evaluated = engines[source_index]->evaluate({Query{query}}, filter_values);
+                    for (auto& error : evaluated.errors) {
+                        combined.batch.errors.push_back("[" + resource_label(bam).toStdString()
+                            + "] [Disease panel] " + error);
+                    }
+                    if (evaluated.results.empty()) continue;
+                    auto* result = std::get_if<VariantEvidence>(&evaluated.results.front());
+                    if (result == nullptr) continue;
+                    result->reads.clear();
+                    result->reads.shrink_to_fit();
+                    combined.cache_updates[bam_key][pair_key] = *result;
+                    combined.disease_panel_results.push_back(std::move(*result));
+                    combined.disease_panel_result_bams.append(bam);
+                } catch (const std::exception& error) {
+                    combined.batch.errors.push_back("[" + resource_label(bam).toStdString()
+                        + "] [Disease panel] " + sanitized_error(error.what(), bam));
                 }
             }
             for (const auto& [first, second] : phasing_pairs) {
@@ -1542,6 +1630,8 @@ void MainWindow::show_results() {
     last_batch_ = std::move(combined.batch);
     result_bam_paths_ = std::move(combined.result_bams);
     result_variant_origins_ = std::move(combined.result_variant_origins);
+    disease_panel_results_ = std::move(combined.disease_panel_results);
+    disease_panel_result_bam_paths_ = std::move(combined.disease_panel_result_bams);
     phase_results_ = std::move(combined.phase_results);
     phase_result_bam_paths_ = std::move(combined.phase_result_bams);
     dev_local_phase_results_ = std::move(combined.dev_local_phase_results);
@@ -1553,12 +1643,123 @@ void MainWindow::show_results() {
     historical_query_text_->setEnabled(true);
     refresh_loaded_bams();
     render_results();
-    status_->setText(QString("%1 VAF, %2 direct phase, and %3 dev-local phase result(s) ready · %4 reused · %5 calculated · %6 issue(s)")
-        .arg(last_batch_.results.size()).arg(phase_results_.size()).arg(dev_local_phase_results_.size()).arg(combined.cache_hits)
+    render_disease_panel();
+    status_->setText(QString("%1 entered VAF, %2 disease-panel, %3 direct phase, and %4 dev-local phase result(s) ready · %5 reused · %6 calculated · %7 issue(s)")
+        .arg(last_batch_.results.size()).arg(disease_panel_results_.size()).arg(phase_results_.size())
+        .arg(dev_local_phase_results_.size()).arg(combined.cache_hits)
         .arg(combined.calculations + combined.phase_calculations + combined.dev_local_phase_calculations)
         .arg(last_batch_.errors.size()));
     if (!queued_receiver_bams_.isEmpty()) {
         QTimer::singleShot(0, this, [this] { load_queued_receiver_bams(); });
+    }
+}
+
+void MainWindow::render_disease_panel() {
+    while (disease_panel_layout_->count() > 0) {
+        auto* item = disease_panel_layout_->takeAt(0);
+        delete item->widget();
+        delete item;
+    }
+    if (loaded_bam_paths_.isEmpty()) {
+        disease_panel_layout_->addWidget(muted_label(
+            "Add at least one BAM and click Calculate VAFs to populate the disease panel.", disease_panel_container_));
+        return;
+    }
+
+    const QStringList headers{"Sample", "Gene", "Variant", "GRCh37/hg19 locus", "Read VAF",
+        "ALT / total molecules", "Molecule VAF", "Evidence", "Review"};
+    for (const auto& group : disease_panel_groups()) {
+        auto* card = new QFrame(disease_panel_container_);
+        card->setObjectName("Card");
+        auto* layout = new QVBoxLayout(card);
+        layout->setContentsMargins(14, 12, 14, 14);
+        layout->setSpacing(8);
+        layout->addWidget(section_title(QString::fromStdString(group.disease), card));
+        if (!group.note.empty()) layout->addWidget(muted_label(QString::fromStdString(group.note), card));
+
+        auto* table = new QTableWidget(card);
+        table->setColumnCount(headers.size());
+        table->setHorizontalHeaderLabels(headers);
+        table->setAlternatingRowColors(true);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setShowGrid(false);
+        table->verticalHeader()->setVisible(false);
+        table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+
+        for (const auto& bam_path : loaded_bam_paths_) {
+            const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
+            for (const auto& query : group.variants) {
+                const VariantEvidence* evidence = nullptr;
+                for (std::size_t index = 0; index < disease_panel_results_.size(); ++index) {
+                    if (disease_panel_result_bam_paths_[static_cast<qsizetype>(index)] == bam_path
+                        && same_genomic_allele(disease_panel_results_[index].query, query)) {
+                        evidence = &disease_panel_results_[index];
+                        break;
+                    }
+                }
+                const int row = table->rowCount();
+                table->insertRow(row);
+                const auto sample = resource_label(bam_path) + (current_bam ? " · Current" : " · Historical");
+                const auto variant = QString::fromStdString(query.protein_change + "  ·  " + query.coding_change);
+                const auto locus = QString::fromStdString(query.contig) + ':' + QString::number(query.position + 1);
+                QString read_vaf = "Not run";
+                QString molecules = "Not run";
+                QString molecule_vaf = "Not run";
+                QString finding = "Not evaluated";
+                if (evidence != nullptr) {
+                    read_vaf = percent(evidence->counts.allele_fraction());
+                    finding = evidence_present(*evidence) ? "Present" : "Not detected";
+                    if (evidence->molecule_counts_available) {
+                        molecules = QString("%1 / %2").arg(evidence->counts.alternate_molecules)
+                            .arg(evidence->counts.molecule_depth());
+                        molecule_vaf = percent(evidence->counts.molecule_allele_fraction());
+                    } else {
+                        molecules = "N/A";
+                        molecule_vaf = "N/A";
+                    }
+                }
+                const QList<QString> values{sample, QString::fromStdString(query.gene), variant, locus,
+                    read_vaf, molecules, molecule_vaf, finding};
+                for (int column = 0; column < values.size(); ++column) {
+                    auto* item = new QTableWidgetItem(values[column]);
+                    item->setTextAlignment(column >= 4 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
+                    table->setItem(row, column, item);
+                }
+
+                auto* igv_button = new QPushButton("Open IGV", table);
+                igv_button->setObjectName("IgvButton");
+                igv_button->setToolTip("Open this BAM and fixed panel allele in igv.js");
+                const auto loaded_index = loaded_bam_paths_.indexOf(bam_path);
+                const auto index_path = loaded_index >= 0 && loaded_index < loaded_index_paths_.size()
+                    ? loaded_index_paths_[loaded_index] : QString{};
+                connect(igv_button, &QPushButton::clicked, this, [this, bam_path, index_path, query] {
+                    const auto url = igv_js_server_->session_url(
+                        bam_path, index_path, query, resource_label(bam_path), "hg19");
+                    if (url.isEmpty()) {
+                        QMessageBox::warning(this, "Unable to start IGV review",
+                            "The local IGV review server could not start: " + igv_js_server_->error_string());
+                        return;
+                    }
+                    if (!QDesktopServices::openUrl(url)) {
+                        QMessageBox::warning(this, "Unable to open browser",
+                            "The default system browser could not be opened for the IGV review.");
+                    } else {
+                        status_->setText("Opened " + display_query(query) + " from "
+                            + resource_label(bam_path) + " in igv.js.");
+                    }
+                });
+                table->setCellWidget(row, headers.size() - 1, igv_button);
+            }
+        }
+        table->setMinimumHeight(90);
+        table->setMaximumHeight(430);
+        table->setFixedHeight(std::min(430, 42 + table->rowCount() * 34));
+        layout->addWidget(table);
+        disease_panel_layout_->addWidget(card);
     }
 }
 

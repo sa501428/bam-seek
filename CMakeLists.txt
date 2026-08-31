@@ -23,6 +23,7 @@ endif()
 
 add_library(bam_seek_core
     src/comparison.cpp
+    src/disease_panel.cpp
     src/evidence_engine.cpp
     src/query_parser.cpp
 )
@@ -130,6 +131,10 @@ if(BAM_SEEK_BUILD_GUI)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(bam_seek_disease_panel_tests tests/test_disease_panel.cpp)
+    target_link_libraries(bam_seek_disease_panel_tests PRIVATE bamseek::core)
+    add_test(NAME bam_seek_disease_panel_tests COMMAND bam_seek_disease_panel_tests)
+
     add_executable(bam_seek_comparison_tests tests/test_comparison.cpp)
     target_link_libraries(bam_seek_comparison_tests PRIVATE bamseek::core)
     add_test(NAME bam_seek_comparison_tests COMMAND bam_seek_comparison_tests)
