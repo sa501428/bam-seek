@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <cctype>
 #include <iomanip>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 
 namespace bamseek {
 namespace {
@@ -53,6 +55,62 @@ bool usable_missense_consequence(const VariantQuery& query) {
     static const std::regex protein_change(
         R"(^p\.([A-Za-z*]|[A-Z][a-z]{2})[1-9][0-9]*([A-Za-z*]|[A-Z][a-z]{2})$)");
     return std::regex_match(query.protein_change, protein_change);
+}
+
+std::string one_letter_amino_acid(const std::string& amino_acid) {
+    if (amino_acid.size() == 1) return uppercase(amino_acid);
+    static const std::unordered_map<std::string, std::string> codes{
+        {"Ala", "A"}, {"Arg", "R"}, {"Asn", "N"}, {"Asp", "D"}, {"Cys", "C"},
+        {"Gln", "Q"}, {"Glu", "E"}, {"Gly", "G"}, {"His", "H"}, {"Ile", "I"},
+        {"Leu", "L"}, {"Lys", "K"}, {"Met", "M"}, {"Phe", "F"}, {"Pro", "P"},
+        {"Ser", "S"}, {"Thr", "T"}, {"Trp", "W"}, {"Tyr", "Y"}, {"Val", "V"},
+        {"Ter", "*"},
+    };
+    const auto found = codes.find(amino_acid);
+    return found == codes.end() ? std::string{} : found->second;
+}
+
+struct ProteinLookup {
+    std::string alteration;
+    bool codon_fallback = false;
+};
+
+std::optional<ProteinLookup> cbioportal_protein_lookup(const VariantQuery& query) {
+    if (query.gene.empty() || !query.protein_change.starts_with("p.")) return std::nullopt;
+    auto change = query.protein_change.substr(2);
+    if (change.size() >= 2 && change.front() == '(' && change.back() == ')') {
+        change = change.substr(1, change.size() - 2);
+    }
+
+    // Exact substitutions and stop changes can be normalized to cBioPortal's
+    // conventional one-letter alteration form.
+    static const std::regex exact_substitution(
+        R"(^([A-Z][a-z]{2}|[A-Za-z*])([1-9][0-9]*)([A-Z][a-z]{2}|[A-Za-z*])$)");
+    std::smatch match;
+    if (std::regex_match(change, match, exact_substitution)) {
+        const auto reference = one_letter_amino_acid(match[1].str());
+        const auto alternate = one_letter_amino_acid(match[3].str());
+        if (!reference.empty() && !alternate.empty()) {
+            return ProteinLookup{reference + match[2].str() + alternate, false};
+        }
+    }
+
+    // Common single-codon consequences remain useful exact OQL mutation codes.
+    static const std::regex exact_single_codon(
+        R"(^([A-Z][a-z]{2}|[A-Za-z*])([1-9][0-9]*)(fs(?:Ter|\*)?[0-9]*|del|dup|ins[A-Za-z*]+)$)");
+    if (std::regex_match(change, match, exact_single_codon)) {
+        const auto reference = one_letter_amino_acid(match[1].str());
+        if (!reference.empty()) return ProteinLookup{reference + match[2].str() + match[3].str(), false};
+    }
+
+    // Fall back to a codon only when the leading reference amino acid and
+    // position are explicit. This deliberately rejects position-only text.
+    static const std::regex clear_codon(R"(^([A-Z][a-z]{2}|[A-Za-z*])([1-9][0-9]*).*$)");
+    if (std::regex_match(change, match, clear_codon)) {
+        const auto reference = one_letter_amino_acid(match[1].str());
+        if (!reference.empty()) return ProteinLookup{reference + match[2].str(), true};
+    }
+    return std::nullopt;
 }
 
 ExternalResourceLink varsome(const VariantQuery& query) {
@@ -106,6 +164,36 @@ ExternalResourceLink gnomad(const VariantQuery& query) {
         "https://gnomad.broadinstitute.org/variant/" + percent_encode(identifier) + "?dataset=gnomad_r2_1", true, {}};
 }
 
+ExternalResourceLink clinvar(const VariantQuery& query) {
+    const auto identifier = bare_contig(query.contig) + ':' + std::to_string(query.position + 1) + ':'
+        + uppercase(query.reference) + ':' + uppercase(query.alternate) + "(GRCh37)";
+    return {"ClinVar", identifier, "Clinical variant classifications and submitted evidence.",
+        "https://www.ncbi.nlm.nih.gov/clinvar/?term=" + percent_encode(identifier), true, {}};
+}
+
+ExternalResourceLink cbioportal(const VariantQuery& query) {
+    const auto protein = cbioportal_protein_lookup(query);
+    if (!protein) {
+        return {"cBioPortal", {}, "Cross-cancer cohort observations for a protein alteration.", {}, false,
+            "Requires a gene and usable protein change with a clear amino-acid position."};
+    }
+    const auto oql = query.gene + ":MUT=" + protein->alteration;
+    const auto note = protein->codon_fallback
+        ? "Cross-cancer observations at this codon (codon fallback); no tumor type is supplied."
+        : "Cross-cancer observations for this protein alteration; no tumor type is supplied.";
+    return {"cBioPortal", oql, note,
+        "https://www.cbioportal.org/ln?q=" + percent_encode(oql), true, {}};
+}
+
+ExternalResourceLink pubmed(const VariantQuery& query) {
+    const auto identifier = !query.gene.empty() && !query.protein_change.empty()
+        ? query.gene + ' ' + query.protein_change
+        : grch37_hgvsg(query);
+    return {"PubMed literature search", identifier,
+        "Literature search for this structured variant identifier; results are not curated variant evidence.",
+        "https://pubmed.ncbi.nlm.nih.gov/?term=" + percent_encode(identifier), true, {}};
+}
+
 }  // namespace
 
 std::string external_variant_identifier(const VariantQuery& query) {
@@ -143,7 +231,7 @@ std::string grch37_hgvsg(const VariantQuery& query) {
 
 std::vector<ExternalResourceLink> external_resource_links(const VariantQuery& query) {
     return {varsome(query), genome_nexus(query), oncokb(query), spliceai(query), franklin(query),
-        protvar(query), gnomad(query)};
+        protvar(query), gnomad(query), clinvar(query), cbioportal(query), pubmed(query)};
 }
 
 }  // namespace bamseek
