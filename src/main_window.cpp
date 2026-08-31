@@ -1738,7 +1738,7 @@ void MainWindow::render_disease_panel() {
                     ? loaded_index_paths_[loaded_index] : QString{};
                 connect(igv_button, &QPushButton::clicked, this, [this, bam_path, index_path, query] {
                     const auto url = igv_js_server_->session_url(
-                        bam_path, index_path, query, resource_label(bam_path), "hg19");
+                        bam_path, index_path, query, resource_label(bam_path));
                     if (url.isEmpty()) {
                         QMessageBox::warning(this, "Unable to start IGV review",
                             "The local IGV review server could not start: " + igv_js_server_->error_string());
