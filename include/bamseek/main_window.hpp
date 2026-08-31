@@ -53,6 +53,9 @@ private:
     void show_results();
     void render_results();
     void render_disease_panel();
+    void render_external_resources();
+    void refresh_external_resource_rows();
+    void select_external_variant(const VariantQuery& query);
     void copy_summary();
     void toggle_theme();
     void apply_theme();
@@ -91,6 +94,12 @@ private:
     QTabWidget* tabs_{};
     QWidget* disease_panel_container_{};
     QVBoxLayout* disease_panel_layout_{};
+    QComboBox* external_variant_selector_{};
+    QLabel* external_variant_identifier_{};
+    QLabel* external_parse_status_{};
+    QTableWidget* external_resource_table_{};
+    QPushButton* external_copy_button_{};
+    QPushButton* external_open_button_{};
     QLabel* status_{};
     QPushButton* run_button_{};
     QPushButton* copy_summary_button_{};
@@ -123,6 +132,9 @@ private:
     QStringList phase_result_bam_paths_;
     std::vector<DevLocalPhaseEvidence> dev_local_phase_results_;
     QStringList dev_local_phase_result_bam_paths_;
+    std::vector<VariantQuery> external_variants_;
+    int external_tab_index_ = -1;
+    int settings_tab_index_ = -1;
     std::unordered_map<std::string, std::unordered_map<std::string, VariantEvidence>> evidence_cache_;
     bool clear_bam_input_after_load_ = false;
     bool refreshing_bam_list_ = false;

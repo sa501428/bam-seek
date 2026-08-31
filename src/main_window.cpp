@@ -1,6 +1,7 @@
 #include <bamseek/main_window.hpp>
 
 #include <bamseek/disease_panel.hpp>
+#include <bamseek/external_resources.hpp>
 #include <bamseek/igv_command_receiver.hpp>
 #include <bamseek/igv_js_server.hpp>
 #include <bamseek/query.hpp>
@@ -31,6 +32,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSize>
 #include <QSplitter>
 #include <QTabWidget>
@@ -738,6 +740,72 @@ MainWindow::MainWindow() {
     disease_page_layout->addWidget(disease_panel_container_);
     disease_page_layout->addStretch(1);
 
+    auto* external_page = new QScrollArea(tabs_);
+    external_page->setWidgetResizable(true);
+    external_page->setFrameShape(QFrame::NoFrame);
+    external_page->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    auto* external_content = new QWidget(external_page);
+    external_content->setObjectName("AppRoot");
+    external_page->setWidget(external_content);
+    auto* external_layout = new QVBoxLayout(external_content);
+    external_layout->setContentsMargins(4, 14, 8, 8);
+    external_layout->setSpacing(14);
+
+    auto* external_intro = new QFrame(external_content);
+    external_intro->setObjectName("Card");
+    auto* external_intro_layout = new QVBoxLayout(external_intro);
+    external_intro_layout->setContentsMargins(18, 16, 18, 16);
+    external_intro_layout->setSpacing(9);
+    external_intro_layout->addWidget(section_title("External resources", external_intro));
+    external_intro_layout->addWidget(muted_label(
+        "Choose one variant and one provider, then open a single deep link. Only the displayed structured identifier is sent; BAM paths, filenames, sample identifiers, comments, and original input text are never included.",
+        external_intro));
+    auto* external_variant_row = new QHBoxLayout();
+    external_variant_row->addWidget(muted_label("Variant", external_intro));
+    external_variant_selector_ = new QComboBox(external_intro);
+    external_variant_selector_->setMinimumWidth(430);
+    external_variant_row->addWidget(external_variant_selector_, 1);
+    external_copy_button_ = new QPushButton("Copy identifier", external_intro);
+    external_copy_button_->setEnabled(false);
+    external_variant_row->addWidget(external_copy_button_);
+    external_intro_layout->addLayout(external_variant_row);
+    external_variant_identifier_ = muted_label({}, external_intro);
+    external_variant_identifier_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    external_intro_layout->addWidget(external_variant_identifier_);
+    external_parse_status_ = muted_label({}, external_intro);
+    external_intro_layout->addWidget(external_parse_status_);
+    external_layout->addWidget(external_intro);
+
+    auto* external_resources_card = new QFrame(external_content);
+    external_resources_card->setObjectName("Card");
+    auto* external_resources_layout = new QVBoxLayout(external_resources_card);
+    external_resources_layout->setContentsMargins(14, 12, 14, 14);
+    external_resources_layout->setSpacing(8);
+    external_resources_layout->addWidget(section_title("Available links", external_resources_card));
+    external_resource_table_ = new QTableWidget(external_resources_card);
+    external_resource_table_->setColumnCount(4);
+    external_resource_table_->setHorizontalHeaderLabels({"Resource", "Identifier sent", "Purpose", "Availability"});
+    external_resource_table_->setAlternatingRowColors(true);
+    external_resource_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    external_resource_table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    external_resource_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    external_resource_table_->setShowGrid(false);
+    external_resource_table_->verticalHeader()->setVisible(false);
+    external_resource_table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    external_resource_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    external_resource_table_->setMinimumHeight(300);
+    external_resources_layout->addWidget(external_resource_table_, 1);
+    auto* external_open_row = new QHBoxLayout();
+    external_open_row->addWidget(muted_label(
+        "Deep links only — no API credentials, annotation downloads, caching, or stored interpretations.",
+        external_resources_card), 1);
+    external_open_button_ = new QPushButton("Open selected resource", external_resources_card);
+    external_open_button_->setObjectName("PrimaryButton");
+    external_open_button_->setEnabled(false);
+    external_open_row->addWidget(external_open_button_);
+    external_resources_layout->addLayout(external_open_row);
+    external_layout->addWidget(external_resources_card, 1);
+
     auto* settings_page = new QScrollArea(tabs_);
     settings_page->setWidgetResizable(true);
     settings_page->setFrameShape(QFrame::NoFrame);
@@ -889,7 +957,8 @@ MainWindow::MainWindow() {
 
     tabs_->addTab(analysis_page, "VAF workspace");
     tabs_->addTab(disease_panel_page, "Disease panel");
-    tabs_->addTab(settings_page, "Settings");
+    external_tab_index_ = tabs_->addTab(external_page, "External resources");
+    settings_tab_index_ = tabs_->addTab(settings_page, "Settings");
     root_layout->addWidget(tabs_);
     setCentralWidget(root);
 
@@ -903,6 +972,43 @@ MainWindow::MainWindow() {
     connect(loaded_bams_, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) { set_current_bam(item); });
     connect(run_button_, &QPushButton::clicked, this, [this] { run_queries(); });
     connect(copy_summary_button_, &QPushButton::clicked, this, [this] { copy_summary(); });
+    connect(current_query_text_, &QPlainTextEdit::textChanged, this, [this] { render_external_resources(); });
+    connect(historical_query_text_, &QPlainTextEdit::textChanged, this, [this] { render_external_resources(); });
+    connect(external_variant_selector_, &QComboBox::currentIndexChanged, this, [this](const int) {
+        refresh_external_resource_rows();
+    });
+    connect(external_resource_table_, &QTableWidget::itemSelectionChanged, this, [this] {
+        const auto row = external_resource_table_->currentRow();
+        if (row < 0 || external_variant_selector_->currentIndex() < 0) {
+            external_open_button_->setEnabled(false);
+            return;
+        }
+        const auto links = external_resource_links(
+            external_variants_[static_cast<std::size_t>(external_variant_selector_->currentIndex())]);
+        external_open_button_->setEnabled(static_cast<std::size_t>(row) < links.size() && links[static_cast<std::size_t>(row)].enabled);
+    });
+    connect(external_copy_button_, &QPushButton::clicked, this, [this] {
+        const auto index = external_variant_selector_->currentIndex();
+        if (index < 0) return;
+        QApplication::clipboard()->setText(QString::fromStdString(
+            external_variant_identifier(external_variants_[static_cast<std::size_t>(index)])));
+        status_->setText("Copied structured variant identifier.");
+    });
+    connect(external_open_button_, &QPushButton::clicked, this, [this] {
+        const auto variant_index = external_variant_selector_->currentIndex();
+        const auto resource_index = external_resource_table_->currentRow();
+        if (variant_index < 0 || resource_index < 0) return;
+        const auto links = external_resource_links(external_variants_[static_cast<std::size_t>(variant_index)]);
+        if (static_cast<std::size_t>(resource_index) >= links.size()) return;
+        const auto& link = links[static_cast<std::size_t>(resource_index)];
+        if (!link.enabled || link.url.empty()) return;
+        if (!QDesktopServices::openUrl(QUrl(QString::fromStdString(link.url)))) {
+            QMessageBox::warning(this, "Unable to open browser",
+                "The default system browser could not open the selected external resource.");
+        } else {
+            status_->setText("Opened one " + QString::fromStdString(link.provider) + " variant link.");
+        }
+    });
     connect(theme_button_, &QPushButton::clicked, this, [this] { toggle_theme(); });
     connect(&bam_load_watcher_, &QFutureWatcher<BamLoadBatch>::finished, this, [this] { bams_loaded(); });
     connect(&watcher_, &QFutureWatcher<MultiBamBatch>::finished, this, [this] { show_results(); });
@@ -923,6 +1029,7 @@ MainWindow::MainWindow() {
         molecule_tag_->setText(molecule_tag_->text().trimmed().toUpper());
         save_analysis_settings();
     });
+    render_external_resources();
 
     command_receiver_ = new IgvCommandReceiver(this);
     connect(receiver_enabled_, &QCheckBox::toggled, this, [this](const bool enabled) { set_receiver_enabled(enabled); });
@@ -1412,7 +1519,7 @@ void MainWindow::run_queries() {
         || !molecule_tag.back().isLetterOrNumber())) {
         QMessageBox::warning(this, "Invalid molecule tag",
             "A specific BAM molecule tag must contain exactly two characters: a letter followed by a letter or number.");
-        tabs_->setCurrentIndex(2);
+        tabs_->setCurrentIndex(settings_tab_index_);
         molecule_tag_->setFocus();
         return;
     }
@@ -1763,6 +1870,109 @@ void MainWindow::render_disease_panel() {
     }
 }
 
+void MainWindow::render_external_resources() {
+    VariantQuery previously_selected;
+    bool had_selection = false;
+    const auto previous_index = external_variant_selector_->currentIndex();
+    if (previous_index >= 0 && static_cast<std::size_t>(previous_index) < external_variants_.size()) {
+        previously_selected = external_variants_[static_cast<std::size_t>(previous_index)];
+        had_selection = true;
+    }
+
+    auto current = parse_queries(current_query_text_->toPlainText().toStdString());
+    auto historical = parse_queries(historical_query_text_->toPlainText().toStdString());
+    std::vector<VariantQuery> current_variants;
+    std::vector<VariantQuery> historical_variants;
+    std::size_t issue_count = current.errors.size() + historical.errors.size();
+    const auto collect = [&issue_count](ParsedQueries& parsed, std::vector<VariantQuery>& variants) {
+        for (auto& query : parsed.queries) {
+            if (auto* variant = std::get_if<VariantQuery>(&query)) variants.push_back(std::move(*variant));
+            else ++issue_count;
+        }
+    };
+    collect(current, current_variants);
+    collect(historical, historical_variants);
+    const auto classified = classify_variants(current_variants, historical_variants);
+    external_variants_.clear();
+    external_variants_.reserve(classified.size());
+    for (const auto& item : classified) external_variants_.push_back(item.query);
+
+    const QSignalBlocker blocker(external_variant_selector_);
+    external_variant_selector_->clear();
+    int selected_index = -1;
+    for (std::size_t index = 0; index < classified.size(); ++index) {
+        const auto label = display_query(classified[index].query) + "  ·  "
+            + variant_origin_label(classified[index].origin);
+        external_variant_selector_->addItem(label);
+        if (had_selection && same_genomic_allele(previously_selected, classified[index].query)) {
+            selected_index = static_cast<int>(index);
+        }
+    }
+    if (!external_variants_.empty()) external_variant_selector_->setCurrentIndex(std::max(0, selected_index));
+    external_variant_selector_->setEnabled(!external_variants_.empty());
+    external_parse_status_->setText(issue_count == 0
+        ? QString("%1 structured variant(s) available from the VAF workspace.").arg(external_variants_.size())
+        : QString("%1 structured variant(s) available; %2 invalid or region input(s) are not linkable.")
+            .arg(external_variants_.size()).arg(issue_count));
+    refresh_external_resource_rows();
+}
+
+void MainWindow::refresh_external_resource_rows() {
+    external_resource_table_->setRowCount(0);
+    external_open_button_->setEnabled(false);
+    const auto index = external_variant_selector_->currentIndex();
+    if (index < 0 || static_cast<std::size_t>(index) >= external_variants_.size()) {
+        external_variant_identifier_->setText("Enter a specific genomic REF>ALT variant in the VAF workspace.");
+        external_copy_button_->setEnabled(false);
+        return;
+    }
+    const auto& query = external_variants_[static_cast<std::size_t>(index)];
+    external_variant_identifier_->setText("Structured identifier: "
+        + QString::fromStdString(external_variant_identifier(query)) + " · GRCh37 / hg19");
+    external_copy_button_->setEnabled(true);
+    const auto links = external_resource_links(query);
+    int first_enabled = -1;
+    for (std::size_t link_index = 0; link_index < links.size(); ++link_index) {
+        const auto& link = links[link_index];
+        const auto row = external_resource_table_->rowCount();
+        external_resource_table_->insertRow(row);
+        const QList<QString> values{
+            QString::fromStdString(link.provider),
+            link.enabled ? QString::fromStdString(link.identifier) : "Not sent",
+            QString::fromStdString(link.note),
+            link.enabled ? "Available" : QString::fromStdString(link.disabled_reason),
+        };
+        for (int column = 0; column < values.size(); ++column) {
+            auto* item = new QTableWidgetItem(values[column]);
+            item->setTextAlignment(column == 0 || column == 2 ? Qt::AlignVCenter | Qt::AlignLeft
+                                                               : Qt::AlignCenter);
+            if (!link.enabled) {
+                item->setFlags(item->flags() & ~Qt::ItemIsEnabled & ~Qt::ItemIsSelectable);
+                item->setToolTip(QString::fromStdString(link.disabled_reason));
+            }
+            external_resource_table_->setItem(row, column, item);
+        }
+        if (link.enabled && first_enabled < 0) first_enabled = static_cast<int>(link_index);
+    }
+    if (first_enabled >= 0) external_resource_table_->selectRow(first_enabled);
+}
+
+void MainWindow::select_external_variant(const VariantQuery& query) {
+    for (std::size_t index = 0; index < external_variants_.size(); ++index) {
+        if (!same_genomic_allele(external_variants_[index], query)) continue;
+        external_variant_selector_->setCurrentIndex(static_cast<int>(index));
+        tabs_->setCurrentIndex(external_tab_index_);
+        return;
+    }
+    render_external_resources();
+    for (std::size_t index = 0; index < external_variants_.size(); ++index) {
+        if (!same_genomic_allele(external_variants_[index], query)) continue;
+        external_variant_selector_->setCurrentIndex(static_cast<int>(index));
+        break;
+    }
+    tabs_->setCurrentIndex(external_tab_index_);
+}
+
 void MainWindow::render_results() {
     while (sample_results_layout_->count() > 0) {
         auto* item = sample_results_layout_->takeAt(0);
@@ -1790,12 +2000,12 @@ void MainWindow::render_results() {
     QString active_bam;
     QTableWidget* active_table = nullptr;
     const QStringList result_headers{"Classification", "Variant", "Evidence", "ALT reads", "REF reads", "VAF",
-        "ALT mol.", "REF mol.", "Mol. VAF", "Other/N", "Ambig.", "F / R", "Review"};
+        "ALT mol.", "REF mol.", "Mol. VAF", "Other/N", "Ambig.", "F / R", "Actions"};
     const QStringList result_header_tips{"Relationship to the current and historical call sets", "Variant",
         "Whether any alternate read or molecule evidence was observed", "Alternate-supporting reads",
         "Reference-supporting reads", "Read variant allele frequency", "Alternate-supporting molecules",
         "Reference-supporting molecules", "Molecule variant allele frequency", "OTHER/N reads",
-        "Ambiguous molecules", "ALT forward / reverse reads", "Open this BAM at this variant in igv.js"};
+        "Ambiguous molecules", "ALT forward / reverse reads", "Copy the identifier, open IGV, or review external resources"};
     for (const auto source_row : order) {
         const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[source_row]);
         if (evidence == nullptr) continue;
@@ -1869,13 +2079,28 @@ void MainWindow::render_results() {
             if (column == 1 || (column >= 2 && column <= 9)) item->setToolTip(diagnostic);
             active_table->setItem(row, column, item);
         }
-        auto* igv_button = new QPushButton("Open IGV", active_table);
+        auto* action_widget = new QWidget(active_table);
+        auto* action_layout = new QHBoxLayout(action_widget);
+        action_layout->setContentsMargins(2, 1, 2, 1);
+        action_layout->setSpacing(4);
+        auto* copy_button = new QPushButton("Copy identifier", action_widget);
+        copy_button->setToolTip("Copy only the structured genomic variant identifier");
+        auto* igv_button = new QPushButton("Open IGV", action_widget);
         igv_button->setObjectName("IgvButton");
         igv_button->setToolTip("Open an igv.js review window for this BAM and variant");
+        auto* external_button = new QPushButton("External resources", action_widget);
+        external_button->setToolTip("Select this variant in the External resources tab");
+        action_layout->addWidget(copy_button);
+        action_layout->addWidget(igv_button);
+        action_layout->addWidget(external_button);
         const auto loaded_index = loaded_bam_paths_.indexOf(bam_path);
         const auto index_path = loaded_index >= 0 && loaded_index < loaded_index_paths_.size()
             ? loaded_index_paths_[loaded_index] : QString{};
         const auto query = evidence->query;
+        connect(copy_button, &QPushButton::clicked, this, [this, query] {
+            QApplication::clipboard()->setText(QString::fromStdString(external_variant_identifier(query)));
+            status_->setText("Copied structured variant identifier.");
+        });
         connect(igv_button, &QPushButton::clicked, this, [this, bam_path, index_path, query] {
             const auto url = igv_js_server_->session_url(bam_path, index_path, query, resource_label(bam_path));
             if (url.isEmpty()) {
@@ -1890,10 +2115,14 @@ void MainWindow::render_results() {
                 status_->setText("Opened " + display_query(query) + " from " + resource_label(bam_path) + " in igv.js.");
             }
         });
-        active_table->setCellWidget(row, result_headers.size() - 1, igv_button);
+        connect(external_button, &QPushButton::clicked, this, [this, query] { select_external_variant(query); });
+        active_table->setCellWidget(row, result_headers.size() - 1, action_widget);
+        active_table->horizontalHeader()->setSectionResizeMode(result_headers.size() - 1, QHeaderView::Fixed);
+        active_table->horizontalHeader()->resizeSection(result_headers.size() - 1, 350);
+        active_table->setRowHeight(row, 38);
         active_table->setMinimumHeight(90);
         active_table->setMaximumHeight(390);
-        active_table->setFixedHeight(std::min(390, 42 + active_table->rowCount() * 34));
+        active_table->setFixedHeight(std::min(390, 42 + active_table->rowCount() * 40));
         narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam, origin, *evidence});
     }
     if (result_tables_.empty()) {

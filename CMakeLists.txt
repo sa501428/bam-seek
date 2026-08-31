@@ -25,6 +25,7 @@ add_library(bam_seek_core
     src/comparison.cpp
     src/disease_panel.cpp
     src/evidence_engine.cpp
+    src/external_resources.cpp
     src/query_parser.cpp
 )
 add_library(bamseek::core ALIAS bam_seek_core)
@@ -131,6 +132,10 @@ if(BAM_SEEK_BUILD_GUI)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(bam_seek_external_resources_tests tests/test_external_resources.cpp)
+    target_link_libraries(bam_seek_external_resources_tests PRIVATE bamseek::core)
+    add_test(NAME bam_seek_external_resources_tests COMMAND bam_seek_external_resources_tests)
+
     add_executable(bam_seek_disease_panel_tests tests/test_disease_panel.cpp)
     target_link_libraries(bam_seek_disease_panel_tests PRIVATE bamseek::core)
     add_test(NAME bam_seek_disease_panel_tests COMMAND bam_seek_disease_panel_tests)
