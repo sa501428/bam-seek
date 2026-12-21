@@ -15,7 +15,7 @@ if ([string]::IsNullOrWhiteSpace($BuildDirectory)) {
     $BuildDirectory = Join-Path $sourceDirectory "build-package-windows"
 }
 if ([string]::IsNullOrWhiteSpace($IgvCppSourceDirectory)) {
-    $IgvCppSourceDirectory = [System.IO.Path]::GetFullPath((Join-Path $sourceDirectory "../igv-cpp"))
+    $IgvCppSourceDirectory = [System.IO.Path]::GetFullPath((Join-Path $sourceDirectory "third_party/igv-cpp"))
 }
 if ([string]::IsNullOrWhiteSpace($QtRoot)) {
     throw "Set QT_ROOT or pass -QtRoot (for example C:/Qt/6.8.3/msvc2022_64)."
@@ -27,6 +27,12 @@ if ([string]::IsNullOrWhiteSpace($VcpkgRoot)) {
 $toolchainFile = Join-Path $VcpkgRoot "scripts/buildsystems/vcpkg.cmake"
 if (-not (Test-Path $toolchainFile)) {
     throw "The vcpkg toolchain was not found at $toolchainFile"
+}
+
+$pkgConfigArgument = @()
+$pkgConfigExecutable = Join-Path $VcpkgRoot "installed/x64-windows/tools/pkgconf/pkgconf.exe"
+if (Test-Path $pkgConfigExecutable) {
+    $pkgConfigArgument = @("-DPKG_CONFIG_EXECUTABLE=$pkgConfigExecutable")
 }
 
 $windowsGenerators = switch ($InstallerFormat) {
@@ -43,6 +49,7 @@ $windowsGenerators = switch ($InstallerFormat) {
     "-DCMAKE_TOOLCHAIN_FILE=$toolchainFile" `
     "-DCMAKE_PREFIX_PATH=$QtRoot" `
     "-DIGVCPP_SOURCE_DIR=$IgvCppSourceDirectory" `
+    @pkgConfigArgument `
     "-DBAM_SEEK_WINDOWS_GENERATORS=$windowsGenerators" `
     -DBUILD_TESTING=OFF `
     -DBAM_SEEK_ENABLE_PACKAGING=ON

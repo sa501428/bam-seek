@@ -84,14 +84,28 @@ VAF calculation is read-only and runs on the local machine. BAM Seek does not up
 
 ## Build
 
-The default build expects this checkout beside `igv-cpp` and requires CMake 3.24+, a C++20 compiler, Qt 6.5+ (Widgets, Concurrent, Network, SVG, and WebEngine), HTSlib, zlib, and pkg-config.
+Everything BAM Seek needs from igv-cpp is vendored in `third_party/igv-cpp`, and igv.js is bundled in `resources/viewer/vendor`, so this repository builds on its own. Install these system dependencies first:
+
+| Dependency | Version | Used for |
+|---|---|---|
+| CMake | 3.24+ (3.30+ for the scripted WiX 4 `.msi`) | Build |
+| C++ compiler | C++20 (Xcode 15+, GCC 11+, or Visual Studio 2022) | Build |
+| Qt | 6.5+ with Widgets, Concurrent, Network, SVG, and **WebEngine** | Desktop app and Visualization tab |
+| HTSlib | 1.17+ | BAM/CRAM reading (through igv-cpp) |
+| zlib | any | igv-cpp |
+| pkg-config | any | Locating HTSlib |
+| samtools | optional | Some evidence tests; skipped when absent |
+
+Qt WebEngine is a separate Qt module. Homebrew's `qt` includes it; with the Qt online installer, tick **Qt WebEngine** (and its **Qt Positioning** and **Qt WebChannel** dependencies) for your compiler. On Windows it is available only for the MSVC build of Qt, not MinGW.
+
+At run time the Visualization tab needs network access for the hg19 reference and annotation tracks (igv.org) and, the first time a screenshot is pasted, for the OCR engine (jsDelivr). Nothing else is downloaded during the build. The DMG and Windows installers rely on Qt's deployment tools to bundle WebEngine's helper process and resources; check a packaged build's Visualization tab before distributing it.
 
 ### macOS
 
-Install the dependencies with Homebrew:
+Install the Xcode Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh), then:
 
 ```sh
-brew install cmake htslib pkg-config qt
+brew install cmake htslib pkg-config qt samtools
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix qt)"
 cmake --build build -j
 ctest --test-dir build --output-on-failure
@@ -110,14 +124,42 @@ the script defaults. The bundle is ad-hoc signed after its libraries are fixed
 up so it can run locally. Distribution outside a local or managed environment
 still requires Apple Developer ID signing and notarization.
 
+### Linux
+
+Qt 6.5 or newer is required, which Debian 13, Ubuntu 24.10, Fedora 39, and later provide. (Ubuntu 24.04 ships Qt 6.4; use the Qt online installer there and pass its prefix in `CMAKE_PREFIX_PATH`.)
+
+Debian or Ubuntu:
+
+```sh
+sudo apt install build-essential cmake pkg-config libhts-dev zlib1g-dev libgl-dev \
+  qt6-base-dev qt6-svg-dev qt6-webengine-dev samtools
+```
+
+Fedora:
+
+```sh
+sudo dnf install gcc-c++ cmake pkgconf-pkg-config htslib-devel zlib-devel \
+  qt6-qtbase-devel qt6-qtsvg-devel qt6-qtwebengine-devel samtools
+```
+
+Then build without the desktop installer rules, which target macOS and Windows:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBAM_SEEK_ENABLE_PACKAGING=OFF
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/bam-seek
+```
+
 ### Windows
 
-Use Visual Studio 2022, CMake, vcpkg, and Qt 6 (MSVC 64-bit). Install the native dependencies and configure from a Developer PowerShell:
+Install Visual Studio 2022 (with **Desktop development with C++**), CMake, Git, [vcpkg](https://github.com/microsoft/vcpkg), and Qt 6.5+ for **MSVC 2022 64-bit** including the **Qt WebEngine** module. Then, from a Developer PowerShell with `VCPKG_ROOT` set:
 
 ```powershell
-vcpkg install htslib:x64-windows zlib:x64-windows
+vcpkg install htslib:x64-windows zlib:x64-windows pkgconf:x64-windows
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+  -DPKG_CONFIG_EXECUTABLE="$env:VCPKG_ROOT/installed/x64-windows/tools/pkgconf/pkgconf.exe" `
   -DCMAKE_PREFIX_PATH="C:/Qt/6.x.x/msvc2022_64"
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
@@ -145,11 +187,11 @@ Set `QT_ROOT` to the Qt MSVC directory (for example,
 installer(s) and SHA-256 checksums are written to
 `build-package-windows/packages`. The install step collects HTSlib and its
 vcpkg runtime DLLs, while Qt's deployment helper adds the required Qt DLLs,
-platform plugin, image handlers, and TLS backends. CMake 3.30 or newer is
-required for the scripted WiX 4 build; CMake 3.24–3.29 can instead use an
-installed WiX 3 toolset. The generated Windows installers are not Authenticode
-signed, so public distribution may trigger a Microsoft Defender SmartScreen
-warning until a trusted signing certificate is added.
+platform plugin, image handlers, and TLS backends. CMake 3.30 or newer is required for the scripted WiX 4 build; CMake
+3.24–3.29 can instead use an installed WiX 3 toolset. The generated Windows
+installers are not Authenticode signed, so public distribution may trigger a
+Microsoft Defender SmartScreen warning until a trusted signing certificate is
+added.
 
 The same packages can be generated without the helper scripts after configuring
 and building:
@@ -163,4 +205,9 @@ cpack --config build/CPackConfig.cmake -C Release -G NSIS  # Windows .exe
 cpack --config build/CPackConfig.cmake -C Release -G WIX   # Windows .msi
 ```
 
-If `igv-cpp` is elsewhere, pass `-DIGVCPP_SOURCE_DIR=/path/to/igv-cpp`. For local memory-safety testing, configure with `-DBAM_SEEK_ENABLE_SANITIZERS=ON` on Clang or GCC.
+### Build options
+
+- `-DIGVCPP_SOURCE_DIR=/path/to/igv-cpp` builds against another igv-cpp checkout instead of the vendored copy (see `third_party/igv-cpp/VENDORED.md`).
+- `-DBAM_SEEK_BUILD_GUI=OFF` builds only the core library and its tests, without Qt.
+- `-DBUILD_TESTING=OFF` skips the tests.
+- `-DBAM_SEEK_ENABLE_SANITIZERS=ON` enables AddressSanitizer and UndefinedBehaviorSanitizer on Clang or GCC.

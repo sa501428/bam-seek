@@ -7,8 +7,10 @@ include(CTest)
 option(BAM_SEEK_BUILD_GUI "Build the Qt desktop application" ON)
 option(BAM_SEEK_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(BAM_SEEK_ENABLE_PACKAGING "Generate install rules and native desktop packages" ON)
-set(IGVCPP_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../igv-cpp" CACHE PATH
-    "Path to the igv-cpp source checkout")
+# igv-cpp is vendored in third_party/igv-cpp (see third_party/igv-cpp/VENDORED.md).
+# Point IGVCPP_SOURCE_DIR at another checkout to build against it instead.
+set(IGVCPP_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/igv-cpp" CACHE PATH
+    "Path to the igv-cpp source tree")
 
 if(NOT TARGET igv::igv)
     if(NOT EXISTS "${IGVCPP_SOURCE_DIR}/CMakeLists.txt")
@@ -162,8 +164,10 @@ if(BUILD_TESTING)
         BAM_SEEK_CLINICAL_MAPPING="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/clinical_mappings.tsv")
     add_test(NAME bam_seek_tests COMMAND bam_seek_tests)
 
+    # The evidence tests convert igv-cpp's test SAM files, which the vendored
+    # copy omits; they run only against a full igv-cpp checkout.
     find_program(SAMTOOLS_EXECUTABLE samtools)
-    if(SAMTOOLS_EXECUTABLE)
+    if(SAMTOOLS_EXECUTABLE AND EXISTS "${IGVCPP_SOURCE_DIR}/tests/data/reads.sam")
         set(BAM_SEEK_TEST_DATA "${CMAKE_CURRENT_BINARY_DIR}/generated")
         add_custom_command(
             OUTPUT "${BAM_SEEK_TEST_DATA}/reads.bam" "${BAM_SEEK_TEST_DATA}/reads.bam.bai"
