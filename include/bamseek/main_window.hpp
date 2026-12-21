@@ -54,6 +54,7 @@ private:
     void run_queries();
     void show_results();
     void render_results();
+    void render_variant_cards(QVBoxLayout* layout);
     void render_disease_panel();
     void render_external_resources();
     void refresh_external_resource_rows();
@@ -90,6 +91,11 @@ private:
     QWidget* sample_results_container_{};
     QVBoxLayout* sample_results_layout_{};
     std::vector<QTableWidget*> result_tables_;
+    QPushButton* results_by_variant_button_{};
+    QPushButton* results_by_sample_button_{};
+    QWidget* variant_results_view_{};
+    QWidget* sample_results_view_{};
+    bool results_by_variant_ = true;
     QWidget* phasing_findings_section_{};
     QLabel* phasing_findings_summary_{};
     QTableWidget* phasing_findings_{};

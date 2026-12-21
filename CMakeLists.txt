@@ -51,10 +51,12 @@ if(BAM_SEEK_BUILD_GUI)
         src/igv_command_receiver.cpp
         src/main_window.cpp
         src/track_view.cpp
+        src/variant_cards.cpp
         src/visualization_panel.cpp
         include/bamseek/igv_command_receiver.hpp
         include/bamseek/main_window.hpp
         include/bamseek/track_view.hpp
+        include/bamseek/variant_cards.hpp
         include/bamseek/visualization_panel.hpp
     )
     qt_add_resources(bam-seek bam_seek_resources

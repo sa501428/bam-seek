@@ -1,4 +1,5 @@
 #include <bamseek/main_window.hpp>
+#include <bamseek/variant_cards.hpp>
 #include <bamseek/visualization_panel.hpp>
 
 #include <bamseek/disease_panel.hpp>
@@ -388,6 +389,8 @@ QPushButton#DangerButton:disabled {
 QPushButton#ThemeButton { padding: 5px 11px; margin: 5px 2px 5px 8px; }
 QPushButton#IgvButton { padding: 5px 10px; color: @IGV_TEXT@; background: @IGV_BG@; border-color: @IGV_BORDER@; }
 QPushButton#IgvButton:hover { background: @IGV_HOVER@; border-color: @IGV_HOVER_BORDER@; }
+QPushButton#ViewToggle { padding: 4px 11px; }
+QPushButton#ViewToggle:checked { color: @IGV_TEXT@; background: @IGV_BG@; border-color: @IGV_BORDER@; font-weight: 600; }
 QHeaderView::section {
     background: @HEADER@;
     color: @HEADER_TEXT@;
@@ -608,20 +611,47 @@ MainWindow::MainWindow() {
     results_layout->setContentsMargins(14, 12, 14, 14);
     results_layout->setSpacing(8);
     auto* results_header = new QHBoxLayout();
-    results_header->addWidget(section_title("Variant lookback by sample", results_card));
+    results_header->addWidget(section_title("Variant lookback", results_card));
+    results_header->addSpacing(10);
+    results_by_variant_button_ = new QPushButton("By variant", results_card);
+    results_by_variant_button_->setObjectName("ViewToggle");
+    results_by_variant_button_->setToolTip("One card per variant with read and molecule VAF bars for every BAM");
+    results_by_sample_button_ = new QPushButton("By sample", results_card);
+    results_by_sample_button_->setObjectName("ViewToggle");
+    results_by_sample_button_->setToolTip("One table per BAM with every count");
+    for (auto* button : {results_by_variant_button_, results_by_sample_button_}) {
+        button->setCheckable(true);
+        button->setAutoExclusive(true);
+        results_header->addWidget(button);
+    }
+    results_by_variant_ = QSettings().value("results/by_variant", true).toBool();
+    (results_by_variant_ ? results_by_variant_button_ : results_by_sample_button_)->setChecked(true);
+    const auto set_results_view = [this](const bool by_variant) {
+        results_by_variant_ = by_variant;
+        QSettings().setValue("results/by_variant", by_variant);
+        if (variant_results_view_ != nullptr) variant_results_view_->setVisible(by_variant);
+        if (sample_results_view_ != nullptr) sample_results_view_->setVisible(!by_variant);
+    };
+    connect(results_by_variant_button_, &QPushButton::toggled, this, [set_results_view](const bool checked) {
+        if (checked) set_results_view(true);
+    });
+    connect(results_by_sample_button_, &QPushButton::toggled, this, [set_results_view](const bool checked) {
+        if (checked) set_results_view(false);
+    });
     results_header->addStretch(1);
     results_header->addWidget(role_label("Current only", "CategoryCurrent", results_card));
     results_header->addWidget(role_label("Historical only", "CategoryHistorical", results_card));
     results_header->addWidget(role_label("Both", "CategoryBoth", results_card));
     results_layout->addLayout(results_header);
     results_layout->addWidget(muted_label(
-        "Current sample first, followed by each historical BAM. Category badges describe how each variant relates to the current and historical call sets.",
+        "By variant: each variant with its read and molecule VAF in every BAM, current first; bars give 0–10% the first 40% of their width. "
+        "By sample: one table per BAM. Category badges describe how each variant relates to the current and historical call sets.",
         results_card));
     sample_results_container_ = new QWidget(results_card);
     sample_results_layout_ = new QVBoxLayout(sample_results_container_);
     sample_results_layout_->setContentsMargins(0, 4, 0, 4);
     sample_results_layout_->setSpacing(10);
-    sample_results_layout_->addWidget(muted_label("Run the analysis to review results by sample.", sample_results_container_));
+    sample_results_layout_->addWidget(muted_label("Run the analysis to review results.", sample_results_container_));
     results_layout->addWidget(sample_results_container_);
 
     phasing_findings_section_ = new QWidget(results_card);
@@ -1137,6 +1167,9 @@ void MainWindow::apply_theme() {
             item->setForeground(item->checkState() == Qt::Checked ? current_color : historical_color);
         }
     }
+    if (variant_results_view_ != nullptr) {
+        for (auto* bar : variant_results_view_->findChildren<VafBar*>()) bar->set_dark(dark_mode_);
+    }
     if (!result_tables_.empty()) {
         const QColor accent(dark_mode_ ? "#b8adff" : "#5b48d6");
         const QColor current_color(dark_mode_ ? "#c9c2ff" : "#563fd1");
@@ -1515,8 +1548,10 @@ void MainWindow::clear_results() {
         delete item;
     }
     result_tables_.clear();
+    variant_results_view_ = nullptr;
+    sample_results_view_ = nullptr;
     if (sample_results_layout_ != nullptr) {
-        sample_results_layout_->addWidget(muted_label("Run the analysis to review results by sample.", sample_results_container_));
+        sample_results_layout_->addWidget(muted_label("Run the analysis to review results.", sample_results_container_));
     }
     while (disease_panel_layout_ != nullptr && disease_panel_layout_->count() > 0) {
         auto* item = disease_panel_layout_->takeAt(0);
@@ -2007,6 +2042,107 @@ void MainWindow::select_external_variant(const VariantQuery& query) {
     tabs_->setCurrentIndex(external_tab_index_);
 }
 
+void MainWindow::render_variant_cards(QVBoxLayout* layout) {
+    // BAMs in display order: current first, then historical by name.
+    QStringList bams;
+    for (const auto& path : result_bam_paths_) {
+        if (!bams.contains(path)) bams.push_back(path);
+    }
+    std::stable_sort(bams.begin(), bams.end(), [this](const QString& left, const QString& right) {
+        const bool left_current = !current_bam_path_.isEmpty() && left == current_bam_path_;
+        const bool right_current = !current_bam_path_.isEmpty() && right == current_bam_path_;
+        if (left_current != right_current) return left_current;
+        return resource_label(left).toCaseFolded() < resource_label(right).toCaseFolded();
+    });
+
+    // Variants in the order they were analysed, each with its evidence per BAM.
+    struct Group {
+        VariantQuery query;
+        VariantOrigin origin{};
+        std::map<QString, const VariantEvidence*> by_bam;
+    };
+    std::vector<Group> groups;
+    std::map<QString, std::size_t> group_index;
+    for (std::size_t index = 0; index < last_batch_.results.size(); ++index) {
+        const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[index]);
+        if (evidence == nullptr) continue;
+        const auto key = VisualizationPanel::variant_key(evidence->query);
+        auto found = group_index.find(key);
+        if (found == group_index.end()) {
+            found = group_index.emplace(key, groups.size()).first;
+            groups.push_back({evidence->query, result_variant_origins_[index], {}});
+        }
+        groups[found->second].by_bam.emplace(result_bam_paths_[static_cast<qsizetype>(index)], evidence);
+    }
+    if (groups.empty()) {
+        layout->addWidget(muted_label("No variant evidence rows were returned.", variant_results_view_));
+        return;
+    }
+
+    for (const auto& group : groups) {
+        const auto& query = group.query;
+        VariantCardData card;
+        const auto genomic = QString::fromStdString(query.contig) + ':' + QLocale(QLocale::English).toString(
+            static_cast<qlonglong>(query.position + 1)) + ' ' + QString::fromStdString(query.reference) + '>'
+            + QString::fromStdString(query.alternate);
+        if (!query.gene.empty()) {
+            card.title = QString::fromStdString(query.gene);
+            if (!query.protein_change.empty()) card.title += ' ' + QString::fromStdString(query.protein_change);
+            else if (!query.coding_change.empty()) card.title += ' ' + QString::fromStdString(query.coding_change);
+            QStringList details{genomic};
+            if (!query.coding_change.empty()) {
+                details.push_back((query.transcript.empty() ? QString() : QString::fromStdString(query.transcript) + ':')
+                    + QString::fromStdString(query.coding_change));
+            }
+            card.coordinates = details.join("  ·  ");
+        } else {
+            card.title = genomic;
+        }
+        card.variant_type = QString::fromStdString(query.variant_type);
+        card.origin = group.origin;
+        card.copy_identifier = [this, query] {
+            QApplication::clipboard()->setText(QString::fromStdString(external_variant_identifier(query)));
+            status_->setText("Copied structured variant identifier.");
+        };
+        card.open_external = [this, query] { select_external_variant(query); };
+        for (const auto& bam_path : bams) {
+            VariantCardSample sample;
+            sample.bam_name = resource_label(bam_path);
+            sample.bam_tooltip = sanitized_resource_uri(bam_path);
+            sample.current = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
+            const auto found = group.by_bam.find(bam_path);
+            if (found != group.by_bam.end()) {
+                const auto& evidence = *found->second;
+                const auto& count = evidence.counts;
+                sample.evaluated = true;
+                sample.present = evidence_present(evidence);
+                sample.alternate_reads = count.alternate_reads;
+                sample.reference_reads = count.reference_reads;
+                sample.other_reads = count.other_reads;
+                sample.read_vaf = count.allele_fraction();
+                sample.alternate_forward = count.alternate_forward_reads;
+                sample.alternate_reverse = count.alternate_reverse_reads;
+                sample.molecules_available = evidence.molecule_counts_available;
+                sample.alternate_molecules = count.alternate_molecules;
+                sample.reference_molecules = count.reference_molecules;
+                sample.other_molecules = count.other_molecules;
+                sample.molecule_vaf = count.molecule_allele_fraction();
+                sample.diagnostic = QString("%1 overlapping alignment(s)\n%2 excluded by mapping quality or alignment flags\n"
+                                            "%3 without a callable allele\n%4 below baseQ %5\n%6 counted as REF, ALT, or OTHER/N")
+                    .arg(evidence.overlapping_alignments)
+                    .arg(evidence.filtered_alignments)
+                    .arg(evidence.uncallable_alignments)
+                    .arg(evidence.low_base_quality_alignments)
+                    .arg(last_filters_.minimum_base_quality)
+                    .arg(count.depth());
+                sample.open_igv = [this, query, bam_path] { show_in_viewer(query, bam_path, "entered"); };
+            }
+            card.samples.push_back(std::move(sample));
+        }
+        layout->addWidget(make_variant_card(card, dark_mode_, variant_results_view_));
+    }
+}
+
 void MainWindow::render_results() {
     while (sample_results_layout_->count() > 0) {
         auto* item = sample_results_layout_->takeAt(0);
@@ -2014,6 +2150,18 @@ void MainWindow::render_results() {
         delete item;
     }
     result_tables_.clear();
+    variant_results_view_ = new QWidget(sample_results_container_);
+    auto* variant_view_layout = new QVBoxLayout(variant_results_view_);
+    variant_view_layout->setContentsMargins(0, 0, 0, 0);
+    variant_view_layout->setSpacing(10);
+    sample_results_view_ = new QWidget(sample_results_container_);
+    auto* sample_view_layout = new QVBoxLayout(sample_results_view_);
+    sample_view_layout->setContentsMargins(0, 0, 0, 0);
+    sample_view_layout->setSpacing(10);
+    sample_results_layout_->addWidget(variant_results_view_);
+    sample_results_layout_->addWidget(sample_results_view_);
+    variant_results_view_->setVisible(results_by_variant_);
+    sample_results_view_->setVisible(!results_by_variant_);
     std::vector<std::size_t> order(last_batch_.results.size());
     for (std::size_t index = 0; index < order.size(); ++index) order[index] = index;
     std::sort(order.begin(), order.end(), [this](const std::size_t left, const std::size_t right) {
@@ -2049,7 +2197,7 @@ void MainWindow::render_results() {
         const auto origin = result_variant_origins_[source_row];
         if (active_table == nullptr || active_bam != bam_path) {
             active_bam = bam_path;
-            auto* sample_card = new QFrame(sample_results_container_);
+            auto* sample_card = new QFrame(sample_results_view_);
             sample_card->setObjectName("SampleCard");
             auto* sample_layout = new QVBoxLayout(sample_card);
             sample_layout->setContentsMargins(12, 10, 12, 12);
@@ -2083,7 +2231,7 @@ void MainWindow::render_results() {
             active_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             active_table->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             sample_layout->addWidget(active_table);
-            sample_results_layout_->addWidget(sample_card);
+            sample_view_layout->addWidget(sample_card);
             result_tables_.push_back(active_table);
         }
         const int row = active_table->rowCount();
@@ -2146,8 +2294,9 @@ void MainWindow::render_results() {
         narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam, origin, *evidence});
     }
     if (result_tables_.empty()) {
-        sample_results_layout_->addWidget(muted_label("No variant evidence rows were returned.", sample_results_container_));
+        sample_view_layout->addWidget(muted_label("No variant evidence rows were returned.", sample_results_view_));
     }
+    render_variant_cards(variant_view_layout);
 
     phasing_results_->setRowCount(0);
     phasing_findings_->setRowCount(0);
