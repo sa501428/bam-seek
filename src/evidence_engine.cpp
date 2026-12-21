@@ -3,13 +3,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -103,6 +106,93 @@ std::unique_ptr<igv::AlignmentReader> open_allowed_alignments(const igv::Resourc
         throw std::runtime_error("BAM Seek accepts local paths and HTTPS resources only; HTTP and other URL schemes are not permitted.");
     }
     return igv::open_alignments(resource);
+}
+
+// An alignment reader backed by several independent htslib handles on the
+// same resource. Each igv reader serialises its queries behind a mutex, so one
+// handle limits a BAM to one query at a time; the pool lets concurrent
+// evaluations of the same BAM decode in parallel. Extra handles are opened
+// lazily, only when every open handle is busy.
+class PooledAlignmentReader final : public igv::AlignmentReader {
+public:
+    PooledAlignmentReader(igv::Resource resource, std::unique_ptr<igv::AlignmentReader> first, const std::size_t limit)
+        : resource_(std::move(resource)), primary_(first.get()), limit_(std::max<std::size_t>(1, limit)) {
+        idle_.push_back(first.get());
+        owned_.push_back(std::move(first));
+    }
+
+    [[nodiscard]] const std::vector<igv::SequenceInfo>& sequences() const noexcept override { return primary_->sequences(); }
+    [[nodiscard]] const std::string& header_text() const noexcept override { return primary_->header_text(); }
+    [[nodiscard]] bool indexed() const noexcept override { return primary_->indexed(); }
+
+    [[nodiscard]] std::vector<igv::Alignment> get(const igv::GenomicInterval& interval) const override {
+        auto* handle = acquire();
+        struct Release {
+            const PooledAlignmentReader* pool;
+            igv::AlignmentReader* handle;
+            ~Release() { pool->release(handle); }
+        } release{this, handle};
+        return handle->get(interval);
+    }
+
+private:
+    igv::AlignmentReader* acquire() const {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            if (!idle_.empty()) {
+                auto* handle = idle_.back();
+                idle_.pop_back();
+                return handle;
+            }
+            if (owned_.size() + opening_ < limit_) break;
+            available_.wait(lock);
+        }
+        ++opening_;
+        lock.unlock();
+        std::unique_ptr<igv::AlignmentReader> handle;
+        try {
+            handle = igv::open_alignments(resource_);
+        } catch (...) {
+            handle.reset();
+        }
+        lock.lock();
+        --opening_;
+        if (!handle || !handle->indexed()) {
+            // Could not open another handle: stop growing and share the ones we have.
+            limit_ = owned_.size();
+            available_.notify_all();
+            available_.wait(lock, [this] { return !idle_.empty(); });
+            auto* shared = idle_.back();
+            idle_.pop_back();
+            return shared;
+        }
+        owned_.push_back(std::move(handle));
+        return owned_.back().get();
+    }
+
+    void release(igv::AlignmentReader* handle) const {
+        {
+            std::lock_guard lock(mutex_);
+            idle_.push_back(handle);
+        }
+        available_.notify_one();
+    }
+
+    igv::Resource resource_;
+    igv::AlignmentReader* primary_;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable available_;
+    mutable std::vector<std::unique_ptr<igv::AlignmentReader>> owned_;
+    mutable std::vector<igv::AlignmentReader*> idle_;
+    mutable std::size_t opening_{};
+    mutable std::size_t limit_;
+};
+
+std::size_t reader_handle_limit(const igv::Resource& resource) {
+    const auto hardware = std::max(1U, std::thread::hardware_concurrency());
+    // Every handle on a remote BAM fetches its own index, so keep those few.
+    const bool remote = resource.uri.find("://") != std::string::npos;
+    return remote ? std::min<std::size_t>(3, hardware) : std::min<std::size_t>(8, hardware);
 }
 
 struct ReadLayout {
@@ -475,12 +565,18 @@ VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const Varia
             molecule_id = fragment_key(alignment);
             used_fragment_fallback = true;
         }
-        std::ostringstream summary;
-        summary << allele_name(called.allele) << " mapQ=" << static_cast<int>(alignment.mapping_quality)
-                << " baseQ=" << called.minimum_base_quality << " CIGAR=";
-        for (const auto& operation : alignment.cigar) summary << operation.length << operation.operation;
+        std::string summary = allele_name(called.allele);
+        summary += " mapQ=";
+        summary += std::to_string(static_cast<int>(alignment.mapping_quality));
+        summary += " baseQ=";
+        summary += std::to_string(called.minimum_base_quality);
+        summary += " CIGAR=";
+        for (const auto& operation : alignment.cigar) {
+            summary += std::to_string(operation.length);
+            summary += operation.operation;
+        }
         evidence.reads.push_back({alignment.name, called.allele, reverse, alignment.mapping_quality,
-                                  called.minimum_base_quality, molecule_id, summary.str()});
+                                  called.minimum_base_quality, molecule_id, std::move(summary)});
         add_count(evidence.counts, called.allele, reverse);
         molecule_calls[molecule_id].push_back(called.allele);
     }
@@ -580,8 +676,11 @@ std::string dev_local_phase_name(const DevLocalPhaseClassification classificatio
     return "unresolved";
 }
 
-EvidenceEngine::EvidenceEngine(igv::Resource resource) : reader_(open_allowed_alignments(resource)) {
-    if (!reader_->indexed()) throw std::runtime_error("An indexed BAM, CRAM, or SAM resource is required (.bai, .csi, or .crai).");
+EvidenceEngine::EvidenceEngine(igv::Resource resource) {
+    auto first = open_allowed_alignments(resource);
+    if (!first->indexed()) throw std::runtime_error("An indexed BAM, CRAM, or SAM resource is required (.bai, .csi, or .crai).");
+    const auto limit = reader_handle_limit(resource);
+    reader_ = std::make_unique<PooledAlignmentReader>(resource, std::move(first), limit);
     if (resource.reference_uri) reference_ = igv::open_fasta({.uri = *resource.reference_uri});
 }
 

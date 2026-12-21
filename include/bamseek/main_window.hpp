@@ -62,6 +62,7 @@ private:
     void copy_summary();
     void toggle_theme();
     void apply_theme();
+    void apply_theme_colors();
     void set_receiver_enabled(bool enabled);
     void save_analysis_settings();
     void append_received_command(const QString& description);

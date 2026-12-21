@@ -44,11 +44,17 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QThread>
+#include <QThreadPool>
+#include <QtConcurrentMap>
 #include <QtConcurrentRun>
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <map>
+#include <optional>
+#include <unordered_map>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -1159,6 +1165,13 @@ void MainWindow::apply_theme() {
         theme_button_->setText(dark_mode_ ? "Light" : "Dark");
         theme_button_->setToolTip(dark_mode_ ? "Switch to light mode" : "Switch to dark mode");
     }
+    apply_theme_colors();
+}
+
+// Colours set per item or painted by hand, which the stylesheet cannot reach.
+// Cheap, so it runs whenever results change; re-applying the stylesheet would
+// restyle every widget in the window.
+void MainWindow::apply_theme_colors() {
     if (loaded_bams_ != nullptr) {
         const QColor current_color(dark_mode_ ? "#c8c1ff" : "#5541c8");
         const QColor historical_color(dark_mode_ ? "#8fddd2" : "#087568");
@@ -1376,19 +1389,37 @@ void MainWindow::start_bam_preparation(const QStringList& pending, const bool cl
     bam_load_watcher_.setFuture(QtConcurrent::run([candidates, candidate_indexes, issues = std::move(issues)]() mutable {
         BamLoadBatch loaded;
         loaded.issues = std::move(issues);
-        for (qsizetype i = 0; i < candidates.size(); ++i) {
-            const auto bam = candidates[i];
-            const auto index = candidate_indexes[i];
+        // Open every BAM (header and index) at once, then keep the input order.
+        struct Opened {
+            std::shared_ptr<EvidenceEngine> engine;
+            QString issue;
+        };
+        std::vector<Opened> opened(static_cast<std::size_t>(candidates.size()));
+        std::vector<qsizetype> order(opened.size());
+        for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<qsizetype>(i);
+        QThreadPool pool;
+        pool.setMaxThreadCount(std::clamp(QThread::idealThreadCount(), 1, 8));
+        QtConcurrent::blockingMap(&pool, order, [&](const qsizetype i) {
+            const auto& bam = candidates[i];
+            const auto& index = candidate_indexes[i];
+            auto& slot = opened[static_cast<std::size_t>(i)];
             try {
                 igv::Resource resource{.uri = bam.toStdString()};
                 if (!index.isEmpty()) resource.index_uri = index.toStdString();
-                auto engine = std::make_shared<EvidenceEngine>(std::move(resource));
-                loaded.bams.append(bam);
-                loaded.indexes.append(index);
-                loaded.engines.push_back(std::move(engine));
+                slot.engine = std::make_shared<EvidenceEngine>(std::move(resource));
             } catch (const std::exception& error) {
-                loaded.issues.append(resource_label(bam) + ": " + QString::fromStdString(sanitized_error(error.what(), bam)));
+                slot.issue = resource_label(bam) + ": " + QString::fromStdString(sanitized_error(error.what(), bam));
             }
+        });
+        for (qsizetype i = 0; i < candidates.size(); ++i) {
+            auto& slot = opened[static_cast<std::size_t>(i)];
+            if (!slot.engine) {
+                loaded.issues.append(slot.issue);
+                continue;
+            }
+            loaded.bams.append(candidates[i]);
+            loaded.indexes.append(candidate_indexes[i]);
+            loaded.engines.push_back(std::move(slot.engine));
         }
         return loaded;
     }));
@@ -1518,7 +1549,7 @@ void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
             .arg(resource_label(item_path), current ? "Current" : "Historical", remote ? "HTTPS" : "Local"));
     }
     refreshing_bam_list_ = false;
-    apply_theme();
+    apply_theme_colors();
     schedule_viewer_update();
     const bool has_results = !last_batch_.results.empty() || !disease_panel_results_.empty()
         || !phase_results_.empty() || !dev_local_phase_results_.empty();
@@ -1690,116 +1721,159 @@ void MainWindow::run_queries() {
                                           cache_snapshot = std::move(cache_snapshot)] {
         MultiBamBatch combined;
         combined.batch.errors = errors;
-        for (std::size_t source_index = 0; source_index < engines.size(); ++source_index) {
-            const auto& bam = bams[static_cast<qsizetype>(source_index)];
-            const auto bam_key = bam.toStdString();
-            const auto cached_bam = cache_snapshot.find(bam_key);
-            for (const auto& item : classified) {
-                const auto pair_key = evidence_cache_key(item.query, filter_values);
-                if (cached_bam != cache_snapshot.end()) {
-                    const auto cached = cached_bam->second.find(pair_key);
-                    if (cached != cached_bam->second.end()) {
-                        auto evidence = cached->second;
-                        evidence.query = item.query;
-                        combined.batch.results.emplace_back(std::move(evidence));
-                        combined.result_bams.append(bam);
-                        combined.result_variant_origins.push_back(item.origin);
-                        ++combined.cache_hits;
-                        continue;
-                    }
-                }
-                ++combined.calculations;
+        // Each (BAM, variant) evaluation, phase pair and dev-local gene group is
+        // an independent job. Jobs run in parallel and write only to their own
+        // slot; results are then assembled in the original order, so the output
+        // does not depend on scheduling. Engines are safe to share: each keeps a
+        // small pool of reader handles so one BAM can serve several jobs at once.
+        struct EvidenceJob {
+            std::size_t source_index{};
+            VariantQuery query;
+            std::string key;
+            bool disease_panel = false;
+            std::optional<VariantEvidence> result;
+            std::vector<std::string> errors;
+            bool reported = false;
+        };
+        const auto source_count = engines.size();
+        std::vector<std::string> bam_keys;
+        bam_keys.reserve(source_count);
+        for (std::size_t index = 0; index < source_count; ++index) bam_keys.push_back(bams[static_cast<qsizetype>(index)].toStdString());
+        const auto cached_evidence = [&](const std::size_t source_index, const std::string& key) -> const VariantEvidence* {
+            const auto cached_bam = cache_snapshot.find(bam_keys[source_index]);
+            if (cached_bam == cache_snapshot.end()) return nullptr;
+            const auto cached = cached_bam->second.find(key);
+            return cached == cached_bam->second.end() ? nullptr : &cached->second;
+        };
+        std::vector<EvidenceJob> evidence_jobs;
+        std::vector<std::unordered_map<std::string, std::size_t>> job_by_key(source_count);
+        const auto schedule = [&](const VariantQuery& query, const bool disease_panel) {
+            auto key = evidence_cache_key(query, filter_values);
+            for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
+                if (cached_evidence(source_index, key) != nullptr || job_by_key[source_index].contains(key)) continue;
+                job_by_key[source_index].emplace(key, evidence_jobs.size());
+                evidence_jobs.push_back({source_index, query, key, disease_panel, {}, {}});
+            }
+        };
+        // Variant-major order, so the first jobs reach every BAM at once.
+        for (const auto& item : classified) schedule(item.query, false);
+        for (const auto& query : panel_variants) schedule(query, true);
+
+        struct PhaseSlot {
+            PhaseEvidence result;
+            std::optional<std::string> error;
+        };
+        struct DevLocalSlot {
+            std::vector<DevLocalPhaseEvidence> results;
+            std::optional<std::string> error;
+        };
+        std::vector<PhaseSlot> phase_slots(source_count * phasing_pairs.size());
+        std::vector<DevLocalSlot> dev_local_slots(source_count * dev_local_phasing_groups.size());
+
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(evidence_jobs.size() + phase_slots.size() + dev_local_slots.size());
+        for (auto& job : evidence_jobs) {
+            jobs.emplace_back([&job, &engines, &bams, &filter_values] {
+                const auto& bam = bams[static_cast<qsizetype>(job.source_index)];
                 try {
-                    auto evaluated = engines[source_index]->evaluate({Query{item.query}}, filter_values);
-                    for (auto& error : evaluated.errors) {
-                        combined.batch.errors.push_back("[" + resource_label(bam).toStdString() + "] " + error);
-                    }
-                    if (evaluated.results.empty()) continue;
+                    auto evaluated = engines[job.source_index]->evaluate({Query{job.query}}, filter_values);
+                    job.errors = std::move(evaluated.errors);
+                    if (evaluated.results.empty()) return;
                     auto* result = std::get_if<VariantEvidence>(&evaluated.results.front());
-                    if (result == nullptr) continue;
+                    if (result == nullptr) return;
                     result->reads.clear();
                     result->reads.shrink_to_fit();
-                    combined.cache_updates[bam_key][pair_key] = *result;
-                    combined.batch.results.emplace_back(std::move(*result));
-                    combined.result_bams.append(bam);
-                    combined.result_variant_origins.push_back(item.origin);
+                    job.result = std::move(*result);
                 } catch (const std::exception& error) {
-                    combined.batch.errors.push_back("[" + resource_label(bam).toStdString() + "] "
-                        + sanitized_error(error.what(), bam));
+                    job.errors.push_back(sanitized_error(error.what(), bam));
                 }
+            });
+        }
+        for (std::size_t pair = 0; pair < phasing_pairs.size(); ++pair) {
+            for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
+                jobs.emplace_back([&, pair, source_index] {
+                    auto& slot = phase_slots[source_index * phasing_pairs.size() + pair];
+                    const auto& [first, second] = phasing_pairs[pair];
+                    try {
+                        slot.result = engines[source_index]->phase_pair(first, second, filter_values);
+                    } catch (const std::exception& error) {
+                        slot.error = sanitized_error(error.what(), bams[static_cast<qsizetype>(source_index)]);
+                        slot.result.first = first;
+                        slot.result.second = second;
+                        slot.result.gene = first.gene.empty() ? second.gene : first.gene;
+                        slot.result.classification = PhaseClassification::indeterminate;
+                        slot.result.reason = *slot.error;
+                    }
+                });
+            }
+        }
+        for (std::size_t group = 0; group < dev_local_phasing_groups.size(); ++group) {
+            for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
+                jobs.emplace_back([&, group, source_index] {
+                    auto& slot = dev_local_slots[source_index * dev_local_phasing_groups.size() + group];
+                    try {
+                        slot.results = engines[source_index]->dev_local_phase(dev_local_phasing_groups[group], filter_values);
+                    } catch (const std::exception& error) {
+                        slot.error = sanitized_error(error.what(), bams[static_cast<qsizetype>(source_index)]);
+                    }
+                });
+            }
+        }
+        QThreadPool pool;
+        pool.setMaxThreadCount(std::max(1, QThread::idealThreadCount()));
+        QtConcurrent::blockingMap(&pool, jobs, [](const std::function<void()>& job) { job(); });
+
+        combined.calculations = evidence_jobs.size();
+        combined.phase_calculations = phase_slots.size();
+        combined.dev_local_phase_calculations = dev_local_slots.size();
+        for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
+            const auto& bam = bams[static_cast<qsizetype>(source_index)];
+            const auto& bam_key = bam_keys[source_index];
+            const auto bam_label = "[" + resource_label(bam).toStdString() + "] ";
+            // Returns the evidence for a variant in this BAM, reporting a job's
+            // errors the first time its result is used.
+            const auto evidence_for = [&](const VariantQuery& query, const bool from_panel) -> std::optional<VariantEvidence> {
+                const auto key = evidence_cache_key(query, filter_values);
+                if (const auto* cached = cached_evidence(source_index, key)) {
+                    ++combined.cache_hits;
+                    return *cached;
+                }
+                auto& job = evidence_jobs[job_by_key[source_index].at(key)];
+                if (from_panel && !job.disease_panel && job.result) ++combined.cache_hits;
+                if (!job.reported) {
+                    job.reported = true;
+                    for (const auto& error : job.errors) {
+                        combined.batch.errors.push_back(bam_label + (job.disease_panel ? "[Disease panel] " : "") + error);
+                    }
+                    if (job.result) combined.cache_updates[bam_key][key] = *job.result;
+                }
+                return job.result;
+            };
+            for (const auto& item : classified) {
+                auto evidence = evidence_for(item.query, false);
+                if (!evidence) continue;
+                evidence->query = item.query;
+                combined.batch.results.emplace_back(std::move(*evidence));
+                combined.result_bams.append(bam);
+                combined.result_variant_origins.push_back(item.origin);
             }
             for (const auto& query : panel_variants) {
-                const auto pair_key = evidence_cache_key(query, filter_values);
-                const auto calculated_bam = combined.cache_updates.find(bam_key);
-                if (calculated_bam != combined.cache_updates.end()) {
-                    const auto calculated = calculated_bam->second.find(pair_key);
-                    if (calculated != calculated_bam->second.end()) {
-                        auto evidence = calculated->second;
-                        evidence.query = query;
-                        combined.disease_panel_results.push_back(std::move(evidence));
-                        combined.disease_panel_result_bams.append(bam);
-                        ++combined.cache_hits;
-                        continue;
-                    }
-                }
-                if (cached_bam != cache_snapshot.end()) {
-                    const auto cached = cached_bam->second.find(pair_key);
-                    if (cached != cached_bam->second.end()) {
-                        auto evidence = cached->second;
-                        evidence.query = query;
-                        combined.disease_panel_results.push_back(std::move(evidence));
-                        combined.disease_panel_result_bams.append(bam);
-                        ++combined.cache_hits;
-                        continue;
-                    }
-                }
-                ++combined.calculations;
-                try {
-                    auto evaluated = engines[source_index]->evaluate({Query{query}}, filter_values);
-                    for (auto& error : evaluated.errors) {
-                        combined.batch.errors.push_back("[" + resource_label(bam).toStdString()
-                            + "] [Disease panel] " + error);
-                    }
-                    if (evaluated.results.empty()) continue;
-                    auto* result = std::get_if<VariantEvidence>(&evaluated.results.front());
-                    if (result == nullptr) continue;
-                    result->reads.clear();
-                    result->reads.shrink_to_fit();
-                    combined.cache_updates[bam_key][pair_key] = *result;
-                    combined.disease_panel_results.push_back(std::move(*result));
-                    combined.disease_panel_result_bams.append(bam);
-                } catch (const std::exception& error) {
-                    combined.batch.errors.push_back("[" + resource_label(bam).toStdString()
-                        + "] [Disease panel] " + sanitized_error(error.what(), bam));
-                }
+                auto evidence = evidence_for(query, true);
+                if (!evidence) continue;
+                evidence->query = query;
+                combined.disease_panel_results.push_back(std::move(*evidence));
+                combined.disease_panel_result_bams.append(bam);
             }
-            for (const auto& [first, second] : phasing_pairs) {
-                ++combined.phase_calculations;
-                try {
-                    combined.phase_results.push_back(engines[source_index]->phase_pair(first, second, filter_values));
-                } catch (const std::exception& error) {
-                    PhaseEvidence failed;
-                    failed.first = first;
-                    failed.second = second;
-                    failed.gene = first.gene.empty() ? second.gene : first.gene;
-                    failed.classification = PhaseClassification::indeterminate;
-                    failed.reason = sanitized_error(error.what(), bam);
-                    combined.phase_results.push_back(std::move(failed));
-                    combined.batch.errors.push_back("[" + resource_label(bam).toStdString() + "] [Phasing] "
-                        + sanitized_error(error.what(), bam));
-                }
+            for (std::size_t pair = 0; pair < phasing_pairs.size(); ++pair) {
+                auto& slot = phase_slots[source_index * phasing_pairs.size() + pair];
+                if (slot.error) combined.batch.errors.push_back(bam_label + "[Phasing] " + *slot.error);
+                combined.phase_results.push_back(std::move(slot.result));
                 combined.phase_result_bams.append(bam);
             }
-            for (const auto& variants : dev_local_phasing_groups) {
-                ++combined.dev_local_phase_calculations;
-                try {
-                    auto local_results = engines[source_index]->dev_local_phase(variants, filter_values);
-                    for (auto& result : local_results) {
-                        combined.dev_local_phase_results.push_back(std::move(result));
-                        combined.dev_local_phase_result_bams.append(bam);
-                    }
-                } catch (const std::exception& error) {
-                    const auto message = sanitized_error(error.what(), bam);
+            for (std::size_t group = 0; group < dev_local_phasing_groups.size(); ++group) {
+                auto& slot = dev_local_slots[source_index * dev_local_phasing_groups.size() + group];
+                if (slot.error) {
+                    const auto& variants = dev_local_phasing_groups[group];
                     for (std::size_t first = 0; first < variants.size(); ++first) {
                         for (std::size_t second = first + 1; second < variants.size(); ++second) {
                             if (same_genomic_allele(variants[first], variants[second])) continue;
@@ -1807,12 +1881,17 @@ void MainWindow::run_queries() {
                             failed.first = variants[first];
                             failed.second = variants[second];
                             failed.gene = variants[first].gene.empty() ? variants[second].gene : variants[first].gene;
-                            failed.reason = message;
+                            failed.reason = *slot.error;
                             combined.dev_local_phase_results.push_back(std::move(failed));
                             combined.dev_local_phase_result_bams.append(bam);
                         }
                     }
-                    combined.batch.errors.push_back("[" + resource_label(bam).toStdString() + "] [Dev local phasing] " + message);
+                    combined.batch.errors.push_back(bam_label + "[Dev local phasing] " + *slot.error);
+                    continue;
+                }
+                for (auto& result : slot.results) {
+                    combined.dev_local_phase_results.push_back(std::move(result));
+                    combined.dev_local_phase_result_bams.append(bam);
                 }
             }
         }
@@ -2230,6 +2309,10 @@ void MainWindow::render_results() {
             active_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
             active_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             active_table->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            active_table->horizontalHeader()->setSectionResizeMode(result_headers.size() - 1, QHeaderView::Fixed);
+            active_table->horizontalHeader()->resizeSection(result_headers.size() - 1, 350);
+            active_table->setMinimumHeight(90);
+            active_table->setMaximumHeight(390);
             sample_layout->addWidget(active_table);
             sample_view_layout->addWidget(sample_card);
             result_tables_.push_back(active_table);
@@ -2285,14 +2368,12 @@ void MainWindow::render_results() {
         });
         connect(external_button, &QPushButton::clicked, this, [this, query] { select_external_variant(query); });
         active_table->setCellWidget(row, result_headers.size() - 1, action_widget);
-        active_table->horizontalHeader()->setSectionResizeMode(result_headers.size() - 1, QHeaderView::Fixed);
-        active_table->horizontalHeader()->resizeSection(result_headers.size() - 1, 350);
         active_table->setRowHeight(row, 38);
-        active_table->setMinimumHeight(90);
-        active_table->setMaximumHeight(390);
-        active_table->setFixedHeight(std::min(390, 42 + active_table->rowCount() * 40));
         narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam, origin, *evidence});
     }
+    // Size each table once, after its rows are in: resizing per inserted row
+    // re-measured every row of the content-sized columns each time.
+    for (auto* table : result_tables_) table->setFixedHeight(std::min(390, 42 + table->rowCount() * 40));
     if (result_tables_.empty()) {
         sample_view_layout->addWidget(muted_label("No variant evidence rows were returned.", sample_results_view_));
     }
@@ -2457,7 +2538,7 @@ void MainWindow::render_results() {
         .arg(local_cis).arg(local_trans).arg(local_unresolved));
     dev_local_phasing_results_->setFixedHeight(std::min(330, 42 + dev_local_phasing_results_->rowCount() * 38));
     dev_local_phasing_section_->setVisible(!dev_local_phase_results_.empty());
-    apply_theme();
+    apply_theme_colors();
     QString issue_text;
     for (const auto& error : last_batch_.errors) issue_text += QString::fromStdString(error) + '\n';
     status_->setToolTip(issue_text.trimmed());
