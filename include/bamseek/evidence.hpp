@@ -153,6 +153,27 @@ struct PileupData {
     bool truncated = false;
 };
 
+// Per-position allele tallies for the visualization histogram. Every vector
+// holds one entry per base in [start, end). Alignments pass the same flag and
+// mapQ filters as VAF calculation; bases below the baseQ threshold are tallied
+// only in low_quality. A deletion counts at every deleted reference base, and
+// an insertion counts at the reference base it follows.
+struct BaseCountWindow {
+    std::string contig;
+    std::int64_t start{};  // Zero-based, inclusive.
+    std::int64_t end{};    // Zero-based, exclusive.
+    std::vector<int> a;
+    std::vector<int> c;
+    std::vector<int> g;
+    std::vector<int> t;
+    std::vector<int> n;
+    std::vector<int> deletions;
+    std::vector<int> insertions;
+    std::vector<int> low_quality;
+};
+
+inline constexpr std::int64_t maximum_base_count_window = 500;
+
 class EvidenceEngine {
 public:
     explicit EvidenceEngine(igv::Resource resource);
@@ -163,6 +184,8 @@ public:
     [[nodiscard]] std::vector<DevLocalPhaseEvidence> dev_local_phase(
         const std::vector<VariantQuery>& variants, const FilterSettings& filters) const;
     [[nodiscard]] PileupData pileup(const VariantQuery& query, const FilterSettings& filters, std::int64_t padding = 80) const;
+    [[nodiscard]] BaseCountWindow base_counts(
+        const std::string& contig, std::int64_t start, std::int64_t end, const FilterSettings& filters) const;
 
 private:
     std::unique_ptr<igv::AlignmentReader> reader_;

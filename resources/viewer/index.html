@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BAM Seek · Visualization</title>
+<link rel="stylesheet" href="viewer.css">
+<script src="vendor/igv.min.js"></script>
+</head>
+<body>
+<header>
+  <div class="logo">BAM SEEK<em>·</em>VISUALIZATION <span class="tag" id="genome-tag">hg19</span></div>
+  <div class="hdr-controls">
+    <button class="pill pill-nav" id="nav-back" title="Back (Alt+←)" disabled>←</button>
+    <button class="pill pill-nav" id="nav-fwd" title="Forward (Alt+→)" disabled>→</button>
+    <span class="hdr-sep"></span>
+    <div class="seg" role="group" aria-label="Alignment display">
+      <button class="seg-btn" id="mode-squished" title="Squished rows (Q)">Q · squish</button>
+      <button class="seg-btn" id="mode-expanded" title="Expanded rows (E)">E · expand</button>
+    </div>
+    <div class="seg" role="group" aria-label="Alignment color">
+      <button class="seg-btn" id="color-fop" title="Color by first-of-pair strand (C toggles)">1st-of-pair</button>
+      <button class="seg-btn" id="color-strand" title="Color by read strand (C toggles)">read strand</button>
+    </div>
+    <button class="pill" id="sort-btn" title="Sort reads by the base at the variant (S)">S · sort</button>
+    <button class="pill" id="help-btn" title="Keyboard shortcuts (?)">?</button>
+    <a class="pill" id="external-link" href="./" target="_blank" rel="noopener" title="Open this view in the system browser">↗ browser</a>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="left">
+    <div class="panel-select-wrap">
+      <span class="panel-select-lbl">List</span>
+      <select class="panel-select" id="set-select" aria-label="Variant list"></select>
+    </div>
+    <div class="panel-hdr">
+      <span class="ph-title" id="ph-title">0 variants</span>
+      <span class="ph-status" id="ph-status"></span>
+    </div>
+    <div class="set-note" id="set-note"></div>
+    <div class="paste-zone" id="paste-zone" tabindex="0"
+         title="Paste (⌘V / Ctrl+V), drop, or click to choose a screenshot of a variant table">
+      <span class="paste-icon">⌘V</span>
+      <span id="paste-txt">Paste a variant-table screenshot to add variants</span>
+    </div>
+    <input type="file" id="image-input" accept="image/*" hidden>
+    <div class="vlist" id="vlist"></div>
+    <button id="copy-variants-btn" title="Copy a one-line summary for the histogram BAM">⎘ Copy variants</button>
+  </aside>
+
+  <main class="right">
+    <div class="empty" id="empty">
+      <div class="empty-icon">⌖⌖⌖</div>
+      <div class="empty-t" id="empty-title">Loading viewer…</div>
+      <div class="empty-s" id="empty-text"></div>
+    </div>
+    <div id="igv-wrap" hidden>
+      <div id="igv-container"></div>
+    </div>
+    <section id="hist-wrap" hidden>
+      <div id="hist-hdr">
+        <span class="hist-title">base %</span>
+        <label class="hist-bam-lbl">BAM
+          <select id="hist-bam" aria-label="BAM for the base histogram"></select>
+        </label>
+        <span id="cov-legend"></span>
+        <span id="hist-filters"></span>
+      </div>
+      <div id="hist-pos-info"></div>
+      <canvas id="hist-canvas"></canvas>
+    </section>
+    <div id="cov-strip"></div>
+    <div id="info-bar">
+      <span class="iib-bam">Histogram BAM: <span id="iib-bam-name">—</span></span>
+      <span id="sort-status"></span>
+      <span class="iib-strand iib-fwd" id="iib-strand">⊕ Positive strand</span>
+    </div>
+  </main>
+</div>
+
+<div class="modal" id="ocr-modal" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="ocr-title">
+    <div class="modal-hdr">
+      <span id="ocr-title">Variants read from the screenshot</span>
+      <img id="ocr-thumb" alt="">
+    </div>
+    <p class="modal-note">Check every line against the screenshot before adding. OCR mistakes in coordinates or
+      alleles change what is calculated. Each line needs chr:position REF&gt;ALT; gene, c. and p. notation are optional.
+      Rows that could not be read completely start with <code>#</code> and are ignored until you fix them and remove the <code>#</code>.</p>
+    <textarea id="ocr-text" spellcheck="false"></textarea>
+    <div class="modal-actions">
+      <label>Add to
+        <select id="ocr-target">
+          <option value="current">Current variants</option>
+          <option value="historical">Historical variants</option>
+        </select>
+      </label>
+      <span class="spacer"></span>
+      <button class="pill" id="ocr-cancel">Cancel</button>
+      <button class="pill" id="ocr-append">Append &amp; calculate</button>
+      <button class="pill pill-go" id="ocr-replace">Replace &amp; calculate</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="help-modal" hidden>
+  <div class="modal-card help-card" role="dialog" aria-labelledby="help-title">
+    <div class="modal-hdr"><span id="help-title">Keyboard shortcuts</span></div>
+    <table class="keys">
+      <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Previous / next variant</td></tr>
+      <tr><td><kbd>Q</kbd> / <kbd>E</kbd></td><td>Squished / expanded alignment rows</td></tr>
+      <tr><td><kbd>S</kbd></td><td>Sort reads by the base at the variant</td></tr>
+      <tr><td><kbd>C</kbd></td><td>Toggle coloring: first-of-pair strand ↔ read strand</td></tr>
+      <tr><td><kbd>B</kbd></td><td>Next BAM for the base histogram</td></tr>
+      <tr><td><kbd>F</kbd> / <kbd>R</kbd></td><td>Reference sequence: positive strand / toggle reverse</td></tr>
+      <tr><td><kbd>T</kbd></td><td>Toggle three-frame translation</td></tr>
+      <tr><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Locus history back / forward</td></tr>
+      <tr><td><kbd>⌘V</kbd> / <kbd>Ctrl+V</kbd></td><td>Read variants from a pasted table screenshot</td></tr>
+      <tr><td><kbd>?</kbd></td><td>Show this help</td></tr>
+    </table>
+    <p class="modal-note">Histogram: click a bar for counts, double-click to center on it, drag the dashed split line to
+      rescale the 0–10% band.</p>
+    <div class="modal-actions"><span class="spacer"></span><button class="pill" id="help-close">Close</button></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"><span id="toast-msg"></span></div>
+<script src="viewer.js"></script>
+</body>
+</html>

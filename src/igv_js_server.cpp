@@ -6,15 +6,19 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QTcpServer>
 #include <QTcpSocket>
-#include <QUuid>
 #include <QUrlQuery>
+#include <QUuid>
 
 #include <algorithm>
 
 namespace bamseek {
 namespace {
+
+constexpr qsizetype maximum_header_bytes = 64 * 1024;
+constexpr qsizetype maximum_body_bytes = 1024 * 1024;
 
 QByteArray response_headers(const int status, const QByteArray& reason, const QByteArray& type,
                             const qint64 length, const QByteArray& extra = {}) {
@@ -24,30 +28,63 @@ QByteArray response_headers(const int status, const QByteArray& reason, const QB
         + "Accept-Ranges: bytes\r\n"
         + "Access-Control-Allow-Origin: *\r\n"
         + "Cache-Control: no-store\r\n"
+        + "X-Content-Type-Options: nosniff\r\n"
         + extra + "Connection: close\r\n\r\n";
 }
 
-void send_text(QTcpSocket* socket, const int status, const QByteArray& reason,
-               const QByteArray& type, const QByteArray& body) {
-    socket->write(response_headers(status, reason, type, body.size()));
-    socket->write(body);
+QByteArray reason_phrase(const int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 413: return "Payload Too Large";
+        case 422: return "Unprocessable Entity";
+        case 431: return "Request Header Fields Too Large";
+        case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
+        default: return "Status";
+    }
+}
+
+void send_body(QTcpSocket* socket, const int status, const QByteArray& type, const QByteArray& body,
+               const bool head_only = false) {
+    socket->write(response_headers(status, reason_phrase(status), type, body.size()));
+    if (!head_only) socket->write(body);
     socket->disconnectFromHost();
 }
 
-QByteArray header_value(const QByteArray& request, const QByteArray& name) {
-    const auto lines = request.split('\n');
+void send_text(QTcpSocket* socket, const int status, const QByteArray& body) {
+    send_body(socket, status, "text/plain; charset=utf-8", body);
+}
+
+void send_json(QTcpSocket* socket, const int status, const QByteArray& json) {
+    send_body(socket, status, "application/json; charset=utf-8", json);
+}
+
+QByteArray json_message(const QString& key, const QString& message) {
+    return QJsonDocument(QJsonObject{{key, message}}).toJson(QJsonDocument::Compact);
+}
+
+QByteArray header_value(const QByteArray& head, const QByteArray& name) {
+    const auto lines = head.split('\n');
     for (const auto& raw_line : lines) {
         const auto line = raw_line.trimmed();
         const auto separator = line.indexOf(':');
-        if (separator > 0 && line.left(separator).compare(name, Qt::CaseInsensitive) == 0) {
+        if (separator > 0 && line.left(separator).trimmed().compare(name, Qt::CaseInsensitive) == 0) {
             return line.mid(separator + 1).trimmed();
         }
     }
     return {};
 }
 
-QString endpoint_url(const QTcpServer* server, const QString& path) {
-    return QString("http://127.0.0.1:%1%2").arg(server->serverPort()).arg(path);
+QByteArray content_type_for(const QString& path) {
+    if (path.endsWith(".html")) return "text/html; charset=utf-8";
+    if (path.endsWith(".js")) return "text/javascript; charset=utf-8";
+    if (path.endsWith(".css")) return "text/css; charset=utf-8";
+    if (path.endsWith(".svg")) return "image/svg+xml";
+    if (path.endsWith(".json")) return "application/json; charset=utf-8";
+    return "application/octet-stream";
 }
 
 void pump_file(QTcpSocket* socket) {
@@ -69,114 +106,222 @@ void pump_file(QTcpSocket* socket) {
 
 }  // namespace
 
-IgvJsServer::IgvJsServer(QObject* parent) : QObject(parent), server_(new QTcpServer(this)) {
+IgvJsServer::IgvJsServer(QObject* parent)
+    : QObject(parent), server_(new QTcpServer(this)), token_(QUuid::createUuid().toString(QUuid::Id128)) {
     connect(server_, &QTcpServer::newConnection, this, &IgvJsServer::accept_connections);
 }
 
-QUrl IgvJsServer::session_url(const QString& bam_path, const QString& index_path,
-                              const VariantQuery& query, const QString& sample_name) {
-    if (!server_->isListening() && !server_->listen(QHostAddress("127.0.0.1"), 0)) return {};
-    const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    while (sessions_.size() >= 128) sessions_.erase(sessions_.begin());
-    sessions_.insert(token, {bam_path, index_path, query, sample_name});
-    return QUrl(endpoint_url(server_, "/session/" + token));
+bool IgvJsServer::ensure_listening() {
+    return server_->isListening() || server_->listen(QHostAddress::LocalHost, 0);
+}
+
+QUrl IgvJsServer::viewer_url() {
+    if (!ensure_listening()) return {};
+    return QUrl(QString("http://127.0.0.1:%1/viewer/%2/").arg(server_->serverPort()).arg(token_));
 }
 
 QString IgvJsServer::error_string() const { return server_->errorString(); }
+
+void IgvJsServer::set_viewer_state(const QList<ViewerBam>& bams, const QJsonObject& state) {
+    bams_ = bams;
+    state_ = state;
+    ++state_version_;
+}
+
+QByteArray IgvJsServer::state_json() const {
+    auto state = state_;
+    QJsonArray bams;
+    const auto base = QString("/viewer/%1/").arg(token_);
+    for (qsizetype i = 0; i < bams_.size(); ++i) {
+        const auto& bam = bams_[i];
+        const bool remote = bam.path.startsWith("https://");
+        QJsonObject entry{{"id", static_cast<int>(i)}, {"name", bam.name},
+            {"role", bam.current ? "current" : "historical"}, {"source", remote ? "HTTPS" : "Local"},
+            {"url", remote ? bam.path : base + "bam/" + QString::number(i)}};
+        if (!remote && !bam.index_path.isEmpty()) {
+            // The extension tells igv.js which index format to parse.
+            entry.insert("indexURL", base + "index/" + QString::number(i)
+                + (bam.index_path.endsWith(".csi", Qt::CaseInsensitive) ? ".csi" : ".bai"));
+        }
+        bams.append(entry);
+    }
+    state.insert("bams", bams);
+    state.insert("version", state_version_);
+    return QJsonDocument(state).toJson(QJsonDocument::Compact);
+}
 
 void IgvJsServer::accept_connections() {
     while (server_->hasPendingConnections()) {
         auto* socket = server_->nextPendingConnection();
         connect(socket, &QTcpSocket::readyRead, socket, [this, socket] {
-            auto request = socket->property("igv-request").toByteArray() + socket->readAll();
-            if (request.size() > 64 * 1024) {
-                send_text(socket, 431, "Request Header Fields Too Large", "text/plain; charset=utf-8", "Request too large\n");
+            if (socket->property("igv-dispatched").toBool()) {
+                (void)socket->readAll();
                 return;
             }
-            if (!request.contains("\r\n\r\n") && !request.contains("\n\n")) {
+            auto request = socket->property("igv-request").toByteArray() + socket->readAll();
+            auto header_end = request.indexOf("\r\n\r\n");
+            qsizetype separator_length = 4;
+            if (header_end < 0) {
+                header_end = request.indexOf("\n\n");
+                separator_length = 2;
+            }
+            if (header_end < 0) {
+                if (request.size() > maximum_header_bytes) {
+                    socket->setProperty("igv-dispatched", true);
+                    send_text(socket, 431, "Request too large\n");
+                    return;
+                }
+                socket->setProperty("igv-request", request);
+                return;
+            }
+            const auto head = request.left(header_end);
+            const auto body_start = header_end + separator_length;
+            bool length_ok = true;
+            const auto length_header = header_value(head, "Content-Length");
+            const auto content_length = length_header.isEmpty() ? 0 : length_header.toLongLong(&length_ok);
+            if (!length_ok || content_length < 0 || content_length > maximum_body_bytes) {
+                socket->setProperty("igv-dispatched", true);
+                send_text(socket, 413, "Request body too large\n");
+                return;
+            }
+            if (request.size() - body_start < content_length) {
                 socket->setProperty("igv-request", request);
                 return;
             }
             socket->setProperty("igv-request", QByteArray{});
-            process_request(socket, request);
+            socket->setProperty("igv-dispatched", true);
+            process_request(socket, head, request.mid(body_start, static_cast<qsizetype>(content_length)));
         });
         connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
     }
 }
 
-void IgvJsServer::process_request(QTcpSocket* socket, const QByteArray& request) {
-    const auto first_line = request.left(request.indexOf('\n')).trimmed().split(' ');
-    if (first_line.size() < 2 || (first_line[0] != "GET" && first_line[0] != "HEAD")) {
-        send_text(socket, 405, "Method Not Allowed", "text/plain; charset=utf-8", "GET and HEAD only\n");
+void IgvJsServer::process_request(QTcpSocket* socket, const QByteArray& head, const QByteArray& body) {
+    const auto first_line = head.left(head.indexOf('\n')).trimmed().split(' ');
+    if (first_line.size() < 2) {
+        send_text(socket, 400, "Malformed request\n");
         return;
     }
-    const bool head_only = first_line[0] == "HEAD";
-    const auto path = QUrl::fromEncoded(first_line[1]).path();
-    const auto parts = path.split('/', Qt::SkipEmptyParts);
-    if (parts.size() == 2 && parts[0] == "session" && sessions_.contains(parts[1])) {
-        if (head_only) {
-            send_text(socket, 200, "OK", "text/html; charset=utf-8", {});
-        } else {
-            serve_session(socket, parts[1], sessions_[parts[1]]);
-        }
+    const auto method = first_line[0];
+    if (method != "GET" && method != "HEAD" && method != "POST") {
+        send_text(socket, 405, "GET, HEAD, and POST only\n");
         return;
     }
-    if (parts.size() == 3 && parts[0] == "data" && sessions_.contains(parts[1])) {
-        const auto& session = sessions_[parts[1]];
-        const auto file_path = parts[2] == "bam" ? session.bam_path
-            : parts[2] == "index" ? session.index_path : QString{};
-        if (!file_path.isEmpty() && !file_path.startsWith("https://")) {
-            serve_file(socket, file_path, header_value(request, "Range"), head_only);
-            return;
-        }
+    const auto url = QUrl::fromEncoded(first_line[1]);
+    const auto parts = url.path().split('/', Qt::SkipEmptyParts);
+    if (parts.size() >= 2 && parts[0] == "viewer" && parts[1] == token_) {
+        serve_viewer(socket, method, parts.mid(2), url, head, body);
+        return;
     }
-    send_text(socket, 404, "Not Found", "text/plain; charset=utf-8", "Not found\n");
+    send_text(socket, 404, "Not found\n");
 }
 
-void IgvJsServer::serve_session(QTcpSocket* socket, const QString& token, const Session& session) {
-    const bool local_bam = !session.bam_path.startsWith("https://");
-    const auto bam_url = local_bam ? endpoint_url(server_, "/data/" + token + "/bam") : session.bam_path;
-    QString index_url;
-    if (!session.index_path.isEmpty()) {
-        index_url = local_bam ? endpoint_url(server_, "/data/" + token + "/index") : session.index_path;
+void IgvJsServer::serve_viewer(QTcpSocket* socket, const QByteArray& method, const QStringList& parts,
+                               const QUrl& url, const QByteArray& head, const QByteArray& body) {
+    const bool head_only = method == "HEAD";
+    const auto route = parts.value(0);
+
+    if (route == "api") {
+        const auto endpoint = parts.value(1);
+        if (endpoint == "state" && method != "POST") {
+            send_body(socket, 200, "application/json; charset=utf-8", state_json(), head_only);
+            return;
+        }
+        if (endpoint == "version" && method != "POST") {
+            send_body(socket, 200, "application/json; charset=utf-8",
+                QJsonDocument(QJsonObject{{"version", state_version_}}).toJson(QJsonDocument::Compact), head_only);
+            return;
+        }
+        if (endpoint == "counts" && method == "GET") {
+            const QUrlQuery query(url);
+            bool bam_ok = false;
+            bool start_ok = false;
+            bool end_ok = false;
+            const auto bam = query.queryItemValue("bam").toInt(&bam_ok);
+            const auto contig = query.queryItemValue("chr");
+            const auto start = query.queryItemValue("start").toLongLong(&start_ok);
+            const auto end = query.queryItemValue("end").toLongLong(&end_ok);
+            if (!bam_ok || !start_ok || !end_ok || contig.isEmpty() || bam < 0 || bam >= bams_.size()
+                || start < 0 || end <= start) {
+                send_json(socket, 400, json_message("error", "Invalid base-count request."));
+                return;
+            }
+            if (!base_count_provider_) {
+                send_json(socket, 503, json_message("error", "Base counts are unavailable."));
+                return;
+            }
+            QPointer<QTcpSocket> guarded(socket);
+            base_count_provider_(bam, contig, start, end, [guarded](const int status, const QByteArray& json) {
+                if (guarded && guarded->state() == QAbstractSocket::ConnectedState) send_json(guarded, status, json);
+            });
+            return;
+        }
+        if (endpoint == "variants" && method == "POST") {
+            if (!header_value(head, "Content-Type").startsWith("application/json")) {
+                send_json(socket, 400, json_message("error", "Expected a JSON body."));
+                return;
+            }
+            const auto document = QJsonDocument::fromJson(body);
+            const auto target = document.object().value("target").toString();
+            const auto mode = document.object().value("mode").toString();
+            const auto text = document.object().value("text").toString();
+            if (!document.isObject() || (target != "current" && target != "historical")
+                || (mode != "replace" && mode != "append") || text.trimmed().isEmpty()) {
+                send_json(socket, 400, json_message("error",
+                    "Expected a target of current or historical, a mode of replace or append, and variant text."));
+                return;
+            }
+            if (!variant_handler_) {
+                send_json(socket, 503, json_message("error", "Variant submission is unavailable."));
+                return;
+            }
+            send_json(socket, 200, json_message("message", variant_handler_(target, mode, text)));
+            return;
+        }
+        send_json(socket, method == "POST" ? 405 : 404, json_message("error", "Unknown viewer endpoint."));
+        return;
     }
 
-    const auto position = session.query.position + 1;
-    const auto locus_start = std::max<std::int64_t>(1, position - 50);
-    const auto locus_end = position + std::max<std::int64_t>(50, static_cast<std::int64_t>(session.query.reference.size()) + 25);
-    QJsonObject track{{"name", session.sample_name}, {"type", "alignment"}, {"format", "bam"},
-        {"url", bam_url}, {"showCoverage", true}, {"showAlignments", true}, {"colorBy", "firstOfPairStrand"},
-        {"showSoftClips", true}, {"showMismatches", true}, {"downsample", false},
-        {"samplingWindowSize", 1}, {"samplingDepth", 1000000000}, {"maxRows", 1000000},
-        {"displayMode", "EXPANDED"},
-        {"filter", QJsonObject{{"duplicates", true}, {"vendorFailed", true}, {"secondary", false},
-                               {"supplementary", false}, {"mq", 0}}},
-        {"sort", QJsonObject{{"chr", QString::fromStdString(session.query.contig)},
-                              {"position", position}, {"option", "BASE"}, {"direction", "ASC"}}}};
-    if (!index_url.isEmpty()) track.insert("indexURL", index_url);
-    const QJsonObject options{{"genome", "hg19"}, {"locus", QString("%1:%2-%3")
-        .arg(QString::fromStdString(session.query.contig)).arg(locus_start).arg(locus_end)},
-        {"showNavigation", true}, {"showRuler", true}, {"showCenterGuide", true},
-        {"tracks", QJsonArray{track}}};
-    const auto json = QJsonDocument(options).toJson(QJsonDocument::Compact);
-    const auto title = session.sample_name.toHtmlEscaped().toUtf8();
-    const QByteArray body = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>BAM Seek · " + title + "</title><style>body{margin:0;background:#f5f7fb;color:#172033;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif}"
-        "header{padding:18px 24px 10px}h1{font-size:18px;margin:0 0 5px}.meta{color:#667085;font-size:13px}#igv{margin:8px 18px 24px;background:white;border:1px solid #d9e0ea;border-radius:12px;padding:8px;min-height:480px}"
-        "#error{display:none;margin:16px 24px;padding:12px;background:#fff1f2;color:#9f1239;border-radius:8px}</style>"
-        "<script src=\"https://cdn.jsdelivr.net/npm/igv@3.0.2/dist/igv.min.js\"></script></head><body><header><h1>" + title
-        + "</h1><div class=\"meta\">" + QString::fromStdString(session.query.contig).toHtmlEscaped().toUtf8() + ':'
-        + QByteArray::number(position) + " · first-of-pair strand coloring · sorted by variant base</div></header>"
-        "<div id=\"error\"></div><div id=\"igv\"></div><script>const options=" + json
-        + ";igv.createBrowser(document.getElementById('igv'),options).catch(e=>{const n=document.getElementById('error');n.style.display='block';n.textContent='Unable to load IGV view: '+e.message;});</script></body></html>";
-    send_text(socket, 200, "OK", "text/html; charset=utf-8", body);
+    if (method == "POST") {
+        send_text(socket, 405, "POST is accepted only by viewer API endpoints\n");
+        return;
+    }
+
+    if ((route == "bam" || route == "index") && parts.size() == 2) {
+        bool id_ok = false;
+        const auto id = parts[1].section('.', 0, 0).toInt(&id_ok);
+        if (id_ok && id >= 0 && id < bams_.size() && !bams_[id].path.startsWith("https://")) {
+            const auto path = route == "bam" ? bams_[id].path : bams_[id].index_path;
+            if (!path.isEmpty()) {
+                serve_file(socket, path, header_value(head, "Range"), head_only);
+                return;
+            }
+        }
+        send_text(socket, 404, "Not found\n");
+        return;
+    }
+
+    serve_asset(socket, parts.isEmpty() ? QString("index.html") : parts.join('/'), head_only);
+}
+
+void IgvJsServer::serve_asset(QTcpSocket* socket, const QString& relative_path, const bool head_only) {
+    if (relative_path.contains("..") || relative_path.contains('\\')) {
+        send_text(socket, 404, "Not found\n");
+        return;
+    }
+    QFile asset(":/viewer/" + relative_path);
+    if (!asset.open(QIODevice::ReadOnly)) {
+        send_text(socket, 404, "Not found\n");
+        return;
+    }
+    send_body(socket, 200, content_type_for(relative_path), asset.readAll(), head_only);
 }
 
 void IgvJsServer::serve_file(QTcpSocket* socket, const QString& path, const QByteArray& range_header, const bool head_only) {
     auto* file = new QFile(path, socket);
     file->setObjectName("igv-payload");
     if (!file->open(QIODevice::ReadOnly)) {
-        send_text(socket, 404, "Not Found", "text/plain; charset=utf-8", "File unavailable\n");
+        send_text(socket, 404, "File unavailable\n");
         return;
     }
     const auto size = file->size();

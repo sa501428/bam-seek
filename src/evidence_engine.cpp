@@ -1310,6 +1310,71 @@ PileupData EvidenceEngine::pileup(const VariantQuery& query, const FilterSetting
     return data;
 }
 
+BaseCountWindow EvidenceEngine::base_counts(
+    const std::string& contig, const std::int64_t start, const std::int64_t end, const FilterSettings& filters) const {
+    validate_filters(filters);
+    if (start < 0 || end <= start) throw std::invalid_argument("Base-count window must have a positive length.");
+    if (end - start > maximum_base_count_window) {
+        throw std::invalid_argument("Base-count window must not exceed "
+            + std::to_string(maximum_base_count_window) + " bases.");
+    }
+    const auto alignment_contig = resolve_contig(reader_->sequences(), contig);
+    if (!alignment_contig) throw std::invalid_argument("Contig is not present in the alignment header: " + contig);
+    const auto sequence = std::find_if(reader_->sequences().begin(), reader_->sequences().end(), [&](const auto& item) {
+        return item.name == *alignment_contig;
+    });
+    if (start >= sequence->length) throw std::invalid_argument("Base-count window is outside the contig bounds.");
+
+    BaseCountWindow window;
+    window.contig = *alignment_contig;
+    window.start = start;
+    window.end = std::min(end, sequence->length);
+    const auto width = static_cast<std::size_t>(window.end - window.start);
+    for (auto* column : {&window.a, &window.c, &window.g, &window.t, &window.n,
+                         &window.deletions, &window.insertions, &window.low_quality}) {
+        column->assign(width, 0);
+    }
+    const auto in_window = [&window](const std::int64_t position) {
+        return position >= window.start && position < window.end;
+    };
+    const auto slot = [&window](const std::int64_t position) {
+        return static_cast<std::size_t>(position - window.start);
+    };
+
+    const igv::GenomicInterval interval{window.contig, window.start, window.end};
+    for (const auto& alignment : reader_->get(interval)) {
+        if (!include_alignment(alignment, filters)) continue;
+        const auto layout = layout_for(alignment);
+        for (auto base = layout.bases.lower_bound(window.start);
+             base != layout.bases.end() && base->first < window.end; ++base) {
+            const auto index = slot(base->first);
+            if (base->second.second < filters.minimum_base_quality) {
+                ++window.low_quality[index];
+                continue;
+            }
+            switch (base->second.first) {
+                case 'A': ++window.a[index]; break;
+                case 'C': ++window.c[index]; break;
+                case 'G': ++window.g[index]; break;
+                case 'T': ++window.t[index]; break;
+                default: ++window.n[index]; break;
+            }
+        }
+        for (const auto& deletion : layout.deletions) {
+            if (deletion.reference_skip) continue;
+            const auto first = std::max(deletion.interval.start, window.start);
+            const auto last = std::min(deletion.interval.end, window.end);
+            for (auto position = first; position < last; ++position) ++window.deletions[slot(position)];
+        }
+        for (const auto& [position, insertion] : layout.insertions_after) {
+            if (in_window(position) && insertion.minimum_quality >= filters.minimum_base_quality) {
+                ++window.insertions[slot(position)];
+            }
+        }
+    }
+    return window;
+}
+
 BatchEvidence EvidenceEngine::evaluate(const std::vector<Query>& queries, const FilterSettings& filters) const {
     validate_filters(filters);
     BatchEvidence batch;

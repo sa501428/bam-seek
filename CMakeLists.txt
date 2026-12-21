@@ -41,7 +41,7 @@ if(BAM_SEEK_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clan
 endif()
 
 if(BAM_SEEK_BUILD_GUI)
-    find_package(Qt6 6.5 REQUIRED COMPONENTS Concurrent Network Svg Widgets)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Concurrent Network Svg WebEngineWidgets Widgets)
     qt_standard_project_setup()
     qt_add_executable(bam-seek
         src/main.cpp
@@ -56,11 +56,23 @@ if(BAM_SEEK_BUILD_GUI)
         PREFIX "/"
         FILES logo.svg
     )
+    # The Visualization tab page and its pinned igv.js build are compiled into
+    # the executable so the viewer never depends on a CDN.
+    qt_add_resources(bam-seek bam_seek_viewer_resources
+        PREFIX "/viewer"
+        BASE resources/viewer
+        FILES
+            resources/viewer/index.html
+            resources/viewer/viewer.css
+            resources/viewer/viewer.js
+            resources/viewer/vendor/igv.min.js
+    )
     target_link_libraries(bam-seek PRIVATE
         bamseek::core
         Qt6::Concurrent
         Qt6::Network
         Qt6::Svg
+        Qt6::WebEngineWidgets
         Qt6::Widgets
     )
     target_compile_definitions(bam-seek PRIVATE BAM_SEEK_VERSION="${PROJECT_VERSION}")

@@ -23,6 +23,9 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIntValidator>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -31,6 +34,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSize>
@@ -42,6 +46,9 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWebEnginePage>
+#include <QWebEngineSettings>
+#include <QWebEngineView>
 #include <QWidget>
 #include <QtConcurrentRun>
 
@@ -50,6 +57,7 @@
 #include <map>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 
 namespace bamseek {
@@ -238,6 +246,136 @@ QLabel* role_label(const QString& text, const char* object_name, QWidget* parent
     label->setObjectName(object_name);
     return label;
 }
+
+struct ClassifiedInput {
+    std::vector<ClassifiedVariant> variants;
+    std::size_t issues{};
+};
+
+// Structured variants from the Current and Historical boxes, deduplicated and
+// labelled by origin exactly as a calculation would classify them.
+ClassifiedInput classified_input(const QPlainTextEdit* current_edit, const QPlainTextEdit* historical_edit) {
+    auto current = parse_queries(current_edit->toPlainText().toStdString());
+    auto historical = parse_queries(historical_edit->toPlainText().toStdString());
+    std::vector<VariantQuery> current_variants;
+    std::vector<VariantQuery> historical_variants;
+    ClassifiedInput result;
+    result.issues = current.errors.size() + historical.errors.size();
+    const auto collect = [&result](ParsedQueries& parsed, std::vector<VariantQuery>& variants) {
+        for (auto& query : parsed.queries) {
+            if (auto* variant = std::get_if<VariantQuery>(&query)) variants.push_back(std::move(*variant));
+            else ++result.issues;
+        }
+    };
+    collect(current, current_variants);
+    collect(historical, historical_variants);
+    result.variants = classify_variants(current_variants, historical_variants);
+    return result;
+}
+
+// Allele key shared with the visualization page; contig aliases such as 9
+// and chr9 map to the same key.
+QString viewer_variant_key(const VariantQuery& query) {
+    auto contig = QString::fromStdString(normalized_gene(query.contig));
+    if (contig.startsWith("CHR")) contig.remove(0, 3);
+    return contig + ':' + QString::number(query.position + 1) + ':'
+        + QString::fromStdString(normalized_gene(query.reference)) + '>'
+        + QString::fromStdString(normalized_gene(query.alternate));
+}
+
+QJsonObject viewer_variant_json(const VariantQuery& query, const QString& origin) {
+    return QJsonObject{
+        {"key", viewer_variant_key(query)},
+        {"chr", QString::fromStdString(query.contig)},
+        {"pos", static_cast<qint64>(query.position + 1)},
+        {"ref", QString::fromStdString(query.reference)},
+        {"alt", QString::fromStdString(query.alternate)},
+        {"gene", QString::fromStdString(query.gene)},
+        {"transcript", QString::fromStdString(query.transcript)},
+        {"cdna", QString::fromStdString(query.coding_change)},
+        {"aa", QString::fromStdString(query.protein_change)},
+        {"type", QString::fromStdString(query.variant_type)},
+        {"origin", origin},
+        {"identifier", QString::fromStdString(external_variant_identifier(query))},
+    };
+}
+
+QJsonObject viewer_evidence_json(const VariantEvidence& evidence, const int bam) {
+    const auto& count = evidence.counts;
+    QJsonObject json{
+        {"bam", bam},
+        {"alt", count.alternate_reads},
+        {"ref", count.reference_reads},
+        {"other", count.other_reads},
+        {"depth", count.informative_read_depth()},
+        {"vaf", count.allele_fraction()},
+        {"altForward", count.alternate_forward_reads},
+        {"altReverse", count.alternate_reverse_reads},
+        {"present", evidence_present(evidence)},
+        {"moleculesAvailable", evidence.molecule_counts_available},
+    };
+    if (evidence.molecule_counts_available) {
+        json.insert("altMolecules", count.alternate_molecules);
+        json.insert("refMolecules", count.reference_molecules);
+        json.insert("moleculeVaf", count.molecule_allele_fraction());
+    }
+    return json;
+}
+
+QByteArray base_count_json(const BaseCountWindow& window, const FilterSettings& filters) {
+    const auto column = [](const std::vector<int>& values) {
+        QJsonArray array;
+        for (const auto value : values) array.append(value);
+        return array;
+    };
+    return QJsonDocument(QJsonObject{
+        {"contig", QString::fromStdString(window.contig)},
+        {"start", static_cast<qint64>(window.start)},
+        {"end", static_cast<qint64>(window.end)},
+        {"A", column(window.a)}, {"C", column(window.c)}, {"G", column(window.g)}, {"T", column(window.t)},
+        {"N", column(window.n)}, {"del", column(window.deletions)}, {"ins", column(window.insertions)},
+        {"lowQuality", column(window.low_quality)},
+        {"mapq", filters.minimum_mapping_quality},
+        {"baseq", filters.minimum_base_quality},
+    }).toJson(QJsonDocument::Compact);
+}
+
+bool web_scheme(const QUrl& url) {
+    return url.scheme() == "https" || url.scheme() == "http";
+}
+
+// Receives the first navigation of a window the page asks for (target=_blank
+// links, igv.js popup links) and hands it to the system browser.
+class ExternalLinkPage final : public QWebEnginePage {
+public:
+    using QWebEnginePage::QWebEnginePage;
+
+protected:
+    bool acceptNavigationRequest(const QUrl& url, NavigationType, bool) override {
+        if (web_scheme(url)) QDesktopServices::openUrl(url);
+        deleteLater();
+        return false;
+    }
+};
+
+// Keeps the embedded view on the bundled viewer; every other top-level
+// navigation opens in the system browser.
+class ViewerPage final : public QWebEnginePage {
+public:
+    using QWebEnginePage::QWebEnginePage;
+    void set_viewer_root(const QUrl& root) { root_ = root.toString(); }
+
+protected:
+    bool acceptNavigationRequest(const QUrl& url, NavigationType, const bool is_main_frame) override {
+        if (!is_main_frame || root_.isEmpty() || url.toString().startsWith(root_)) return true;
+        if (web_scheme(url)) QDesktopServices::openUrl(url);
+        return false;
+    }
+    QWebEnginePage* createWindow(WebWindowType) override { return new ExternalLinkPage(this); }
+
+private:
+    QString root_;
+};
 
 QString premium_style(const bool dark) {
     QString style = R"QSS(
@@ -451,6 +589,19 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
 
 MainWindow::MainWindow() {
     igv_js_server_ = new IgvJsServer(this);
+    viewer_pool_.setMaxThreadCount(1);
+    viewer_update_timer_ = new QTimer(this);
+    viewer_update_timer_->setSingleShot(true);
+    viewer_update_timer_->setInterval(200);
+    connect(viewer_update_timer_, &QTimer::timeout, this, [this] { update_viewer_state(); });
+    igv_js_server_->set_base_count_provider(
+        [this](const int bam, const QString& contig, const qint64 start, const qint64 end, IgvJsServer::JsonReply reply) {
+            provide_base_counts(bam, contig, start, end, std::move(reply));
+        });
+    igv_js_server_->set_variant_submission_handler(
+        [this](const QString& target, const QString& mode, const QString& text) {
+            return accept_viewer_variants(target, mode, text);
+        });
     setWindowTitle("BAM Seek — variant allele frequency");
     setAcceptDrops(true);
     resize(1440, 980);
@@ -955,8 +1106,24 @@ MainWindow::MainWindow() {
     receiver_layout->addWidget(broadcast_text_, 1);
     settings_layout->addWidget(receiver_card, 1);
 
+    auto* visualization_page = new QWidget(tabs_);
+    visualization_page->setObjectName("AppRoot");
+    auto* visualization_layout = new QVBoxLayout(visualization_page);
+    visualization_layout->setContentsMargins(0, 10, 0, 0);
+    visualization_layout->setSpacing(0);
+    viewer_view_ = new QWebEngineView(visualization_page);
+    auto* viewer_page = new ViewerPage(viewer_view_);
+    viewer_page->setBackgroundColor(QColor(dark_mode_ ? "#0b1018" : "#f5f7fb"));
+    viewer_page->settings()->setAttribute(QWebEngineSettings::JavascriptCanAccessClipboard, true);
+    viewer_page->settings()->setAttribute(QWebEngineSettings::JavascriptCanPaste, true);
+    viewer_page->settings()->setAttribute(QWebEngineSettings::FocusOnNavigationEnabled, true);
+    viewer_view_->setPage(viewer_page);
+    viewer_view_->setContextMenuPolicy(Qt::NoContextMenu);
+    visualization_layout->addWidget(viewer_view_);
+
     tabs_->addTab(analysis_page, "VAF workspace");
     tabs_->addTab(disease_panel_page, "Disease panel");
+    visualization_tab_index_ = tabs_->addTab(visualization_page, "Visualization");
     external_tab_index_ = tabs_->addTab(external_page, "External resources");
     settings_tab_index_ = tabs_->addTab(settings_page, "Settings");
     root_layout->addWidget(tabs_);
@@ -972,8 +1139,17 @@ MainWindow::MainWindow() {
     connect(loaded_bams_, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) { set_current_bam(item); });
     connect(run_button_, &QPushButton::clicked, this, [this] { run_queries(); });
     connect(copy_summary_button_, &QPushButton::clicked, this, [this] { copy_summary(); });
-    connect(current_query_text_, &QPlainTextEdit::textChanged, this, [this] { render_external_resources(); });
-    connect(historical_query_text_, &QPlainTextEdit::textChanged, this, [this] { render_external_resources(); });
+    connect(current_query_text_, &QPlainTextEdit::textChanged, this, [this] {
+        render_external_resources();
+        schedule_viewer_update();
+    });
+    connect(historical_query_text_, &QPlainTextEdit::textChanged, this, [this] {
+        render_external_resources();
+        schedule_viewer_update();
+    });
+    connect(tabs_, &QTabWidget::currentChanged, this, [this](const int index) {
+        if (index == visualization_tab_index_) ensure_viewer_loaded();
+    });
     connect(external_variant_selector_, &QComboBox::currentIndexChanged, this, [this](const int) {
         refresh_external_resource_rows();
     });
@@ -1060,6 +1236,11 @@ MainWindow::MainWindow() {
     set_receiver_enabled(receiver_enabled_->isChecked());
 }
 
+MainWindow::~MainWindow() {
+    viewer_pool_.clear();
+    viewer_pool_.waitForDone();
+}
+
 bool MainWindow::busy() const {
     return bam_load_watcher_.isRunning() || watcher_.isRunning();
 }
@@ -1072,6 +1253,10 @@ void MainWindow::toggle_theme() {
 
 void MainWindow::apply_theme() {
     setStyleSheet(premium_style(dark_mode_));
+    if (viewer_view_ != nullptr) {
+        viewer_view_->page()->setBackgroundColor(QColor(dark_mode_ ? "#0b1018" : "#f5f7fb"));
+        schedule_viewer_update();
+    }
     if (theme_button_ != nullptr) {
         theme_button_->setText(dark_mode_ ? "Light" : "Dark");
         theme_button_->setToolTip(dark_mode_ ? "Switch to light mode" : "Switch to dark mode");
@@ -1198,6 +1383,7 @@ void MainWindow::save_analysis_settings() {
     settings.setValue("analysis/include_supplementary", include_supplementary_->isChecked());
     settings.setValue("analysis/molecule_mode", molecule_mode_->currentData().toInt());
     settings.setValue("analysis/molecule_tag", molecule_tag_->text().trimmed().toUpper());
+    schedule_viewer_update();
 }
 
 void MainWindow::append_received_command(const QString& description) {
@@ -1410,6 +1596,7 @@ void MainWindow::refresh_loaded_bams() {
     run_button_->setEnabled(has_bams && !busy());
     remove_bams_button_->setEnabled(has_bams && !loaded_bams_->selectedItems().isEmpty() && !busy());
     clear_bams_button_->setEnabled(has_bams && !busy());
+    schedule_viewer_update();
 }
 
 void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
@@ -1431,6 +1618,7 @@ void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
     }
     refreshing_bam_list_ = false;
     apply_theme();
+    schedule_viewer_update();
     const bool has_results = !last_batch_.results.empty() || !disease_panel_results_.empty()
         || !phase_results_.empty() || !dev_local_phase_results_.empty();
     if (has_results) {
@@ -1481,6 +1669,7 @@ void MainWindow::clear_results() {
     dev_local_phasing_section_->setVisible(false);
     summary_text_->clear();
     copy_summary_button_->setEnabled(false);
+    schedule_viewer_update();
 }
 
 FilterSettings MainWindow::filters() const {
@@ -1751,6 +1940,7 @@ void MainWindow::show_results() {
     refresh_loaded_bams();
     render_results();
     render_disease_panel();
+    update_viewer_state();
     status_->setText(QString("%1 entered VAF, %2 disease-panel, %3 direct phase, and %4 dev-local phase result(s) ready · %5 reused · %6 calculated · %7 issue(s)")
         .arg(last_batch_.results.size()).arg(disease_panel_results_.size()).arg(phase_results_.size())
         .arg(dev_local_phase_results_.size()).arg(combined.cache_hits)
@@ -1775,7 +1965,10 @@ void MainWindow::render_disease_panel() {
 
     const QStringList headers{"Sample", "Gene", "Variant", "GRCh37/hg19 locus", "Read VAF",
         "ALT / total molecules", "Molecule VAF", "Evidence", "Review"};
-    for (const auto& group : disease_panel_groups()) {
+    const auto& groups = disease_panel_groups();
+    for (std::size_t group_index = 0; group_index < groups.size(); ++group_index) {
+        const auto& group = groups[group_index];
+        const auto set_hint = "panel:" + QString::number(group_index);
         auto* card = new QFrame(disease_panel_container_);
         card->setObjectName("Card");
         auto* layout = new QVBoxLayout(card);
@@ -1839,25 +2032,9 @@ void MainWindow::render_disease_panel() {
 
                 auto* igv_button = new QPushButton("Open IGV", table);
                 igv_button->setObjectName("IgvButton");
-                igv_button->setToolTip("Open this BAM and fixed panel allele in igv.js");
-                const auto loaded_index = loaded_bam_paths_.indexOf(bam_path);
-                const auto index_path = loaded_index >= 0 && loaded_index < loaded_index_paths_.size()
-                    ? loaded_index_paths_[loaded_index] : QString{};
-                connect(igv_button, &QPushButton::clicked, this, [this, bam_path, index_path, query] {
-                    const auto url = igv_js_server_->session_url(
-                        bam_path, index_path, query, resource_label(bam_path));
-                    if (url.isEmpty()) {
-                        QMessageBox::warning(this, "Unable to start IGV review",
-                            "The local IGV review server could not start: " + igv_js_server_->error_string());
-                        return;
-                    }
-                    if (!QDesktopServices::openUrl(url)) {
-                        QMessageBox::warning(this, "Unable to open browser",
-                            "The default system browser could not be opened for the IGV review.");
-                    } else {
-                        status_->setText("Opened " + display_query(query) + " from "
-                            + resource_label(bam_path) + " in igv.js.");
-                    }
+                igv_button->setToolTip("Show this panel allele in the Visualization tab, focused on this BAM");
+                connect(igv_button, &QPushButton::clicked, this, [this, bam_path, query, set_hint] {
+                    show_in_viewer(query, bam_path, set_hint);
                 });
                 table->setCellWidget(row, headers.size() - 1, igv_button);
             }
@@ -1879,20 +2056,9 @@ void MainWindow::render_external_resources() {
         had_selection = true;
     }
 
-    auto current = parse_queries(current_query_text_->toPlainText().toStdString());
-    auto historical = parse_queries(historical_query_text_->toPlainText().toStdString());
-    std::vector<VariantQuery> current_variants;
-    std::vector<VariantQuery> historical_variants;
-    std::size_t issue_count = current.errors.size() + historical.errors.size();
-    const auto collect = [&issue_count](ParsedQueries& parsed, std::vector<VariantQuery>& variants) {
-        for (auto& query : parsed.queries) {
-            if (auto* variant = std::get_if<VariantQuery>(&query)) variants.push_back(std::move(*variant));
-            else ++issue_count;
-        }
-    };
-    collect(current, current_variants);
-    collect(historical, historical_variants);
-    const auto classified = classify_variants(current_variants, historical_variants);
+    const auto input = classified_input(current_query_text_, historical_query_text_);
+    const auto& classified = input.variants;
+    const auto issue_count = input.issues;
     external_variants_.clear();
     external_variants_.reserve(classified.size());
     for (const auto& item : classified) external_variants_.push_back(item.query);
@@ -2087,33 +2253,19 @@ void MainWindow::render_results() {
         copy_button->setToolTip("Copy only the structured genomic variant identifier");
         auto* igv_button = new QPushButton("Open IGV", action_widget);
         igv_button->setObjectName("IgvButton");
-        igv_button->setToolTip("Open an igv.js review window for this BAM and variant");
+        igv_button->setToolTip("Show this variant in the Visualization tab, focused on this BAM");
         auto* external_button = new QPushButton("External resources", action_widget);
         external_button->setToolTip("Select this variant in the External resources tab");
         action_layout->addWidget(copy_button);
         action_layout->addWidget(igv_button);
         action_layout->addWidget(external_button);
-        const auto loaded_index = loaded_bam_paths_.indexOf(bam_path);
-        const auto index_path = loaded_index >= 0 && loaded_index < loaded_index_paths_.size()
-            ? loaded_index_paths_[loaded_index] : QString{};
         const auto query = evidence->query;
         connect(copy_button, &QPushButton::clicked, this, [this, query] {
             QApplication::clipboard()->setText(QString::fromStdString(external_variant_identifier(query)));
             status_->setText("Copied structured variant identifier.");
         });
-        connect(igv_button, &QPushButton::clicked, this, [this, bam_path, index_path, query] {
-            const auto url = igv_js_server_->session_url(bam_path, index_path, query, resource_label(bam_path));
-            if (url.isEmpty()) {
-                QMessageBox::warning(this, "Unable to start IGV review",
-                    "The local IGV review server could not start: " + igv_js_server_->error_string());
-                return;
-            }
-            if (!QDesktopServices::openUrl(url)) {
-                QMessageBox::warning(this, "Unable to open browser",
-                    "The default system browser could not be opened for the IGV review.");
-            } else {
-                status_->setText("Opened " + display_query(query) + " from " + resource_label(bam_path) + " in igv.js.");
-            }
+        connect(igv_button, &QPushButton::clicked, this, [this, bam_path, query] {
+            show_in_viewer(query, bam_path, "entered");
         });
         connect(external_button, &QPushButton::clicked, this, [this, query] { select_external_variant(query); });
         active_table->setCellWidget(row, result_headers.size() - 1, action_widget);
@@ -2308,6 +2460,193 @@ void MainWindow::copy_summary() {
     if (summary.isEmpty()) return;
     QApplication::clipboard()->setText(summary);
     status_->setText("Summary copied to clipboard.");
+}
+
+void MainWindow::schedule_viewer_update() {
+    if (viewer_loaded_ && viewer_update_timer_ != nullptr) viewer_update_timer_->start();
+}
+
+void MainWindow::ensure_viewer_loaded() {
+    if (viewer_loaded_ || viewer_view_ == nullptr) return;
+    const auto url = igv_js_server_->viewer_url();
+    if (url.isEmpty()) {
+        QMessageBox::warning(this, "Unable to start the visualization",
+            "The local igv.js review server could not start: " + igv_js_server_->error_string());
+        return;
+    }
+    update_viewer_state();
+    static_cast<ViewerPage*>(viewer_view_->page())->set_viewer_root(url);
+    viewer_view_->setUrl(url);
+    viewer_loaded_ = true;
+}
+
+void MainWindow::update_viewer_state() {
+    viewer_update_timer_->stop();
+
+    // Track order: the current BAM first, then the remaining BAMs as loaded.
+    QStringList order;
+    if (!current_bam_path_.isEmpty() && loaded_bam_paths_.contains(current_bam_path_)) order.append(current_bam_path_);
+    for (const auto& path : loaded_bam_paths_) {
+        if (path != current_bam_path_) order.append(path);
+    }
+    QStringList index_order;
+    QList<ViewerBam> bams;
+    for (const auto& path : order) {
+        const auto loaded = loaded_bam_paths_.indexOf(path);
+        const auto index = loaded >= 0 && loaded < loaded_index_paths_.size() ? loaded_index_paths_[loaded] : QString{};
+        index_order.append(index);
+        bams.append(ViewerBam{path, index, resource_label(path), path == current_bam_path_});
+    }
+
+    // Drop viewer readers for BAMs that have left the panel.
+    if (QSet<QString>(order.begin(), order.end()) != QSet<QString>(viewer_bam_paths_.begin(), viewer_bam_paths_.end())) {
+        std::unordered_set<std::string> keep;
+        for (const auto& path : order) keep.insert(path.toStdString());
+        (void)QtConcurrent::run(&viewer_pool_, [engines = viewer_engines_, keep = std::move(keep)] {
+            std::erase_if(*engines, [&keep](const auto& entry) { return !keep.contains(entry.first); });
+        });
+    }
+    viewer_bam_paths_ = order;
+    viewer_index_paths_ = index_order;
+
+    using EvidenceSource = std::vector<std::pair<QString, const VariantEvidence*>>;
+    EvidenceSource entered_evidence;
+    for (std::size_t i = 0; i < last_batch_.results.size() && i < static_cast<std::size_t>(result_bam_paths_.size()); ++i) {
+        if (const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[i])) {
+            entered_evidence.emplace_back(result_bam_paths_[static_cast<qsizetype>(i)], evidence);
+        }
+    }
+    EvidenceSource panel_evidence;
+    for (std::size_t i = 0; i < disease_panel_results_.size()
+         && i < static_cast<std::size_t>(disease_panel_result_bam_paths_.size()); ++i) {
+        panel_evidence.emplace_back(disease_panel_result_bam_paths_[static_cast<qsizetype>(i)], &disease_panel_results_[i]);
+    }
+    const auto evidence_json = [&order](const VariantQuery& query, const EvidenceSource& source) {
+        QJsonArray array;
+        for (qsizetype bam = 0; bam < order.size(); ++bam) {
+            const auto found = std::find_if(source.begin(), source.end(), [&](const auto& item) {
+                return item.first == order[bam] && same_genomic_allele(item.second->query, query);
+            });
+            if (found != source.end()) array.append(viewer_evidence_json(*found->second, static_cast<int>(bam)));
+        }
+        return array;
+    };
+
+    QJsonArray sets;
+    QJsonArray entered;
+    const auto input = classified_input(current_query_text_, historical_query_text_);
+    for (const auto& item : input.variants) {
+        auto variant = viewer_variant_json(item.query, item.origin == VariantOrigin::current ? "current"
+            : item.origin == VariantOrigin::historical ? "historical" : "both");
+        variant.insert("evidence", evidence_json(item.query, entered_evidence));
+        entered.append(variant);
+    }
+    sets.append(QJsonObject{{"id", "entered"}, {"label", "Entered variants"}, {"variants", entered},
+        {"issues", static_cast<int>(input.issues)}});
+    const auto& groups = disease_panel_groups();
+    for (std::size_t group_index = 0; group_index < groups.size(); ++group_index) {
+        QJsonArray variants;
+        for (const auto& query : groups[group_index].variants) {
+            auto variant = viewer_variant_json(query, "panel");
+            variant.insert("evidence", evidence_json(query, panel_evidence));
+            variants.append(variant);
+        }
+        sets.append(QJsonObject{{"id", "panel:" + QString::number(group_index)},
+            {"label", QString::fromStdString(groups[group_index].disease)},
+            {"note", QString::fromStdString(groups[group_index].note)}, {"variants", variants}});
+    }
+
+    const auto active = filters();
+    QJsonObject state{
+        {"genome", "hg19"},
+        {"theme", dark_mode_ ? "dark" : "light"},
+        {"calculated", !last_batch_.results.empty() || !disease_panel_results_.empty()},
+        {"filters", QJsonObject{{"mapq", active.minimum_mapping_quality}, {"baseq", active.minimum_base_quality},
+            {"duplicates", active.include_duplicates}, {"secondary", active.include_secondary},
+            {"supplementary", active.include_supplementary}}},
+        {"variantSets", sets},
+    };
+    if (!viewer_focus_.isEmpty()) {
+        auto focus = viewer_focus_;
+        const auto focus_bam = order.indexOf(viewer_focus_bam_path_);
+        if (focus_bam >= 0) focus.insert("bam", static_cast<int>(focus_bam));
+        state.insert("focus", focus);
+    }
+    igv_js_server_->set_viewer_state(bams, state);
+    if (viewer_loaded_) viewer_view_->page()->runJavaScript("window.bamSeek && window.bamSeek.refresh();");
+}
+
+void MainWindow::show_in_viewer(const VariantQuery& query, const QString& bam_path, const QString& set_hint) {
+    viewer_focus_ = QJsonObject{{"serial", ++viewer_focus_serial_}, {"key", viewer_variant_key(query)},
+        {"set", set_hint}, {"chr", QString::fromStdString(query.contig)},
+        {"pos", static_cast<qint64>(query.position + 1)},
+        {"ref", QString::fromStdString(query.reference)}, {"alt", QString::fromStdString(query.alternate)}};
+    viewer_focus_bam_path_ = bam_path;
+    ensure_viewer_loaded();
+    update_viewer_state();
+    tabs_->setCurrentIndex(visualization_tab_index_);
+    status_->setText("Showing " + display_query(query) + " from " + resource_label(bam_path) + " in the Visualization tab.");
+}
+
+void MainWindow::provide_base_counts(const int bam, const QString& contig, const qint64 start, const qint64 end,
+                                     std::function<void(int, const QByteArray&)> reply) {
+    const auto error_json = [](const QString& message) {
+        return QJsonDocument(QJsonObject{{"error", message}}).toJson(QJsonDocument::Compact);
+    };
+    if (bam < 0 || bam >= viewer_bam_paths_.size()) {
+        reply(404, error_json("That BAM is no longer in the BAM panel."));
+        return;
+    }
+    if (end - start > maximum_base_count_window) {
+        reply(422, error_json(QString("Zoom in to %1 bases or fewer to see base counts.").arg(maximum_base_count_window)));
+        return;
+    }
+    const auto path = viewer_bam_paths_[bam];
+    const auto index = viewer_index_paths_.value(bam);
+    const auto active_filters = filters();
+    (void)QtConcurrent::run(&viewer_pool_, [engines = viewer_engines_, path, index, contig, start, end, active_filters,
+                                            reply = std::move(reply), error_json] {
+        int status = 200;
+        QByteArray body;
+        try {
+            auto& engine = (*engines)[path.toStdString()];
+            if (!engine) {
+                igv::Resource resource{.uri = path.toStdString()};
+                if (!index.isEmpty()) resource.index_uri = index.toStdString();
+                engine = std::make_shared<EvidenceEngine>(std::move(resource));
+            }
+            body = base_count_json(engine->base_counts(contig.toStdString(), start, end, active_filters), active_filters);
+        } catch (const std::exception& error) {
+            status = 422;
+            body = error_json(QString::fromStdString(sanitized_error(error.what(), path)));
+        }
+        QMetaObject::invokeMethod(qApp, [reply, status, body] { reply(status, body); }, Qt::QueuedConnection);
+    });
+}
+
+QString MainWindow::accept_viewer_variants(const QString& target, const QString& mode, const QString& text) {
+    if (busy()) return "BAM Seek is busy. Try again when the current task finishes.";
+    QStringList lines;
+    for (auto line : text.split('\n')) {
+        line = line.trimmed();
+        if (!line.isEmpty()) lines.append(line);
+    }
+    if (lines.isEmpty()) return "No variant lines were received.";
+    const bool historical = target == "historical";
+    auto* edit = historical ? historical_query_text_ : current_query_text_;
+    if (mode == "replace") edit->setPlainText(lines.join('\n'));
+    else append_resource_lines(edit, lines);
+    const QString box = historical ? "Historical variants" : "Current variants";
+    const auto summary = mode == "replace"
+        ? QString("Placed %1 line(s) in %2.").arg(lines.size()).arg(box)
+        : QString("Added %1 line(s) to %2.").arg(lines.size()).arg(box);
+    if (loaded_engines_.empty()) {
+        status_->setText(summary + " Add a BAM, then click Calculate VAFs.");
+        return summary + " Add a BAM in the VAF workspace, then click Calculate VAFs.";
+    }
+    status_->setText(summary + " Calculating VAFs…");
+    QTimer::singleShot(0, this, [this] { run_queries(); });
+    return summary + " Calculating VAFs…";
 }
 
 }  // namespace bamseek
