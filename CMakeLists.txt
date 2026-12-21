@@ -28,6 +28,7 @@ add_library(bam_seek_core
     src/disease_panel.cpp
     src/evidence_engine.cpp
     src/external_resources.cpp
+    src/genome_tracks.cpp
     src/query_parser.cpp
 )
 add_library(bamseek::core ALIAS bam_seek_core)
@@ -43,38 +44,28 @@ if(BAM_SEEK_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clan
 endif()
 
 if(BAM_SEEK_BUILD_GUI)
-    find_package(Qt6 6.5 REQUIRED COMPONENTS Concurrent Network Svg WebEngineWidgets Widgets)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Concurrent Network Svg Widgets)
     qt_standard_project_setup()
     qt_add_executable(bam-seek
         src/main.cpp
         src/igv_command_receiver.cpp
-        src/igv_js_server.cpp
         src/main_window.cpp
+        src/track_view.cpp
+        src/visualization_panel.cpp
         include/bamseek/igv_command_receiver.hpp
-        include/bamseek/igv_js_server.hpp
         include/bamseek/main_window.hpp
+        include/bamseek/track_view.hpp
+        include/bamseek/visualization_panel.hpp
     )
     qt_add_resources(bam-seek bam_seek_resources
         PREFIX "/"
         FILES logo.svg
-    )
-    # The Visualization tab page and its pinned igv.js build are compiled into
-    # the executable so the viewer never depends on a CDN.
-    qt_add_resources(bam-seek bam_seek_viewer_resources
-        PREFIX "/viewer"
-        BASE resources/viewer
-        FILES
-            resources/viewer/index.html
-            resources/viewer/viewer.css
-            resources/viewer/viewer.js
-            resources/viewer/vendor/igv.min.js
     )
     target_link_libraries(bam-seek PRIVATE
         bamseek::core
         Qt6::Concurrent
         Qt6::Network
         Qt6::Svg
-        Qt6::WebEngineWidgets
         Qt6::Widgets
     )
     target_compile_definitions(bam-seek PRIVATE BAM_SEEK_VERSION="${PROJECT_VERSION}")
@@ -119,15 +110,6 @@ if(BAM_SEEK_BUILD_GUI)
         target_link_libraries(bam_seek_receiver_tests PRIVATE Qt6::Core Qt6::Network)
         add_test(NAME bam_seek_receiver_tests COMMAND bam_seek_receiver_tests)
 
-        add_executable(bam_seek_igv_js_tests
-            tests/test_igv_js_server.cpp
-            src/igv_js_server.cpp
-            include/bamseek/igv_js_server.hpp
-        )
-        target_include_directories(bam_seek_igv_js_tests PRIVATE include)
-        target_link_libraries(bam_seek_igv_js_tests PRIVATE bamseek::core Qt6::Core Qt6::Network)
-        add_test(NAME bam_seek_igv_js_tests COMMAND bam_seek_igv_js_tests)
-
         add_executable(bam_seek_pileup_tests
             tests/test_pileup_view.cpp
             src/pileup_view.cpp
@@ -153,6 +135,10 @@ if(BUILD_TESTING)
     add_executable(bam_seek_disease_panel_tests tests/test_disease_panel.cpp)
     target_link_libraries(bam_seek_disease_panel_tests PRIVATE bamseek::core)
     add_test(NAME bam_seek_disease_panel_tests COMMAND bam_seek_disease_panel_tests)
+
+    add_executable(bam_seek_genome_tracks_tests tests/test_genome_tracks.cpp)
+    target_link_libraries(bam_seek_genome_tracks_tests PRIVATE bamseek::core)
+    add_test(NAME bam_seek_genome_tracks_tests COMMAND bam_seek_genome_tracks_tests)
 
     add_executable(bam_seek_comparison_tests tests/test_comparison.cpp)
     target_link_libraries(bam_seek_comparison_tests PRIVATE bamseek::core)

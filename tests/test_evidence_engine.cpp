@@ -96,6 +96,27 @@ int main() {
         return EXIT_FAILURE;
     }
 
+    // The Visualization tab's one-pass window must agree with base_counts for
+    // the filtered tallies and keep every displayed read.
+    const auto view = evidence_engine.alignment_view("1", 9, 40, molecule_filters);
+    if (view.contig != "chr1" || view.filtered.a != window.a || view.filtered.c != window.c
+        || view.filtered.g != window.g || view.filtered.t != window.t || view.filtered.n != window.n
+        || view.filtered.deletions != window.deletions || view.filtered.insertions != window.insertions
+        || view.filtered.low_quality != window.low_quality || view.truncated
+        || view.total_alignments != view.alignments.size() || view.alignments.empty()) {
+        std::cerr << "Alignment view regression\n";
+        return EXIT_FAILURE;
+    }
+    for (std::size_t i = 0; i < view.coverage.a.size(); ++i) {
+        const auto coverage = view.coverage.a[i] + view.coverage.c[i] + view.coverage.g[i] + view.coverage.t[i] + view.coverage.n[i];
+        const auto filtered = view.filtered.a[i] + view.filtered.c[i] + view.filtered.g[i] + view.filtered.t[i]
+            + view.filtered.n[i] + view.filtered.low_quality[i];
+        if (coverage < filtered - view.filtered.low_quality[i] || view.coverage.low_quality[i] != 0) {
+            std::cerr << "Coverage tallies must include every displayed base\n";
+            return EXIT_FAILURE;
+        }
+    }
+
     auto auto_filters = molecule_filters;
     auto_filters.molecule_mode = bamseek::MoleculeMode::auto_detect;
     const auto auto_batch = evidence_engine.evaluate(

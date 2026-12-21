@@ -23,6 +23,7 @@ constexpr std::uint16_t flag_proper_pair = 0x2;
 constexpr std::uint16_t flag_first_mate = 0x40;
 constexpr std::uint16_t flag_second_mate = 0x80;
 constexpr std::uint16_t flag_secondary = 0x100;
+constexpr std::uint16_t flag_qc_fail = 0x200;
 constexpr std::uint16_t flag_duplicate = 0x400;
 constexpr std::uint16_t flag_supplementary = 0x800;
 
@@ -264,6 +265,91 @@ bool include_alignment(const igv::Alignment& alignment, const FilterSettings& fi
     if (!filters.include_secondary && (alignment.flags & flag_secondary) != 0) return false;
     if (!filters.include_supplementary && (alignment.flags & flag_supplementary) != 0) return false;
     return alignment.mapping_quality >= filters.minimum_mapping_quality;
+}
+
+BaseCountWindow empty_count_window(const std::string& contig, const std::int64_t start, const std::int64_t end) {
+    BaseCountWindow window;
+    window.contig = contig;
+    window.start = start;
+    window.end = end;
+    const auto width = static_cast<std::size_t>(end - start);
+    for (auto* column : {&window.a, &window.c, &window.g, &window.t, &window.n,
+                         &window.deletions, &window.insertions, &window.low_quality}) {
+        column->assign(width, 0);
+    }
+    return window;
+}
+
+int base_quality_at(const igv::Alignment& alignment, const std::size_t read_position) {
+    return read_position < alignment.qualities.size()
+        ? static_cast<int>(static_cast<unsigned char>(alignment.qualities[read_position])) - 33
+        : 0;
+}
+
+// Adds one alignment to a count window by walking its CIGAR directly. Bases
+// below minimum_base_quality go to low_quality; a deletion counts at every
+// deleted base (reference skips do not); an insertion counts at the base it
+// follows when its weakest base passes minimum_base_quality.
+void tally_alignment(BaseCountWindow& window, const igv::Alignment& alignment, const int minimum_base_quality) {
+    const auto in_window = [&window](const std::int64_t position) {
+        return position >= window.start && position < window.end;
+    };
+    const auto slot = [&window](const std::int64_t position) {
+        return static_cast<std::size_t>(position - window.start);
+    };
+    auto reference_position = alignment.interval.start;
+    std::size_t read_position = 0;
+    for (const auto& operation : alignment.cigar) {
+        const auto length = static_cast<std::size_t>(operation.length);
+        switch (operation.operation) {
+            case 'M': case '=': case 'X':
+                for (std::size_t i = 0; i < length && read_position + i < alignment.sequence.size(); ++i) {
+                    const auto position = reference_position + static_cast<std::int64_t>(i);
+                    if (!in_window(position)) continue;
+                    const auto index = slot(position);
+                    if (base_quality_at(alignment, read_position + i) < minimum_base_quality) {
+                        ++window.low_quality[index];
+                        continue;
+                    }
+                    switch (std::toupper(static_cast<unsigned char>(alignment.sequence[read_position + i]))) {
+                        case 'A': ++window.a[index]; break;
+                        case 'C': ++window.c[index]; break;
+                        case 'G': ++window.g[index]; break;
+                        case 'T': ++window.t[index]; break;
+                        default: ++window.n[index]; break;
+                    }
+                }
+                reference_position += static_cast<std::int64_t>(length);
+                read_position += length;
+                break;
+            case 'I':
+                if (read_position < alignment.sequence.size() && reference_position > alignment.interval.start
+                    && in_window(reference_position - 1)) {
+                    int minimum_quality = std::numeric_limits<int>::max();
+                    for (std::size_t i = 0; i < length; ++i) {
+                        minimum_quality = std::min(minimum_quality, base_quality_at(alignment, read_position + i));
+                    }
+                    if (minimum_quality >= minimum_base_quality) ++window.insertions[slot(reference_position - 1)];
+                }
+                read_position += length;
+                break;
+            case 'D': {
+                const auto first = std::max(reference_position, window.start);
+                const auto last = std::min(reference_position + static_cast<std::int64_t>(length), window.end);
+                for (auto position = first; position < last; ++position) ++window.deletions[slot(position)];
+                reference_position += static_cast<std::int64_t>(length);
+                break;
+            }
+            case 'N':
+                reference_position += static_cast<std::int64_t>(length);
+                break;
+            case 'S':
+                read_position += length;
+                break;
+            default:
+                break;
+        }
+    }
 }
 
 std::optional<std::string> tag_value(const igv::Alignment& alignment, const std::string& name) {
@@ -1325,54 +1411,57 @@ BaseCountWindow EvidenceEngine::base_counts(
     });
     if (start >= sequence->length) throw std::invalid_argument("Base-count window is outside the contig bounds.");
 
-    BaseCountWindow window;
-    window.contig = *alignment_contig;
-    window.start = start;
-    window.end = std::min(end, sequence->length);
-    const auto width = static_cast<std::size_t>(window.end - window.start);
-    for (auto* column : {&window.a, &window.c, &window.g, &window.t, &window.n,
-                         &window.deletions, &window.insertions, &window.low_quality}) {
-        column->assign(width, 0);
-    }
-    const auto in_window = [&window](const std::int64_t position) {
-        return position >= window.start && position < window.end;
-    };
-    const auto slot = [&window](const std::int64_t position) {
-        return static_cast<std::size_t>(position - window.start);
-    };
-
+    auto window = empty_count_window(*alignment_contig, start, std::min(end, sequence->length));
     const igv::GenomicInterval interval{window.contig, window.start, window.end};
     for (const auto& alignment : reader_->get(interval)) {
-        if (!include_alignment(alignment, filters)) continue;
-        const auto layout = layout_for(alignment);
-        for (auto base = layout.bases.lower_bound(window.start);
-             base != layout.bases.end() && base->first < window.end; ++base) {
-            const auto index = slot(base->first);
-            if (base->second.second < filters.minimum_base_quality) {
-                ++window.low_quality[index];
-                continue;
-            }
-            switch (base->second.first) {
-                case 'A': ++window.a[index]; break;
-                case 'C': ++window.c[index]; break;
-                case 'G': ++window.g[index]; break;
-                case 'T': ++window.t[index]; break;
-                default: ++window.n[index]; break;
-            }
-        }
-        for (const auto& deletion : layout.deletions) {
-            if (deletion.reference_skip) continue;
-            const auto first = std::max(deletion.interval.start, window.start);
-            const auto last = std::min(deletion.interval.end, window.end);
-            for (auto position = first; position < last; ++position) ++window.deletions[slot(position)];
-        }
-        for (const auto& [position, insertion] : layout.insertions_after) {
-            if (in_window(position) && insertion.minimum_quality >= filters.minimum_base_quality) {
-                ++window.insertions[slot(position)];
-            }
-        }
+        if (include_alignment(alignment, filters)) tally_alignment(window, alignment, filters.minimum_base_quality);
     }
     return window;
+}
+
+AlignmentView EvidenceEngine::alignment_view(
+    const std::string& contig, const std::int64_t start, const std::int64_t end, const FilterSettings& filters) const {
+    validate_filters(filters);
+    if (start < 0 || end <= start) throw std::invalid_argument("View window must have a positive length.");
+    if (end - start > maximum_alignment_view_window) {
+        throw std::invalid_argument("View window must not exceed "
+            + std::to_string(maximum_alignment_view_window) + " bases.");
+    }
+    const auto alignment_contig = resolve_contig(reader_->sequences(), contig);
+    if (!alignment_contig) throw std::invalid_argument("Contig is not present in the alignment header: " + contig);
+    const auto sequence = std::find_if(reader_->sequences().begin(), reader_->sequences().end(), [&](const auto& item) {
+        return item.name == *alignment_contig;
+    });
+    if (start >= sequence->length) throw std::invalid_argument("View window is outside the contig bounds.");
+
+    AlignmentView view;
+    view.contig = *alignment_contig;
+    view.start = start;
+    view.end = std::min(end, sequence->length);
+    view.coverage = empty_count_window(view.contig, view.start, view.end);
+    view.filtered = empty_count_window(view.contig, view.start, view.end);
+    auto records = reader_->get({view.contig, view.start, view.end});
+    for (auto& alignment : records) {
+        if (include_alignment(alignment, filters)) tally_alignment(view.filtered, alignment, filters.minimum_base_quality);
+        if ((alignment.flags & (flag_unmapped | flag_qc_fail)) != 0) continue;
+        if (!filters.include_duplicates && (alignment.flags & flag_duplicate) != 0) continue;
+        tally_alignment(view.coverage, alignment, 0);
+        ++view.total_alignments;
+        if (view.alignments.size() < maximum_view_alignments) {
+            alignment.raw_record.clear();
+            alignment.raw_record.shrink_to_fit();
+            view.alignments.push_back(std::move(alignment));
+        }
+    }
+    view.truncated = view.total_alignments > view.alignments.size();
+    return view;
+}
+
+const std::vector<igv::SequenceInfo>& EvidenceEngine::sequences() const noexcept { return reader_->sequences(); }
+
+std::optional<std::string> resolve_contig_name(
+    const std::vector<igv::SequenceInfo>& sequences, const std::string& requested) {
+    return resolve_contig(sequences, requested);
 }
 
 BatchEvidence EvidenceEngine::evaluate(const std::vector<Query>& queries, const FilterSettings& filters) const {

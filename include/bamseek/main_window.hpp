@@ -3,13 +3,10 @@
 #include <bamseek/comparison.hpp>
 
 #include <QFutureWatcher>
-#include <QJsonObject>
 #include <QMainWindow>
 #include <QString>
 #include <QStringList>
-#include <QThreadPool>
 
-#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -27,12 +24,11 @@ class QTableWidget;
 class QTabWidget;
 class QTimer;
 class QVBoxLayout;
-class QWebEngineView;
 
 namespace bamseek {
 
 class IgvCommandReceiver;
-class IgvJsServer;
+class VisualizationPanel;
 
 class MainWindow final : public QMainWindow {
 public:
@@ -70,13 +66,9 @@ private:
     void append_received_command(const QString& description);
     void schedule_viewer_update();
     void update_viewer_state();
-    void ensure_viewer_loaded();
     // set_hint is "entered" or "panel:<group index>"; it picks the variant
-    // list shown beside igv.js when the allele appears in several lists.
+    // list shown in the Visualization tab when the allele is in several lists.
     void show_in_viewer(const VariantQuery& query, const QString& bam_path, const QString& set_hint);
-    void provide_base_counts(int bam, const QString& contig, qint64 start, qint64 end,
-                             std::function<void(int, const QByteArray&)> reply);
-    [[nodiscard]] QString accept_viewer_variants(const QString& target, const QString& mode, const QString& text);
     [[nodiscard]] FilterSettings filters() const;
     [[nodiscard]] bool busy() const;
 
@@ -128,21 +120,9 @@ private:
     QLineEdit* upstream_port_{};
     QLabel* receiver_status_{};
     IgvCommandReceiver* command_receiver_{};
-    IgvJsServer* igv_js_server_{};
-    QWebEngineView* viewer_view_{};
+    VisualizationPanel* visualization_{};
     QTimer* viewer_update_timer_{};
     int visualization_tab_index_ = -1;
-    bool viewer_loaded_ = false;
-    QJsonObject viewer_focus_;
-    QString viewer_focus_bam_path_;
-    int viewer_focus_serial_ = 0;
-    QStringList viewer_bam_paths_;
-    QStringList viewer_index_paths_;
-    // Viewer base counts use their own alignment readers on a single worker
-    // thread so they never share a reader with a VAF calculation in progress.
-    QThreadPool viewer_pool_;
-    std::shared_ptr<std::unordered_map<std::string, std::shared_ptr<EvidenceEngine>>> viewer_engines_
-        = std::make_shared<std::unordered_map<std::string, std::shared_ptr<EvidenceEngine>>>();
     bool dark_mode_ = true;
 
     BatchEvidence last_batch_;

@@ -42,14 +42,14 @@ Each BAM and variant receives a separate result row containing:
 
 Every variant row groups **Copy identifier**, **Open IGV**, and **External resources** actions. **Open IGV** switches to the **Visualization** tab, selects that variant, and focuses that row's BAM; the disease panel's **Open IGV** buttons do the same with the panel's variant list.
 
-The **Visualization** tab embeds igv.js (3.8.10, compiled into BAM Seek, so it does not depend on a CDN) in Qt WebEngine. Every prepared BAM is stacked as its own coverage and alignment track at the same locus, current sample first. Tracks follow the usual review settings: no downsampling, soft-clipped and mismatched bases shown, coverage colored when an allele exceeds 0.5% (allele-fraction threshold 0.005), coloring by first-of-pair strand or read strand, center guide visible, duplicate (unless included in **Settings**) and vendor-failed reads hidden, and alignments sorted by the base at the variant (the first deleted base for a deletion).
+The **Visualization** tab is a native, IGV-style viewer drawn by BAM Seek itself. It reads each BAM with the same igv-cpp reader used for VAF calculation, so anything BAM Seek can calculate on, local or HTTPS, it can also show. Every prepared BAM is stacked as its own coverage track and pileup at the same locus, current sample first, under a ruler, a RefSeq Curated gene track, and the reference sequence. Tracks follow the usual review settings: no downsampling, soft-clipped bases shown, mismatches shaded by base quality, coverage colored where any allele exceeds 0.5% of the depth, reads colored by first-of-pair strand or read strand, and a center line around the center base. Unmapped and QC-fail reads are never drawn; duplicates are drawn only when **Settings** includes them. Reads are sorted by the base at the variant (the first deleted base for a deletion), and reads appear at 30 kb or less.
 
-- The left panel lists the structured variants from the Current and Historical boxes, or any disease-panel group, with each BAM's ALT/depth and read VAF from the last calculation. Click a BAM line to focus it.
-- The **base %** histogram under the tracks shows A/C/G/T/N/deletion/insertion fractions per position for the selected BAM, computed by BAM Seek's own reader with the current mapQ, baseQ, and flag filters, and aligned column-for-column with igv.js (windows of 300 bp or less). Reference-matching bases are dimmed; dashed lines mark 2% and 5%; a star marks N above 5%. Click a bar for its counts, double-click to center on it, and drag the split line to rescale the 0–10% band.
-- Keyboard: Up/Down variants, Q/E squished/expanded rows, S sort, C toggle strand coloring, B next histogram BAM, F/R reference strand, T three-frame translation, Alt+Left/Right locus history, ? help.
-- Pasting (or dropping) a screenshot of a variant table runs Tesseract OCR in the page and shows the extracted `GENE c.… p.… chr:pos REF>ALT` lines in an editable box. Rows it could not read fully appear as `#` lines. Nothing is added until you choose to replace or append the Current or Historical variants, after which VAFs are recalculated. OCR mistakes change what is calculated, so check every line against the screenshot.
+- The left panel lists the structured variants from the Current and Historical boxes, or any disease-panel group, with each BAM's ALT/depth and read VAF from the last calculation. Click a BAM line to use it for the histogram.
+- The **base %** histogram under the tracks shows A/C/G/T/N/deletion/insertion fractions per position for the selected BAM. They are computed with the current mapQ, baseQ, and flag filters and aligned column-for-column with the tracks (windows of 300 bp or less). Reference-matching bases are dimmed; dashed lines mark 2% and 5%; a star marks N above 5%. Click a bar for its counts, double-click to center on it, and drag the dotted split line to rescale the 0–10% band.
+- Navigate by dragging or scrolling sideways, ⌘/Ctrl+scroll or pinch to zoom, double-click to zoom in, or type a locus (`chr9:5,073,770`, `chr9:5,073,700-5,073,840`) or gene symbol in the locus box. Scrolling over a BAM moves through its reads. Click a read or the coverage track for details.
+- Keyboard: Up/Down variants, Q/E squished/expanded rows, S sort, C toggle strand coloring, B next histogram BAM, F/R reference strand, T three-frame translation, +/− zoom, Alt+Left/Right locus history, ? help.
 
-Local BAMs and indexes reach the embedded page through a token-scoped URL on a loopback-only HTTP server inside BAM Seek; they are not uploaded, and local paths never appear in the page. HTTPS BAMs remain remote and must permit browser cross-origin range requests. The hg19 reference sequence and annotation tracks stream from igv.org, and the OCR engine (tesseract.js 5.1.1) downloads from jsDelivr the first time an image is pasted, so those parts need network access. **↗ browser** opens the same view in the system browser.
+Reference bases stream by byte range from IGV's hosted hg19 FASTA (`s3.amazonaws.com/igv.broadinstitute.org`), and the RefSeq Curated table (about 4.6 MB) downloads once from UCSC and is cached for later sessions; both need network access. To work offline, choose a local indexed FASTA (`.fai`) or 2bit from the tab's **Reference** menu. BAM data is never uploaded.
 
 When a named gene contains two or more distinct variants, BAM Seek also evaluates every pair automatically in every loaded BAM. The read-based phasing table and copy-ready narrative report the genomic distance, number of informative independent molecules, `AB`, `Ab`, `aB`, and `ab` molecule counts, and one of four results:
 
@@ -80,25 +80,23 @@ Configure IGV's command listener for the selected forwarding port (default `6015
 
 ## Read-only operation
 
-VAF calculation is read-only and runs on the local machine. BAM Seek does not upload data, create indexes, modify BAMs, or export audit files. The Visualization tab's server binds only to `127.0.0.1`, uses an unguessable per-run path, and streams local BAM/index byte ranges only while BAM Seek is running. Remote servers necessarily receive HTTPS range requests while BAMs are prepared, queried, or reviewed in igv.js, so only approved remote sources should be used. HTTP and other BAM URL schemes are rejected. The copy-ready result paragraph is placed on the system clipboard only when requested.
+VAF calculation is read-only and runs on the local machine. BAM Seek does not upload data, create indexes, modify BAMs, or export audit files. Remote servers necessarily receive HTTPS range requests while BAMs are prepared, queried, or viewed, so only approved remote sources should be used. HTTP and other BAM URL schemes are rejected. The copy-ready result paragraph is placed on the system clipboard only when requested.
 
 ## Build
 
-Everything BAM Seek needs from igv-cpp is vendored in `third_party/igv-cpp`, and igv.js is bundled in `resources/viewer/vendor`, so this repository builds on its own. Install these system dependencies first:
+Everything BAM Seek needs from igv-cpp is vendored in `third_party/igv-cpp`, so this repository builds on its own. Install these system dependencies first:
 
 | Dependency | Version | Used for |
 |---|---|---|
 | CMake | 3.24+ (3.30+ for the scripted WiX 4 `.msi`) | Build |
 | C++ compiler | C++20 (Xcode 15+, GCC 11+, or Visual Studio 2022) | Build |
-| Qt | 6.5+ with Widgets, Concurrent, Network, SVG, and **WebEngine** | Desktop app and Visualization tab |
+| Qt | 6.5+ with Widgets, Concurrent, Network, and SVG | Desktop app |
 | HTSlib | 1.17+ | BAM/CRAM reading (through igv-cpp) |
 | zlib | any | igv-cpp |
 | pkg-config | any | Locating HTSlib |
 | samtools | optional | Some evidence tests; skipped when absent |
 
-Qt WebEngine is a separate Qt module. Homebrew's `qt` includes it; with the Qt online installer, tick **Qt WebEngine** (and its **Qt Positioning** and **Qt WebChannel** dependencies) for your compiler. On Windows it is available only for the MSVC build of Qt, not MinGW.
-
-At run time the Visualization tab needs network access for the hg19 reference and annotation tracks (igv.org) and, the first time a screenshot is pasted, for the OCR engine (jsDelivr). Nothing else is downloaded during the build. The DMG and Windows installers rely on Qt's deployment tools to bundle WebEngine's helper process and resources; check a packaged build's Visualization tab before distributing it.
+At run time the Visualization tab needs network access for the hosted hg19 reference (unless a local reference is chosen) and, the first time it opens, for the RefSeq gene table. Nothing is downloaded during the build.
 
 ### macOS
 
@@ -132,14 +130,14 @@ Debian or Ubuntu:
 
 ```sh
 sudo apt install build-essential cmake pkg-config libhts-dev zlib1g-dev libgl-dev \
-  qt6-base-dev qt6-svg-dev qt6-webengine-dev samtools
+  qt6-base-dev qt6-svg-dev samtools
 ```
 
 Fedora:
 
 ```sh
 sudo dnf install gcc-c++ cmake pkgconf-pkg-config htslib-devel zlib-devel \
-  qt6-qtbase-devel qt6-qtsvg-devel qt6-qtwebengine-devel samtools
+  qt6-qtbase-devel qt6-qtsvg-devel samtools
 ```
 
 Then build without the desktop installer rules, which target macOS and Windows:
@@ -153,7 +151,7 @@ ctest --test-dir build --output-on-failure
 
 ### Windows
 
-Install Visual Studio 2022 (with **Desktop development with C++**), CMake, Git, [vcpkg](https://github.com/microsoft/vcpkg), and Qt 6.5+ for **MSVC 2022 64-bit** including the **Qt WebEngine** module. Then, from a Developer PowerShell with `VCPKG_ROOT` set:
+Install Visual Studio 2022 (with **Desktop development with C++**), CMake, Git, [vcpkg](https://github.com/microsoft/vcpkg), and Qt 6.5+ for **MSVC 2022 64-bit**. Then, from a Developer PowerShell with `VCPKG_ROOT` set:
 
 ```powershell
 vcpkg install htslib:x64-windows zlib:x64-windows pkgconf:x64-windows

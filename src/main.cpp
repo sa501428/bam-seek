@@ -24,8 +24,6 @@ QIcon applicationIcon() {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    // Qt WebEngine (the Visualization tab) shares GL contexts with widgets.
-    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     QApplication application(argc, argv);
     application.setApplicationName("BAM Seek");
     application.setOrganizationName("BAM Seek");
