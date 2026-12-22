@@ -227,6 +227,9 @@ ParsedQueries parse_queries(const std::string& text, const std::vector<ClinicalV
         }
         const auto line = trim(raw_line);
         if (line.empty() || line.starts_with('#')) continue;
+        // Report rows flagged NOCALL anywhere (any column, any case) are not
+        // variants to look up: drop them silently.
+        if (uppercase(line).find("NOCALL") != std::string::npos) continue;
         std::istringstream fields(line);
         std::vector<std::string> columns;
         for (std::string column; fields >> column;) columns.push_back(column);

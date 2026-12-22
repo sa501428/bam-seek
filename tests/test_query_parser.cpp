@@ -16,6 +16,16 @@ int main() {
     const auto invalid = bamseek::parse_queries("chr1:10 A>A\nchr1:10 A><script>\n");
     if (!invalid.queries.empty() || invalid.errors.size() != 2) return EXIT_FAILURE;
 
+    const auto nocall = bamseek::parse_queries(
+        "chr7:140453136 A>T\n"
+        "IGV\t9\t139390861\tNOTCH1\tstop_gained\tc.7330C>T\tp.Q2444*\tG\tA\tNOCALL\n"
+        "chr1\t100\t.\tC\tG\tnocall\n"
+        "chr2:bad A>T NOCALL\n");
+    if (nocall.queries.size() != 1 || !nocall.errors.empty()) {
+        std::cerr << "NOCALL rows were not ignored\n";
+        return EXIT_FAILURE;
+    }
+
     const auto inline_clinical = bamseek::parse_queries("BRAF c.1799T>A p.V600E chr7:140453136 A>T\n");
     if (!inline_clinical.errors.empty() || inline_clinical.queries.size() != 1) return EXIT_FAILURE;
     const auto& inline_variant = std::get<bamseek::VariantQuery>(inline_clinical.queries.front());
