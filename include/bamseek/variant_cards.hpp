@@ -2,12 +2,16 @@
 
 #include <bamseek/comparison.hpp>
 
+#include <QFrame>
 #include <QString>
 #include <QWidget>
 
 #include <functional>
 #include <optional>
 #include <vector>
+
+class QLabel;
+class QPushButton;
 
 namespace bamseek {
 
@@ -37,11 +41,14 @@ private:
     bool dark_ = true;
 };
 
+enum class SampleState { waiting, evaluated, skipped, not_evaluated };
+
 struct VariantCardSample {
     QString bam_name;
     QString bam_tooltip;
     bool current = false;
-    bool evaluated = false;
+    SampleState state = SampleState::waiting;
+    QString note;  // Shown instead of counts when the BAM was skipped or not evaluated.
     bool present = false;
     int alternate_reads{};
     int reference_reads{};
@@ -69,6 +76,34 @@ struct VariantCardData {
 };
 
 // One variant with a row per BAM: read and molecule VAFs as numbers and bars.
-[[nodiscard]] QWidget* make_variant_card(const VariantCardData& data, bool dark, QWidget* parent);
+// Rows can be updated in place, so results show up as they are calculated.
+class VariantCard final : public QFrame {
+    Q_OBJECT
+
+public:
+    VariantCard(const VariantCardData& data, bool dark, QWidget* parent);
+
+    void set_sample(int row, VariantCardSample sample);
+    [[nodiscard]] int rows() const noexcept { return static_cast<int>(rows_.size()); }
+    [[nodiscard]] const VariantCardSample& sample(int row) const { return rows_[static_cast<std::size_t>(row)].sample; }
+    [[nodiscard]] bool waiting(int row) const;
+    [[nodiscard]] int waiting_rows() const;
+
+private:
+    struct Row {
+        VariantCardSample sample;
+        QLabel* name{};
+        QLabel* reads{};
+        QLabel* read_vaf{};
+        VafBar* read_bar{};
+        QLabel* molecules{};
+        QLabel* molecule_vaf{};
+        VafBar* molecule_bar{};
+        QLabel* strands{};
+        QLabel* note{};
+        QPushButton* igv{};
+    };
+    std::vector<Row> rows_;
+};
 
 }  // namespace bamseek

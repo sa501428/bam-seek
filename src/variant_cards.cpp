@@ -8,6 +8,7 @@
 #include <QLocale>
 #include <QPainter>
 #include <QPushButton>
+#include <QStyle>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -93,35 +94,34 @@ void VafBar::paintEvent(QPaintEvent*) {
     painter.drawLine(QPointF(tick, track.top() - 2), QPointF(tick, track.bottom() + 2));
 }
 
-QWidget* make_variant_card(const VariantCardData& data, const bool dark, QWidget* parent) {
-    auto* card = new QFrame(parent);
-    card->setObjectName("SampleCard");
-    auto* layout = new QVBoxLayout(card);
+VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* parent) : QFrame(parent) {
+    setObjectName("SampleCard");
+    auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(14, 10, 14, 12);
     layout->setSpacing(8);
 
     auto* header = new QHBoxLayout();
     header->setSpacing(8);
-    auto* title = label(data.title, card, "SampleName");
+    auto* title = label(data.title, this, "SampleName");
     title->setTextInteractionFlags(Qt::TextSelectableByMouse);
     header->addWidget(title);
-    auto* coordinates = label(data.coordinates, card, "MutedLabel");
+    auto* coordinates = label(data.coordinates, this, "MutedLabel");
     coordinates->setTextInteractionFlags(Qt::TextSelectableByMouse);
     header->addWidget(coordinates);
-    if (!data.variant_type.isEmpty()) header->addWidget(label(data.variant_type, card, "Pill"));
+    if (!data.variant_type.isEmpty()) header->addWidget(label(data.variant_type, this, "Pill"));
     header->addWidget(label(data.origin == VariantOrigin::current ? "Current only"
                                 : data.origin == VariantOrigin::historical ? "Historical only" : "Both",
-                            card, data.origin == VariantOrigin::current ? "CategoryCurrent"
+                            this, data.origin == VariantOrigin::current ? "CategoryCurrent"
                                 : data.origin == VariantOrigin::historical ? "CategoryHistorical" : "CategoryBoth"));
     header->addStretch(1);
-    auto* copy_button = new QPushButton("Copy identifier", card);
+    auto* copy_button = new QPushButton("Copy identifier", this);
     copy_button->setToolTip("Copy only the structured genomic variant identifier");
-    auto* external_button = new QPushButton("External resources", card);
+    auto* external_button = new QPushButton("External resources", this);
     external_button->setToolTip("Select this variant in the External resources tab");
     header->addWidget(copy_button);
     header->addWidget(external_button);
-    if (data.copy_identifier) QObject::connect(copy_button, &QPushButton::clicked, card, data.copy_identifier);
-    if (data.open_external) QObject::connect(external_button, &QPushButton::clicked, card, data.open_external);
+    if (data.copy_identifier) connect(copy_button, &QPushButton::clicked, this, data.copy_identifier);
+    if (data.open_external) connect(external_button, &QPushButton::clicked, this, data.open_external);
     layout->addLayout(header);
 
     auto* grid = new QGridLayout();
@@ -130,7 +130,7 @@ QWidget* make_variant_card(const VariantCardData& data, const bool dark, QWidget
     const QStringList headings{"Sample", "Reads ALT/depth", "Read VAF", "", "Molecules ALT/depth", "Molecule VAF", "",
                                "ALT F/R", ""};
     for (int column = 0; column < headings.size(); ++column) {
-        auto* heading = label(headings[column], card, "MutedLabel");
+        auto* heading = label(headings[column], this, "MutedLabel");
         if (column == 1 || column == 2 || column == 4 || column == 5 || column == 7) heading->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         grid->addWidget(heading, 0, column);
     }
@@ -141,83 +141,138 @@ QWidget* make_variant_card(const VariantCardData& data, const bool dark, QWidget
     grid->setColumnMinimumWidth(4, 140);
     grid->setColumnMinimumWidth(5, 92);
     grid->setColumnMinimumWidth(7, 76);
+    grid->setColumnMinimumWidth(8, 86);
     grid->setColumnStretch(0, 1);
     grid->setColumnStretch(3, 2);
     grid->setColumnStretch(6, 2);
 
-    int row = 1;
-    for (const auto& sample : data.samples) {
-        auto* name_box = new QWidget(card);
+    rows_.resize(data.samples.size());
+    for (std::size_t index = 0; index < data.samples.size(); ++index) {
+        const int grid_row = static_cast<int>(index) + 1;
+        const auto& sample = data.samples[index];
+        auto& row = rows_[index];
+        auto* name_box = new QWidget(this);
         auto* name_layout = new QHBoxLayout(name_box);
         name_layout->setContentsMargins(0, 0, 0, 0);
         name_layout->setSpacing(6);
         name_layout->addWidget(label(sample.current ? "Current" : "Historical", name_box,
                                      sample.current ? "CurrentRole" : "HistoricalRole"));
-        auto* name = new QLabel(name_box);
-        name->setMinimumWidth(60);
-        name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-        name->setText(QFontMetrics(name->font()).elidedText(sample.bam_name, Qt::ElideMiddle, 180));
-        name->setToolTip(sample.bam_tooltip);
-        name_layout->addWidget(name, 1);
-        grid->addWidget(name_box, row, 0);
+        row.name = new QLabel(name_box);
+        row.name->setMinimumWidth(60);
+        row.name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        row.name->setText(QFontMetrics(row.name->font()).elidedText(sample.bam_name, Qt::ElideMiddle, 150));
+        name_layout->addWidget(row.name, 1);
+        grid->addWidget(name_box, grid_row, 0);
 
-        if (!sample.evaluated) {
-            auto* missing = label("Not evaluated in this BAM", card, "MutedLabel");
-            grid->addWidget(missing, row, 1, 1, 7);
-            ++row;
-            continue;
+        row.reads = value_label({}, this);
+        row.read_vaf = value_label({}, this);
+        row.read_bar = new VafBar(this);
+        row.molecules = value_label({}, this);
+        row.molecule_vaf = value_label({}, this);
+        row.molecule_bar = new VafBar(this);
+        row.strands = value_label({}, this);
+        row.note = label({}, this, "MutedLabel");
+        row.igv = new QPushButton("Open IGV", this);
+        row.igv->setObjectName("IgvButton");
+        row.igv->setToolTip("Show this variant in the Visualization tab, focused on this BAM");
+        for (auto* bar : {row.read_bar, row.molecule_bar}) {
+            bar->set_current(sample.current);
+            bar->set_dark(dark);
         }
-        auto* read_bar = new VafBar(card);
-        read_bar->set_current(sample.current);
-        read_bar->set_dark(dark);
-        auto* molecule_bar = new VafBar(card);
-        molecule_bar->set_current(sample.current);
-        molecule_bar->set_dark(dark);
-        const int read_depth = sample.alternate_reads + sample.reference_reads;
-        grid->addWidget(value_label(thousands(sample.alternate_reads) + " / " + thousands(read_depth), card), row, 1);
-        grid->addWidget(value_label(percent(sample.read_vaf), card, sample.present), row, 2);
-        read_bar->set_value(sample.read_vaf);
-        read_bar->setToolTip(QString("Read VAF %1: %2 ALT of %3 REF+ALT reads (%4 OTHER/N excluded).\n%5")
-            .arg(percent(sample.read_vaf)).arg(sample.alternate_reads).arg(read_depth).arg(sample.other_reads)
-            .arg(read_bar->toolTip()));
-        grid->addWidget(read_bar, row, 3);
-        if (sample.molecules_available) {
-            const int molecule_depth = sample.alternate_molecules + sample.reference_molecules;
-            grid->addWidget(value_label(thousands(sample.alternate_molecules) + " / " + thousands(molecule_depth), card), row, 4);
-            grid->addWidget(value_label(percent(sample.molecule_vaf), card, sample.alternate_molecules > 0), row, 5);
-            molecule_bar->set_value(sample.molecule_vaf);
-            molecule_bar->setToolTip(QString("Molecule VAF %1: %2 ALT of %3 REF+ALT molecules (%4 ambiguous excluded).\n%5")
-                .arg(percent(sample.molecule_vaf)).arg(sample.alternate_molecules).arg(molecule_depth)
-                .arg(sample.other_molecules).arg(molecule_bar->toolTip()));
-        } else {
-            grid->addWidget(value_label("N/A", card), row, 4);
-            grid->addWidget(value_label("N/A", card), row, 5);
-            molecule_bar->setToolTip("Molecule counts are unavailable for this BAM with the current molecule grouping.");
-        }
-        grid->addWidget(molecule_bar, row, 6);
-        grid->addWidget(value_label(QString("%1 / %2").arg(sample.alternate_forward).arg(sample.alternate_reverse), card), row, 7);
-        auto* igv = new QPushButton("Open IGV", card);
-        igv->setObjectName("IgvButton");
-        igv->setToolTip("Show this variant in the Visualization tab, focused on this BAM");
-        if (sample.open_igv) QObject::connect(igv, &QPushButton::clicked, card, sample.open_igv);
-        grid->addWidget(igv, row, 8);
-        for (int column = 1; column <= 2; ++column) {
-            if (auto* item = grid->itemAtPosition(row, column); item != nullptr && item->widget() != nullptr) {
-                item->widget()->setToolTip(sample.diagnostic);
-            }
-        }
-        name->setToolTip(sample.bam_tooltip + (sample.diagnostic.isEmpty() ? QString() : "\n\n" + sample.diagnostic));
-        if (!sample.present) {
-            for (int column = 1; column <= 2; ++column) {
-                if (auto* item = grid->itemAtPosition(row, column); item != nullptr && item->widget() != nullptr) {
-                    item->widget()->setObjectName("MutedLabel");
-                }
-            }
-        }
-        ++row;
+        grid->addWidget(row.reads, grid_row, 1);
+        grid->addWidget(row.read_vaf, grid_row, 2);
+        grid->addWidget(row.read_bar, grid_row, 3);
+        grid->addWidget(row.molecules, grid_row, 4);
+        grid->addWidget(row.molecule_vaf, grid_row, 5);
+        grid->addWidget(row.molecule_bar, grid_row, 6);
+        grid->addWidget(row.strands, grid_row, 7);
+        grid->addWidget(row.note, grid_row, 1, 1, 7);
+        grid->addWidget(row.igv, grid_row, 8);
+        connect(row.igv, &QPushButton::clicked, this, [this, index] {
+            if (rows_[index].sample.open_igv) rows_[index].sample.open_igv();
+        });
+        set_sample(static_cast<int>(index), sample);
     }
     layout->addLayout(grid);
-    return card;
+}
+
+bool VariantCard::waiting(const int row) const {
+    return row >= 0 && row < rows() && rows_[static_cast<std::size_t>(row)].sample.state == SampleState::waiting;
+}
+
+int VariantCard::waiting_rows() const {
+    return static_cast<int>(std::count_if(rows_.begin(), rows_.end(), [](const Row& row) {
+        return row.sample.state == SampleState::waiting;
+    }));
+}
+
+void VariantCard::set_sample(const int index, VariantCardSample sample) {
+    if (index < 0 || index >= rows()) return;
+    auto& row = rows_[static_cast<std::size_t>(index)];
+    row.sample = std::move(sample);
+    const auto& value = row.sample;
+    const bool evaluated = value.state == SampleState::evaluated;
+    // A position with no reads at all is not a 0% measurement.
+    const bool covered = value.alternate_reads + value.reference_reads + value.other_reads > 0;
+    const bool show_note = !evaluated || !covered;
+    for (QWidget* widget : std::initializer_list<QWidget*>{row.reads, row.read_vaf, row.read_bar, row.molecules,
+                                                           row.molecule_vaf, row.molecule_bar, row.strands}) {
+        widget->setVisible(!show_note);
+    }
+    row.note->setVisible(show_note);
+    row.igv->setVisible(value.state != SampleState::waiting && static_cast<bool>(value.open_igv));
+    row.name->setToolTip(value.bam_tooltip + (value.diagnostic.isEmpty() ? QString() : "\n\n" + value.diagnostic));
+    if (!evaluated) {
+        row.note->setText(value.state == SampleState::waiting ? "Waiting…"
+            : value.note.isEmpty() ? "Not evaluated in this BAM" : value.note);
+        row.note->setToolTip(value.note);
+        return;
+    }
+    if (!covered) {
+        row.note->setText("No reads cover this position");
+        row.note->setToolTip(value.diagnostic);
+        return;
+    }
+
+    const int read_depth = value.alternate_reads + value.reference_reads;
+    row.reads->setText(thousands(value.alternate_reads) + " / " + thousands(read_depth));
+    row.read_vaf->setText(percent(value.read_vaf));
+    auto font = row.read_vaf->font();
+    font.setBold(value.present);
+    row.read_vaf->setFont(font);
+    row.read_bar->set_value(value.read_vaf);
+    row.read_bar->setToolTip(QString("Read VAF %1: %2 ALT of %3 REF+ALT reads (%4 OTHER/N excluded).\n"
+                                     "Bar scale: the first 40% spans 0–10% VAF (tick at 10%); the rest spans 10–100%.")
+        .arg(percent(value.read_vaf)).arg(value.alternate_reads).arg(read_depth).arg(value.other_reads));
+    if (value.molecules_available) {
+        const int molecule_depth = value.alternate_molecules + value.reference_molecules;
+        row.molecules->setText(thousands(value.alternate_molecules) + " / " + thousands(molecule_depth));
+        row.molecule_vaf->setText(percent(value.molecule_vaf));
+        auto molecule_font = row.molecule_vaf->font();
+        molecule_font.setBold(value.alternate_molecules > 0);
+        row.molecule_vaf->setFont(molecule_font);
+        row.molecule_bar->set_value(value.molecule_vaf);
+        row.molecule_bar->setToolTip(QString("Molecule VAF %1: %2 ALT of %3 REF+ALT molecules (%4 ambiguous excluded).\n"
+                                             "Bar scale: the first 40% spans 0–10% VAF (tick at 10%); the rest spans 10–100%.")
+            .arg(percent(value.molecule_vaf)).arg(value.alternate_molecules).arg(molecule_depth).arg(value.other_molecules));
+    } else {
+        row.molecules->setText("N/A");
+        row.molecule_vaf->setText("N/A");
+        row.molecule_bar->set_value(std::nullopt);
+        row.molecule_bar->setToolTip("Molecule counts are unavailable for this BAM with the current molecule grouping.");
+    }
+    row.strands->setText(QString("%1 / %2").arg(value.alternate_forward).arg(value.alternate_reverse));
+    row.reads->setToolTip(value.diagnostic);
+    row.read_vaf->setToolTip(value.diagnostic);
+    // Absent evidence is shown muted.
+    for (auto* text : {row.reads, row.read_vaf}) {
+        const char* name = value.present ? "" : "MutedLabel";
+        if (text->objectName() != name) {
+            text->setObjectName(name);
+            text->style()->unpolish(text);
+            text->style()->polish(text);
+        }
+    }
 }
 
 }  // namespace bamseek
