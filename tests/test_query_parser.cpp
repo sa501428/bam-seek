@@ -106,6 +106,25 @@ int main() {
         return EXIT_FAILURE;
     }
 
+    // Report rows copied with their Add buttons, including a delins whose
+    // REF and ALT share no first base.
+    const auto delins_report = bamseek::parse_queries(
+        "Add\n"
+        "\tIGV\t12\t11905427\tETV6\tmissense_variant\tc.77G>C\tp.S26T\tG\tC\t37\n"
+        "Add\n"
+        "\tIGV\t4 \t106164877\tTET2\tframeshift_variant\tc.3745delAinsCCCGAGACC\tp.T1249Pfs*7\tA\tCCCGAGACC\t0.3\n"
+        "chr1\t100\t.\tAC\tC\n");
+    if (delins_report.queries.size() != 3 || !delins_report.errors.empty()) {
+        std::cerr << "Delins and unanchored alleles must be accepted, and Add lines ignored\n";
+        return EXIT_FAILURE;
+    }
+    const auto& delins = std::get<bamseek::VariantQuery>(delins_report.queries[1]);
+    if (delins.contig != "4" || delins.position != 106164876 || delins.reference != "A" || delins.alternate != "CCCGAGACC"
+        || delins.gene != "TET2") {
+        std::cerr << "Delins report row was parsed incorrectly\n";
+        return EXIT_FAILURE;
+    }
+
     const auto unanchored_report = bamseek::parse_queries(
         "IGV\t1\t100\tGENE\tFRAMESHIFT\tc.1_2insT\tp.X1fs\t-\tT\t50\n");
     if (!unanchored_report.queries.empty() || unanchored_report.errors.size() != 1) {

@@ -66,11 +66,11 @@ void validate_variant_shape(const VariantQuery& query) {
             return base == 'A' || base == 'C' || base == 'G' || base == 'T' || base == 'N';
         });
     };
+    // Any REF/ALT shape is supported: SNVs, MNPs, anchored indels, and
+    // complex or unanchored changes such as delins.
     if (query.contig.empty() || query.position < 0 || !valid_allele(query.reference) || !valid_allele(query.alternate)
-        || query.reference == query.alternate
-        || (query.reference.size() != query.alternate.size() && !query.reference.starts_with(query.alternate)
-            && !query.alternate.starts_with(query.reference))) {
-        throw std::invalid_argument("Variant query is invalid or is not a supported left-anchored small variant.");
+        || query.reference == query.alternate) {
+        throw std::invalid_argument("Variant query is invalid: REF and ALT must be different A/C/G/T/N alleles.");
     }
 }
 
@@ -300,7 +300,92 @@ std::optional<int> sequence_matches(const ReadLayout& layout, const std::int64_t
 
 struct AlleleCall { Allele allele; int minimum_base_quality; };
 
+// True when one allele is a prefix of the other, or they have equal length:
+// the shapes the CIGAR-event logic in call_allele handles directly.
+bool anchored_or_substitution(const VariantQuery& query) {
+    return query.reference.size() == query.alternate.size()
+        || query.reference.starts_with(query.alternate) || query.alternate.starts_with(query.reference);
+}
+
+// Any other REF/ALT pair (a delins such as A>CCCGAGACC, or an indel without
+// a shared first base) is called by sequence rather than by CIGAR event: the
+// read's bases between the reference bases flanking REF are compared with
+// REF and with ALT, so it does not matter how the aligner split the change
+// into mismatches, insertions and deletions. Reads that do not have aligned
+// bases at both flanks are no-calls. Without a reference sequence an event
+// the aligner shifted past a flank (along a repeat) cannot be placed, so a
+// read with an indel of the variant's net length just outside the flanks is
+// called OTHER rather than REF.
+AlleleCall call_complex_allele(const igv::Alignment& alignment, const VariantQuery& query) {
+    const auto left = query.position - 1;                                            // Last base before REF.
+    const auto right = query.position + static_cast<std::int64_t>(query.reference.size());  // First base after REF.
+    const auto net_change = static_cast<std::int64_t>(query.alternate.size()) - static_cast<std::int64_t>(query.reference.size());
+    constexpr std::int64_t shift_margin = 10;
+
+    std::optional<std::size_t> left_index;
+    std::optional<std::size_t> right_index;
+    bool shifted_event = false;
+    auto reference_position = alignment.interval.start;
+    std::size_t read_position = 0;
+    for (const auto& operation : alignment.cigar) {
+        const auto length = static_cast<std::int64_t>(operation.length);
+        switch (operation.operation) {
+            case 'M': case '=': case 'X':
+                if (left >= reference_position && left < reference_position + length) {
+                    left_index = read_position + static_cast<std::size_t>(left - reference_position);
+                }
+                if (right >= reference_position && right < reference_position + length) {
+                    right_index = read_position + static_cast<std::size_t>(right - reference_position);
+                }
+                reference_position += length;
+                read_position += static_cast<std::size_t>(length);
+                break;
+            case 'I':
+                // Inserted between reference_position - 1 and reference_position.
+                if (length == net_change && ((reference_position <= left && reference_position > left - shift_margin)
+                                             || (reference_position > right && reference_position <= right + shift_margin))) {
+                    shifted_event = true;
+                }
+                read_position += static_cast<std::size_t>(length);
+                break;
+            case 'D':
+                if (-length == net_change && ((reference_position + length <= left && reference_position + length > left - shift_margin)
+                                              || (reference_position > right && reference_position <= right + shift_margin))) {
+                    shifted_event = true;
+                }
+                reference_position += length;
+                break;
+            case 'N':
+                reference_position += length;
+                break;
+            case 'S':
+                read_position += static_cast<std::size_t>(length);
+                break;
+            default:
+                break;
+        }
+    }
+    if (!left_index || !right_index || *right_index <= *left_index || *right_index >= alignment.sequence.size()) {
+        return {Allele::no_call, 0};
+    }
+    const auto quality_at = [&alignment](const std::size_t index) {
+        return index < alignment.qualities.size() ? static_cast<int>(static_cast<unsigned char>(alignment.qualities[index])) - 33 : 0;
+    };
+    // The flanking bases bound the quality when the read has nothing between them (a pure deletion).
+    int minimum_quality = std::min(quality_at(*left_index), quality_at(*right_index));
+    std::string between;
+    for (auto index = *left_index + 1; index < *right_index; ++index) {
+        between += static_cast<char>(std::toupper(static_cast<unsigned char>(alignment.sequence[index])));
+        minimum_quality = std::min(minimum_quality, quality_at(index));
+    }
+    if (shifted_event) return {Allele::other, minimum_quality};
+    if (between == query.alternate) return {Allele::alternate, minimum_quality};
+    if (between == query.reference) return {Allele::reference, minimum_quality};
+    return {Allele::other, minimum_quality};
+}
+
 AlleleCall call_allele(const igv::Alignment& alignment, const VariantQuery& query) {
+    if (!anchored_or_substitution(query)) return call_complex_allele(alignment, query);
     const auto layout = layout_for(alignment);
     if (!layout.bases.contains(query.position) && !deleted_at(layout, query.position)) return {Allele::no_call, 0};
     const auto ref_match = sequence_matches(layout, query.position, query.reference);

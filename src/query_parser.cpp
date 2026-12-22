@@ -42,8 +42,10 @@ bool valid_allele(const std::string& allele) {
 
 bool supported_alleles(const std::string& reference, const std::string& alternate) {
     if (!valid_allele(reference) || !valid_allele(alternate)) return false;
-    if (reference == alternate || reference.size() > 10000 || alternate.size() > 10000) return false;
-    return reference.size() == alternate.size() || reference.starts_with(alternate) || alternate.starts_with(reference);
+    // Any shape is accepted: SNVs, MNPs, anchored indels, and complex or
+    // unanchored changes such as delins (the evidence engine compares read
+    // sequence for those).
+    return reference != alternate && reference.size() <= 10000 && alternate.size() <= 10000;
 }
 
 bool safe_position(const std::int64_t one_based_position) {
@@ -162,7 +164,7 @@ ReportRowParse parse_igv_report_row(const std::string& line, const std::vector<s
     const auto reference = uppercase(original_columns[allele_index]);
     const auto alternate = uppercase(original_columns[allele_index + 1]);
     if (variant_type.empty() || !supported_alleles(reference, alternate)) {
-        parsed.error = "IGV report REF/ALT is invalid; indels must include the shared left-anchor base";
+        parsed.error = "IGV report REF/ALT is invalid; both must be different A/C/G/T/N alleles";
         return parsed;
     }
 
@@ -233,7 +235,8 @@ ParsedQueries parse_queries(const std::string& text, const std::vector<ClinicalV
         std::istringstream fields(line);
         std::vector<std::string> columns;
         for (std::string column; fields >> column;) columns.push_back(column);
-        if (columns.size() == 1 && uppercase(columns.front()) == "IGV") continue;
+        // Lone IGV and Add cells are report buttons copied with the rows.
+        if (columns.size() == 1 && (uppercase(columns.front()) == "IGV" || uppercase(columns.front()) == "ADD")) continue;
         // Preserve empty tab-separated fields (notably a blank protein-change
         // column) while continuing to accept whitespace-delimited report rows.
         auto report_columns = line.find('\t') == std::string::npos ? columns : split_tabs(line);
@@ -316,7 +319,7 @@ ParsedQueries parse_queries(const std::string& text, const std::vector<ClinicalV
             const auto reference = uppercase(reference_text);
             const auto alternate = uppercase(alternate_text);
             if (!parse_positive(position_text, one_based_position) || !safe_position(one_based_position) || !supported_alleles(reference, alternate)) {
-                result.errors.push_back("Line " + std::to_string(line_number) + ": invalid variant (small indels must be left-anchored)");
+                result.errors.push_back("Line " + std::to_string(line_number) + ": invalid variant (expected a position and different A/C/G/T/N REF and ALT alleles)");
             } else {
                 result.queries.emplace_back(VariantQuery{line, contig, one_based_position - 1, reference, alternate, {}, {}, {}, {}, {}});
             }
@@ -344,7 +347,7 @@ ParsedQueries parse_queries(const std::string& text, const std::vector<ClinicalV
             const auto reference = uppercase(trim(allele_text.substr(0, allele_arrow)));
             const auto alternate = uppercase(trim(allele_text.substr(allele_arrow + 1)));
             if (!supported_alleles(reference, alternate)) {
-                result.errors.push_back("Line " + std::to_string(line_number) + ": invalid variant (small indels must be left-anchored)");
+                result.errors.push_back("Line " + std::to_string(line_number) + ": invalid variant (expected a position and different A/C/G/T/N REF and ALT alleles)");
                 continue;
             }
             result.queries.emplace_back(VariantQuery{line, contig, one_based_position - 1, reference, alternate, {}, {}, {}, {}, {}});
