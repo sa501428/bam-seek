@@ -176,6 +176,43 @@ BaseAt base_at(const igv::Alignment& alignment, const std::int64_t position) {
     return {};
 }
 
+// Inserted bases that follow the reference base at position, if any.
+std::optional<std::string> insertion_after(const igv::Alignment& alignment, const std::int64_t position) {
+    auto reference_position = alignment.interval.start;
+    std::size_t read_position = 0;
+    for (const auto& operation : alignment.cigar) {
+        const auto length = static_cast<std::int64_t>(operation.length);
+        switch (operation.operation) {
+            case 'M': case '=': case 'X':
+                reference_position += length;
+                read_position += static_cast<std::size_t>(length);
+                break;
+            case 'D': case 'N':
+                reference_position += length;
+                break;
+            case 'I': {
+                if (reference_position == position + 1) {
+                    std::string inserted;
+                    for (std::int64_t i = 0; i < length && read_position + static_cast<std::size_t>(i) < alignment.sequence.size(); ++i) {
+                        inserted += static_cast<char>(std::toupper(static_cast<unsigned char>(
+                            alignment.sequence[read_position + static_cast<std::size_t>(i)])));
+                    }
+                    return inserted;
+                }
+                read_position += static_cast<std::size_t>(length);
+                break;
+            }
+            case 'S':
+                read_position += static_cast<std::size_t>(length);
+                break;
+            default:
+                break;
+        }
+        if (reference_position > position + 1) break;
+    }
+    return std::nullopt;
+}
+
 int count_for(const BaseCountWindow& window, const std::size_t index, const char base) {
     switch (base) {
         case 'A': return window.a[index];
@@ -228,7 +265,7 @@ void TrackView::set_bam_view(const int bam, std::shared_ptr<const AlignmentView>
     track.view = std::move(view);
     track.message.clear();
     pack(track);
-    if (sort_position_) apply_sort(track);
+    if (sort_) apply_sort(track);
     update();
 }
 
@@ -244,7 +281,7 @@ void TrackView::set_reference(const QString& contig, const std::int64_t start, s
     reference_ = std::move(bases);
     reference_message_.clear();
     for (auto& bam : bams_) {
-        if (sort_position_) apply_sort(bam);
+        if (sort_) apply_sort(bam);
     }
     update();
 }
@@ -336,8 +373,8 @@ void TrackView::set_translation(const bool enabled) {
     update();
 }
 
-void TrackView::sort_at(const std::int64_t position) {
-    sort_position_ = position;
+void TrackView::sort_at(const std::int64_t position, const char fallback_reference, const bool insertion) {
+    sort_ = SortSpec{position, static_cast<char>(std::toupper(static_cast<unsigned char>(fallback_reference))), insertion};
     for (auto& bam : bams_) {
         apply_sort(bam);
         bam.scroll = 0;
@@ -413,35 +450,78 @@ void TrackView::pack(Bam& bam) {
 }
 
 void TrackView::apply_sort(Bam& bam) {
-    if (!bam.view || !sort_position_) return;
-    const auto position = *sort_position_;
-    const char reference = reference_base(position);
+    if (!bam.view || !sort_) return;
+    const auto position = sort_->position;
     const auto& alignments = bam.view->alignments;
-    std::map<char, int> frequency;
-    struct Key {
-        int group = 3;
-        int frequency = 0;
-        char base = 0;
-        int quality = 0;
-    };
-    std::vector<Key> keys(bam.rows.size());
+
+    // The alignment of each row that covers the position, if any.
+    std::vector<const igv::Alignment*> covering(bam.rows.size(), nullptr);
     for (std::size_t row = 0; row < bam.rows.size(); ++row) {
         for (const auto index : bam.rows[row]) {
             const auto& alignment = alignments[index];
             if (alignment.interval.start > position) break;
             if (alignment.interval.end <= position) continue;
-            const auto at = base_at(alignment, position);
-            if (at.kind == BaseAt::deletion) keys[row] = {1, 0, '-', 0};
-            else if (at.kind == BaseAt::base) {
-                const bool alternate = reference != 0 && at.value != reference;
-                keys[row] = {alternate ? 0 : 2, 0, at.value, at.quality};
-                if (alternate) ++frequency[at.value];
-            }
+            covering[row] = &alignment;
             break;
         }
     }
+
+    char reference = reference_base(position);
+    if (reference == 0) reference = sort_->fallback_reference;
+    if (reference == 0) {
+        // No reference at all: treat the most common base as reference.
+        std::map<char, int> bases;
+        for (const auto* alignment : covering) {
+            if (alignment == nullptr) continue;
+            const auto at = base_at(*alignment, position);
+            if (at.kind == BaseAt::base) ++bases[at.value];
+        }
+        int best = 0;
+        for (const auto& [base, count] : bases) {
+            if (count > best) {
+                best = count;
+                reference = base;
+            }
+        }
+    }
+
+    // Groups, top to bottom: insertion carriers (insertion sorts only); a
+    // non-reference base or deletion; N; reference; not covered. Within the
+    // first two, the most frequent allele comes first, then higher quality.
+    struct Key {
+        int group = 4;
+        int frequency = 0;
+        std::string allele;
+        int quality = 0;
+    };
+    std::vector<Key> keys(bam.rows.size());
+    std::map<std::string, int> frequency;
+    for (std::size_t row = 0; row < bam.rows.size(); ++row) {
+        const auto* alignment = covering[row];
+        if (alignment == nullptr) continue;
+        auto& key = keys[row];
+        if (sort_->insertion) {
+            if (auto inserted = insertion_after(*alignment, position)) {
+                key = {0, 0, "+" + *inserted, 0};
+                ++frequency[key.allele];
+                continue;
+            }
+        }
+        const auto at = base_at(*alignment, position);
+        if (at.kind == BaseAt::deletion) {
+            key = {1, 0, "-", 0};
+            ++frequency[key.allele];
+        } else if (at.kind == BaseAt::base) {
+            if (at.value == reference) key = {3, 0, {}, at.quality};
+            else if (at.value == 'N') key = {2, 0, "N", at.quality};
+            else {
+                key = {1, 0, std::string(1, at.value), at.quality};
+                ++frequency[key.allele];
+            }
+        }
+    }
     for (auto& key : keys) {
-        if (key.group == 0) key.frequency = frequency[key.base];
+        if (key.group <= 1) key.frequency = frequency[key.allele];
     }
     std::vector<std::size_t> order(bam.rows.size());
     for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -450,7 +530,7 @@ void TrackView::apply_sort(Bam& bam) {
         const auto& b = keys[rhs];
         if (a.group != b.group) return a.group < b.group;
         if (a.frequency != b.frequency) return a.frequency > b.frequency;
-        if (a.base != b.base) return a.base < b.base;
+        if (a.allele != b.allele) return a.allele < b.allele;
         return a.quality > b.quality;
     });
     std::vector<std::vector<std::size_t>> sorted;

@@ -107,12 +107,17 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
     header->addWidget(title);
     auto* coordinates = label(data.coordinates, this, "MutedLabel");
     coordinates->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    if (!data.coordinates_tooltip.isEmpty()) coordinates->setToolTip(data.coordinates_tooltip);
     header->addWidget(coordinates);
     if (!data.variant_type.isEmpty()) header->addWidget(label(data.variant_type, this, "Pill"));
-    header->addWidget(label(data.origin == VariantOrigin::current ? "Current only"
-                                : data.origin == VariantOrigin::historical ? "Historical only" : "Both",
-                            this, data.origin == VariantOrigin::current ? "CategoryCurrent"
-                                : data.origin == VariantOrigin::historical ? "CategoryHistorical" : "CategoryBoth"));
+    if (!data.badge.isEmpty()) {
+        header->addWidget(label(data.badge, this, "CategoryBoth"));
+    } else {
+        header->addWidget(label(data.origin == VariantOrigin::current ? "Current only"
+                                    : data.origin == VariantOrigin::historical ? "Historical only" : "Both",
+                                this, data.origin == VariantOrigin::current ? "CategoryCurrent"
+                                    : data.origin == VariantOrigin::historical ? "CategoryHistorical" : "CategoryBoth"));
+    }
     header->addStretch(1);
     auto* copy_button = new QPushButton("Copy identifier", this);
     copy_button->setToolTip("Copy only the structured genomic variant identifier");

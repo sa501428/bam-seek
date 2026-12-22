@@ -814,17 +814,35 @@ MainWindow::MainWindow() {
     disease_intro->setObjectName("Card");
     auto* disease_intro_layout = new QVBoxLayout(disease_intro);
     disease_intro_layout->setContentsMargins(18, 16, 18, 16);
-    disease_intro_layout->addWidget(section_title("Always-on disease panel", disease_intro));
+    disease_intro_layout->addWidget(section_title("Disease panel", disease_intro));
     disease_intro_layout->addWidget(muted_label(
-        "Every VAF run checks these fixed GRCh37/hg19 alleles in every prepared BAM. Results are grouped by disease; repeated hotspots appear in each applicable group. Molecule counts use the grouping selected in Settings.",
+        QString("Checks %1 fixed GRCh37/hg19 hotspots in every prepared BAM. It runs only when you click Run disease panel, "
+                "separately from Calculate VAFs. Results are grouped by disease; a hotspot appears in each group it applies to. "
+                "Molecule counts use the grouping selected in Settings.").arg(unique_disease_panel_variants().size()),
         disease_intro));
+    auto* disease_actions = new QHBoxLayout();
+    disease_actions->setSpacing(12);
+    disease_panel_run_button_ = new QPushButton("Run disease panel", disease_intro);
+    disease_panel_run_button_->setObjectName("PrimaryButton");
+    disease_panel_run_button_->setCursor(Qt::PointingHandCursor);
+    disease_actions->addWidget(disease_panel_run_button_);
+    disease_panel_progress_ = new QProgressBar(disease_intro);
+    disease_panel_progress_->setFixedWidth(220);
+    disease_panel_progress_->setTextVisible(true);
+    disease_panel_progress_->setVisible(false);
+    disease_actions->addWidget(disease_panel_progress_);
+    disease_panel_status_ = new QLabel(disease_intro);
+    disease_panel_status_->setObjectName("MutedLabel");
+    disease_panel_status_->setWordWrap(true);
+    disease_actions->addWidget(disease_panel_status_, 1);
+    disease_intro_layout->addLayout(disease_actions);
     disease_page_layout->addWidget(disease_intro);
     disease_panel_container_ = new QWidget(disease_panel_content);
     disease_panel_layout_ = new QVBoxLayout(disease_panel_container_);
     disease_panel_layout_->setContentsMargins(0, 0, 0, 0);
     disease_panel_layout_->setSpacing(12);
     disease_panel_layout_->addWidget(muted_label(
-        "Add at least one BAM and click Calculate VAFs to populate the disease panel.", disease_panel_container_));
+        "Add at least one BAM, then click Run disease panel.", disease_panel_container_));
     disease_page_layout->addWidget(disease_panel_container_);
     disease_page_layout->addStretch(1);
 
@@ -1087,6 +1105,7 @@ MainWindow::MainWindow() {
     });
     connect(loaded_bams_, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) { set_current_bam(item); });
     connect(run_button_, &QPushButton::clicked, this, [this] { run_queries(); });
+    connect(disease_panel_run_button_, &QPushButton::clicked, this, [this] { run_disease_panel(); });
     connect(copy_summary_button_, &QPushButton::clicked, this, [this] { copy_summary(); });
     connect(current_query_text_, &QPlainTextEdit::textChanged, this, [this] {
         render_external_resources();
@@ -1228,6 +1247,9 @@ void MainWindow::apply_theme_colors() {
     }
     if (variant_results_view_ != nullptr) {
         for (auto* bar : variant_results_view_->findChildren<VafBar*>()) bar->set_dark(dark_mode_);
+    }
+    if (disease_panel_container_ != nullptr) {
+        for (auto* bar : disease_panel_container_->findChildren<VafBar*>()) bar->set_dark(dark_mode_);
     }
     if (!result_tables_.empty()) {
         const QColor accent(dark_mode_ ? "#b8adff" : "#5b48d6");
@@ -1643,10 +1665,9 @@ void MainWindow::clear_results() {
         delete item->widget();
         delete item;
     }
-    if (disease_panel_layout_ != nullptr) {
-        disease_panel_layout_->addWidget(muted_label(
-            "Add at least one BAM and click Calculate VAFs to populate the disease panel.", disease_panel_container_));
-    }
+    disease_panel_run_bams_.clear();
+    disease_panel_failures_.clear();
+    if (disease_panel_layout_ != nullptr) render_disease_panel();
     phasing_results_->setRowCount(0);
     phasing_findings_->setRowCount(0);
     phasing_findings_summary_->clear();
@@ -1678,8 +1699,26 @@ FilterSettings MainWindow::filters() const {
     return values;
 }
 
-void MainWindow::run_queries() {
+void MainWindow::run_queries() { start_run(RunKind::variants); }
+
+void MainWindow::run_disease_panel() { start_run(RunKind::disease_panel); }
+
+void MainWindow::set_run_controls_enabled(const bool enabled) {
+    run_button_->setEnabled(enabled);
+    disease_panel_run_button_->setEnabled(enabled);
+    load_bams_button_->setEnabled(enabled);
+    loaded_bams_->setEnabled(enabled);
+    current_query_text_->setEnabled(enabled);
+    historical_query_text_->setEnabled(enabled);
+    if (!enabled) {
+        remove_bams_button_->setEnabled(false);
+        clear_bams_button_->setEnabled(false);
+    }
+}
+
+void MainWindow::start_run(const RunKind kind) {
     if (busy()) return;
+    const bool panel_run = kind == RunKind::disease_panel;
     if (loaded_engines_.empty()) {
         QMessageBox::warning(this, "No prepared BAMs", "Add at least one BAM to the BAM panel first.");
         return;
@@ -1701,8 +1740,10 @@ void MainWindow::run_queries() {
         return;
     }
     save_analysis_settings();
-    auto current_parsed = parse_queries(current_query_text_->toPlainText().toStdString());
-    auto historical_parsed = parse_queries(historical_query_text_->toPlainText().toStdString());
+    // A disease-panel run looks up only the panel hotspots; a variant run only
+    // the entered variants (and their phasing).
+    auto current_parsed = panel_run ? ParsedQueries{} : parse_queries(current_query_text_->toPlainText().toStdString());
+    auto historical_parsed = panel_run ? ParsedQueries{} : parse_queries(historical_query_text_->toPlainText().toStdString());
     std::vector<VariantQuery> current_variants;
     std::vector<VariantQuery> historical_variants;
     std::vector<std::string> errors;
@@ -1717,7 +1758,19 @@ void MainWindow::run_queries() {
     collect(current_parsed, current_variants, "Current variants");
     collect(historical_parsed, historical_variants, "Historical variants");
     auto classified = classify_variants(current_variants, historical_variants);
-    const auto panel_variants = unique_disease_panel_variants();
+    if (!panel_run && classified.empty()) {
+        QStringList problems;
+        for (const auto& error : errors) {
+            if (problems.size() == 5) break;
+            problems << QString::fromStdString(error);
+        }
+        QMessageBox::information(this, "No variants to calculate",
+            "Enter at least one REF>ALT variant under Current or Historical variants. "
+            "Disease-panel hotspots run separately from the Disease panel tab."
+            + (problems.isEmpty() ? QString() : "\n\n" + problems.join('\n')));
+        return;
+    }
+    const auto panel_variants = panel_run ? unique_disease_panel_variants() : std::vector<VariantQuery>{};
     std::map<std::string, std::vector<VariantQuery>> variants_by_gene;
     for (const auto& item : classified) {
         if (!item.query.gene.empty()) variants_by_gene[normalized_gene(item.query.gene)].push_back(item.query);
@@ -1757,16 +1810,15 @@ void MainWindow::run_queries() {
     const auto bams = loaded_bam_paths_;
     const auto engines = loaded_engines_;
     auto cache_snapshot = evidence_cache_;
-    run_button_->setEnabled(false);
-    load_bams_button_->setEnabled(false);
-    remove_bams_button_->setEnabled(false);
-    clear_bams_button_->setEnabled(false);
-    loaded_bams_->setEnabled(false);
-    current_query_text_->setEnabled(false);
-    historical_query_text_->setEnabled(false);
-    status_->setText(QString("Calculating %1 entered variant(s), %2 disease-panel hotspot(s), %3 direct phase pair(s), and %4 dev-local gene group(s) across %5 prepared BAM(s)…")
-        .arg(classified.size()).arg(panel_variants.size()).arg(phasing_pairs.size())
-        .arg(dev_local_phasing_groups.size()).arg(bams.size()));
+    set_run_controls_enabled(false);
+    run_kind_ = kind;
+    if (panel_run) {
+        disease_panel_status_->setText(QString("Checking %1 disease-panel hotspot(s) across %2 prepared BAM(s)…")
+            .arg(panel_variants.size()).arg(bams.size()));
+    } else {
+        status_->setText(QString("Calculating %1 entered variant(s), %2 direct phase pair(s), and %3 dev-local gene group(s) across %4 prepared BAM(s)…")
+            .arg(classified.size()).arg(phasing_pairs.size()).arg(dev_local_phasing_groups.size()).arg(bams.size()));
+    }
     // For current-only variants the current BAM is checked first, and the
     // historical BAMs are looked up only if it has enough ALT molecules.
     std::optional<int> skip_minimum;
@@ -1779,7 +1831,8 @@ void MainWindow::run_queries() {
         }
     }
     live_run_ = std::make_shared<LiveRun>();
-    start_live_results(classified, bams);
+    if (panel_run) start_live_disease_panel(bams);
+    else start_live_results(classified, bams);
     watcher_.setFuture(QtConcurrent::run([classified = std::move(classified), errors = std::move(errors),
                                           panel_variants,
                                           phasing_pairs = std::move(phasing_pairs),
@@ -1909,6 +1962,7 @@ void MainWindow::run_queries() {
         std::vector<PhaseSlot> phase_slots(source_count * phasing_pairs.size());
         std::vector<DevLocalSlot> dev_local_slots(source_count * dev_local_phasing_groups.size());
         live->total = static_cast<int>(evidence_jobs.size() + phase_slots.size() + dev_local_slots.size());
+        live->phasing_total = static_cast<int>(phase_slots.size() + dev_local_slots.size());
 
         // Declared before the pool so they outlive its threads.
         std::mutex done_mutex;
@@ -1991,6 +2045,7 @@ void MainWindow::run_queries() {
                         slot.result.classification = PhaseClassification::indeterminate;
                         slot.result.reason = *slot.error;
                     }
+                    ++live->phasing_completed;
                 });
             }
         }
@@ -2003,6 +2058,7 @@ void MainWindow::run_queries() {
                     } catch (const std::exception& error) {
                         slot.error = sanitized_error(error.what(), bams[static_cast<qsizetype>(source_index)]);
                     }
+                    ++live->phasing_completed;
                 });
             }
         }
@@ -2109,135 +2165,110 @@ void MainWindow::show_results() {
     live_run_.reset();
     live_cards_.clear();
     progress_->setVisible(false);
-    result_run_bams_ = combined.bams;
-    result_skips_ = combined.skips;
-    result_failures_ = combined.failures;
+    disease_panel_progress_->setVisible(false);
     for (auto& [bam, entries] : combined.cache_updates) {
         auto& destination = evidence_cache_[bam];
         for (auto& [key, evidence] : entries) destination[key] = std::move(evidence);
     }
-    last_batch_ = std::move(combined.batch);
-    result_bam_paths_ = std::move(combined.result_bams);
-    result_variant_origins_ = std::move(combined.result_variant_origins);
-    disease_panel_results_ = std::move(combined.disease_panel_results);
-    disease_panel_result_bam_paths_ = std::move(combined.disease_panel_result_bams);
-    phase_results_ = std::move(combined.phase_results);
-    phase_result_bam_paths_ = std::move(combined.phase_result_bams);
-    dev_local_phase_results_ = std::move(combined.dev_local_phase_results);
-    dev_local_phase_result_bam_paths_ = std::move(combined.dev_local_phase_result_bams);
-    run_button_->setEnabled(true);
-    load_bams_button_->setEnabled(true);
-    loaded_bams_->setEnabled(true);
-    current_query_text_->setEnabled(true);
-    historical_query_text_->setEnabled(true);
+    set_run_controls_enabled(true);
     refresh_loaded_bams();
-    render_results();
-    render_disease_panel();
-    update_viewer_state();
-    status_->setText(QString("%1 entered VAF, %2 disease-panel, %3 direct phase, and %4 dev-local phase result(s) ready · %5 reused · %6 calculated · %7 issue(s)")
-        .arg(last_batch_.results.size()).arg(disease_panel_results_.size()).arg(phase_results_.size())
-        .arg(dev_local_phase_results_.size()).arg(combined.cache_hits)
-        .arg(combined.calculations + combined.phase_calculations + combined.dev_local_phase_calculations)
-        .arg(last_batch_.errors.size())
-        + (combined.skipped > 0 ? QString(" · %1 historical lookup(s) skipped").arg(combined.skipped) : QString()));
+    if (run_kind_ == RunKind::disease_panel) {
+        // Only the panel results change; the entered-variant results stay.
+        disease_panel_results_ = std::move(combined.disease_panel_results);
+        disease_panel_result_bam_paths_ = std::move(combined.disease_panel_result_bams);
+        disease_panel_run_bams_ = combined.bams;
+        disease_panel_failures_ = combined.failures;
+        render_disease_panel();
+        update_viewer_state();
+        int present = 0;
+        for (const auto& evidence : disease_panel_results_) present += evidence_present(evidence) ? 1 : 0;
+        disease_panel_status_->setText(QString("%1 hotspot result(s) ready · %2 with evidence present · %3 reused · %4 calculated · %5 issue(s)")
+            .arg(disease_panel_results_.size()).arg(present).arg(combined.cache_hits).arg(combined.calculations)
+            .arg(combined.batch.errors.size()));
+        disease_panel_status_->setToolTip(combined.batch.errors.empty() ? QString() : [&] {
+            QStringList lines;
+            for (const auto& error : combined.batch.errors) lines << QString::fromStdString(error);
+            return lines.join('\n');
+        }());
+    } else {
+        result_run_bams_ = combined.bams;
+        result_skips_ = combined.skips;
+        result_failures_ = combined.failures;
+        last_batch_ = std::move(combined.batch);
+        result_bam_paths_ = std::move(combined.result_bams);
+        result_variant_origins_ = std::move(combined.result_variant_origins);
+        phase_results_ = std::move(combined.phase_results);
+        phase_result_bam_paths_ = std::move(combined.phase_result_bams);
+        dev_local_phase_results_ = std::move(combined.dev_local_phase_results);
+        dev_local_phase_result_bam_paths_ = std::move(combined.dev_local_phase_result_bams);
+        render_results();
+        update_viewer_state();
+        status_->setText(QString("%1 entered VAF, %2 direct phase, and %3 dev-local phase result(s) ready · %4 reused · %5 calculated · %6 issue(s)")
+            .arg(last_batch_.results.size()).arg(phase_results_.size())
+            .arg(dev_local_phase_results_.size()).arg(combined.cache_hits)
+            .arg(combined.calculations + combined.phase_calculations + combined.dev_local_phase_calculations)
+            .arg(last_batch_.errors.size())
+            + (combined.skipped > 0 ? QString(" · %1 historical lookup(s) skipped").arg(combined.skipped) : QString()));
+    }
     if (!queued_receiver_bams_.isEmpty()) {
         QTimer::singleShot(0, this, [this] { load_queued_receiver_bams(); });
     }
 }
 
-void MainWindow::render_disease_panel() {
+void MainWindow::render_disease_panel(const bool live) {
     while (disease_panel_layout_->count() > 0) {
         auto* item = disease_panel_layout_->takeAt(0);
         delete item->widget();
         delete item;
     }
-    if (loaded_bam_paths_.isEmpty()) {
-        disease_panel_layout_->addWidget(muted_label(
-            "Add at least one BAM and click Calculate VAFs to populate the disease panel.", disease_panel_container_));
+    const auto bams = display_bam_order(live ? live_run_bams_ : disease_panel_run_bams_);
+    if (!live && (bams.isEmpty() || disease_panel_run_bams_.isEmpty())) {
+        disease_panel_layout_->addWidget(muted_label(loaded_bam_paths_.isEmpty()
+            ? QString("Add at least one BAM, then click Run disease panel.")
+            : QString("Click Run disease panel to check the hotspots in the %1 prepared BAM(s).").arg(loaded_bam_paths_.size()),
+            disease_panel_container_));
         return;
     }
 
-    const QStringList headers{"Sample", "Gene", "Variant", "GRCh37/hg19 locus", "Read VAF",
-        "ALT / total molecules", "Molecule VAF", "Evidence", "Review"};
     const auto& groups = disease_panel_groups();
     for (std::size_t group_index = 0; group_index < groups.size(); ++group_index) {
         const auto& group = groups[group_index];
         const auto set_hint = "panel:" + QString::number(group_index);
-        auto* card = new QFrame(disease_panel_container_);
-        card->setObjectName("Card");
-        auto* layout = new QVBoxLayout(card);
-        layout->setContentsMargins(14, 12, 14, 14);
+        auto* section = new QWidget(disease_panel_container_);
+        auto* layout = new QVBoxLayout(section);
+        layout->setContentsMargins(0, 6, 0, 0);
         layout->setSpacing(8);
-        layout->addWidget(section_title(QString::fromStdString(group.disease), card));
-        if (!group.note.empty()) layout->addWidget(muted_label(QString::fromStdString(group.note), card));
-
-        auto* table = new QTableWidget(card);
-        table->setColumnCount(headers.size());
-        table->setHorizontalHeaderLabels(headers);
-        table->setAlternatingRowColors(true);
-        table->setSelectionBehavior(QAbstractItemView::SelectRows);
-        table->setSelectionMode(QAbstractItemView::SingleSelection);
-        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        table->setShowGrid(false);
-        table->verticalHeader()->setVisible(false);
-        table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
-        table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-
-        for (const auto& bam_path : loaded_bam_paths_) {
-            const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
-            for (const auto& query : group.variants) {
+        layout->addWidget(section_title(QString::fromStdString(group.disease), section));
+        if (!group.note.empty()) layout->addWidget(muted_label(QString::fromStdString(group.note), section));
+        for (const auto& query : group.variants) {
+            auto card = variant_card_data(query, VariantOrigin::current, bams, set_hint);
+            card.badge = "Panel hotspot";  // Not entered as current or historical.
+            const auto key = VisualizationPanel::variant_key(query);
+            for (qsizetype row = 0; row < bams.size(); ++row) {
+                auto& sample = card.samples[static_cast<std::size_t>(row)];
+                if (live) continue;  // Rows start waiting.
                 const VariantEvidence* evidence = nullptr;
                 for (std::size_t index = 0; index < disease_panel_results_.size(); ++index) {
-                    if (disease_panel_result_bam_paths_[static_cast<qsizetype>(index)] == bam_path
+                    if (disease_panel_result_bam_paths_[static_cast<qsizetype>(index)] == bams[row]
                         && same_genomic_allele(disease_panel_results_[index].query, query)) {
                         evidence = &disease_panel_results_[index];
                         break;
                     }
                 }
-                const int row = table->rowCount();
-                table->insertRow(row);
-                const auto sample = resource_label(bam_path) + (current_bam ? " · Current" : " · Historical");
-                const auto variant = QString::fromStdString(query.protein_change + "  ·  " + query.coding_change);
-                const auto locus = QString::fromStdString(query.contig) + ':' + QString::number(query.position + 1);
-                QString read_vaf = "Not run";
-                QString molecules = "Not run";
-                QString molecule_vaf = "Not run";
-                QString finding = "Not evaluated";
                 if (evidence != nullptr) {
-                    read_vaf = percent(evidence->counts.allele_fraction());
-                    finding = evidence_present(*evidence) ? "Present" : "Not detected";
-                    if (evidence->molecule_counts_available) {
-                        molecules = QString("%1 / %2").arg(evidence->counts.alternate_molecules)
-                            .arg(evidence->counts.molecule_depth());
-                        molecule_vaf = percent(evidence->counts.molecule_allele_fraction());
-                    } else {
-                        molecules = "N/A";
-                        molecule_vaf = "N/A";
-                    }
+                    fill_card_sample(sample, *evidence);
+                    continue;
                 }
-                const QList<QString> values{sample, QString::fromStdString(query.gene), variant, locus,
-                    read_vaf, molecules, molecule_vaf, finding};
-                for (int column = 0; column < values.size(); ++column) {
-                    auto* item = new QTableWidgetItem(values[column]);
-                    item->setTextAlignment(column >= 4 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
-                    table->setItem(row, column, item);
+                sample.state = SampleState::not_evaluated;
+                if (const auto failure = disease_panel_failures_.find(key + '\t' + bams[row]); failure != disease_panel_failures_.end()) {
+                    sample.note = "No result: " + *failure;
                 }
-
-                auto* igv_button = new QPushButton("Open IGV", table);
-                igv_button->setObjectName("IgvButton");
-                igv_button->setToolTip("Show this panel allele in the Visualization tab, focused on this BAM");
-                connect(igv_button, &QPushButton::clicked, this, [this, bam_path, query, set_hint] {
-                    show_in_viewer(query, bam_path, set_hint);
-                });
-                table->setCellWidget(row, headers.size() - 1, igv_button);
             }
+            auto* widget = new VariantCard(card, dark_mode_, section);
+            layout->addWidget(widget);
+            if (live) live_cards_[key].append(widget);
         }
-        table->setMinimumHeight(90);
-        table->setMaximumHeight(430);
-        table->setFixedHeight(std::min(430, 42 + table->rowCount() * 34));
-        layout->addWidget(table);
-        disease_panel_layout_->addWidget(card);
+        disease_panel_layout_->addWidget(section);
     }
 }
 
@@ -2360,7 +2391,7 @@ void MainWindow::start_live_results(const std::vector<ClassifiedVariant>& varian
     live_run_bams_ = bams;
     live_display_bams_ = display_bam_order(bams);
     if (variants.empty()) {
-        cards->addWidget(muted_label("No entered variants; disease-panel hotspots are being calculated.", variant_results_view_));
+        cards->addWidget(muted_label("No entered variants to calculate.", variant_results_view_));
     }
     for (const auto& variant : variants) {
         const auto key = VisualizationPanel::variant_key(variant.query);
@@ -2368,11 +2399,22 @@ void MainWindow::start_live_results(const std::vector<ClassifiedVariant>& varian
         auto* card = new VariantCard(variant_card_data(variant.query, variant.origin, live_display_bams_), dark_mode_,
                                      variant_results_view_);
         cards->addWidget(card);
-        live_cards_.insert(key, card);
+        live_cards_[key].append(card);
     }
     progress_->setRange(0, 0);  // Busy until the worker knows how many jobs there are.
     progress_->setFormat("%v / %m");
     progress_->setVisible(true);
+    live_timer_->start();
+}
+
+void MainWindow::start_live_disease_panel(const QStringList& bams) {
+    live_cards_.clear();
+    live_run_bams_ = bams;
+    live_display_bams_ = display_bam_order(bams);
+    render_disease_panel(true);
+    disease_panel_progress_->setRange(0, 0);  // Busy until the worker knows how many jobs there are.
+    disease_panel_progress_->setFormat("%v / %m");
+    disease_panel_progress_->setVisible(true);
     live_timer_->start();
 }
 
@@ -2384,11 +2426,10 @@ void MainWindow::drain_live_results() {
         updates.swap(live_run_->updates);
     }
     for (auto& update : updates) {
-        auto* card = live_cards_.value(update.variant_key);
-        if (card == nullptr) continue;  // A disease-panel hotspot, shown when the run finishes.
+        const auto cards = live_cards_.value(update.variant_key);
         const auto row = live_display_bams_.indexOf(live_run_bams_.value(static_cast<qsizetype>(update.source_index)));
-        if (row < 0) continue;
-        auto sample = card->sample(static_cast<int>(row));
+        if (cards.isEmpty() || row < 0) continue;
+        auto sample = cards.front()->sample(static_cast<int>(row));
         if (update.evidence) {
             fill_card_sample(sample, *update.evidence);
         } else if (!update.skipped.isEmpty()) {
@@ -2398,29 +2439,37 @@ void MainWindow::drain_live_results() {
             sample.state = SampleState::not_evaluated;
             sample.note = "No result: " + update.error;
         }
-        card->set_sample(static_cast<int>(row), std::move(sample));
+        for (auto* card : cards) card->set_sample(static_cast<int>(row), sample);
     }
 
+    const bool panel_run = run_kind_ == RunKind::disease_panel;
+    auto* progress = panel_run ? disease_panel_progress_ : progress_;
     const int total = live_run_->total.load();
     if (total > 0) {
-        progress_->setRange(0, total);
-        progress_->setValue(std::min(total, live_run_->completed.load()));
+        progress->setRange(0, total);
+        progress->setValue(std::min(total, live_run_->completed.load()));
     }
+    // Every card of a variant fills in together, so the first one stands for it.
     int variants_done = 0;
-    for (const auto* card : std::as_const(live_cards_)) variants_done += card->waiting_rows() == 0 ? 1 : 0;
+    for (const auto& cards : std::as_const(live_cards_)) variants_done += cards.front()->waiting_rows() == 0 ? 1 : 0;
     int bams_done = 0;
     for (int row = 0; row < live_display_bams_.size(); ++row) {
-        const bool done = std::none_of(live_cards_.cbegin(), live_cards_.cend(), [row](const VariantCard* card) {
-            return card->waiting(row);
+        const bool done = std::none_of(live_cards_.cbegin(), live_cards_.cend(), [row](const QList<VariantCard*>& cards) {
+            return cards.front()->waiting(row);
         });
         bams_done += done ? 1 : 0;
     }
-    QString text = QString("Calculating… %1 of %2 variant(s) complete · %3 of %4 BAM(s) complete")
-        .arg(variants_done).arg(live_cards_.size()).arg(bams_done).arg(live_display_bams_.size());
+    QString text = QString("Calculating… %1 of %2 %3 complete · %4 of %5 BAM(s) complete")
+        .arg(variants_done).arg(live_cards_.size()).arg(panel_run ? "hotspot(s)" : "variant(s)")
+        .arg(bams_done).arg(live_display_bams_.size());
+    if (const int phasing = live_run_->phasing_total.load(); phasing > 0) {
+        // Phasing jobs count toward the progress bar too; say so.
+        text += QString(" · phasing %1 of %2").arg(live_run_->phasing_completed.load()).arg(phasing);
+    }
     if (const int skipped = live_run_->skipped.load(); skipped > 0) {
         text += QString(" · %1 historical lookup(s) skipped").arg(skipped);
     }
-    status_->setText(text);
+    (panel_run ? disease_panel_status_ : status_)->setText(text);
 }
 
 QStringList MainWindow::display_bam_order(QStringList bams) const {
@@ -2435,11 +2484,23 @@ QStringList MainWindow::display_bam_order(QStringList bams) const {
     return bams;
 }
 
-VariantCardData MainWindow::variant_card_data(const VariantQuery& query, const VariantOrigin origin, const QStringList& bams) {
+namespace {
+
+// Long indel alleles are shortened on cards; the full allele is in the tooltip.
+QString card_allele(const std::string& allele) {
+    const auto text = QString::fromStdString(allele);
+    return text.size() <= 12 ? text : text.left(6) + QChar(0x2026) + QString(" (%1 bp)").arg(text.size());
+}
+
+}  // namespace
+
+VariantCardData MainWindow::variant_card_data(const VariantQuery& query, const VariantOrigin origin, const QStringList& bams,
+                                              const QString& set_hint) {
     VariantCardData card;
-    const auto genomic = QString::fromStdString(query.contig) + ':' + QLocale(QLocale::English).toString(
-        static_cast<qlonglong>(query.position + 1)) + ' ' + QString::fromStdString(query.reference) + '>'
-        + QString::fromStdString(query.alternate);
+    const auto locus = QString::fromStdString(query.contig) + ':' + QLocale(QLocale::English).toString(
+        static_cast<qlonglong>(query.position + 1)) + ' ';
+    const auto genomic = locus + card_allele(query.reference) + '>' + card_allele(query.alternate);
+    card.coordinates_tooltip = locus + QString::fromStdString(query.reference) + '>' + QString::fromStdString(query.alternate);
     if (!query.gene.empty()) {
         card.title = QString::fromStdString(query.gene);
         if (!query.protein_change.empty()) card.title += ' ' + QString::fromStdString(query.protein_change);
@@ -2453,7 +2514,8 @@ VariantCardData MainWindow::variant_card_data(const VariantQuery& query, const V
     } else {
         card.title = genomic;
     }
-    card.variant_type = QString::fromStdString(query.variant_type);
+    // The panel's generic "hotspot" type adds nothing to the Panel hotspot badge.
+    if (query.variant_type != "hotspot") card.variant_type = QString::fromStdString(query.variant_type);
     card.origin = origin;
     card.copy_identifier = [this, query] {
         QApplication::clipboard()->setText(QString::fromStdString(external_variant_identifier(query)));
@@ -2465,7 +2527,7 @@ VariantCardData MainWindow::variant_card_data(const VariantQuery& query, const V
         sample.bam_name = resource_label(bam_path);
         sample.bam_tooltip = sanitized_resource_uri(bam_path);
         sample.current = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
-        sample.open_igv = [this, query, bam_path] { show_in_viewer(query, bam_path, "entered"); };
+        sample.open_igv = [this, query, bam_path, set_hint] { show_in_viewer(query, bam_path, set_hint); };
         card.samples.push_back(std::move(sample));
     }
     return card;

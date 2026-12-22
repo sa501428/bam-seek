@@ -57,18 +57,28 @@ private:
     void refresh_loaded_bams();
     void set_current_bam(QListWidgetItem* changed_item);
     void clear_results();
+    // What a calculation run covers: the entered variants (with phasing), or
+    // the fixed disease-panel hotspots.
+    enum class RunKind { variants, disease_panel };
     void run_queries();
+    void run_disease_panel();
+    void start_run(RunKind kind);
     void show_results();
     void render_results();
     void render_variant_cards(QVBoxLayout* layout);
     [[nodiscard]] QStringList display_bam_order(QStringList bams) const;
-    [[nodiscard]] VariantCardData variant_card_data(const VariantQuery& query, VariantOrigin origin, const QStringList& bams);
+    [[nodiscard]] VariantCardData variant_card_data(const VariantQuery& query, VariantOrigin origin, const QStringList& bams,
+                                                    const QString& set_hint = "entered");
     void fill_card_sample(VariantCardSample& sample, const VariantEvidence& evidence) const;
-    // Live results while a calculation runs: one card per entered variant whose
-    // rows fill in as each BAM's evidence arrives.
+    // Live results while a calculation runs: one card per variant whose rows
+    // fill in as each BAM's evidence arrives.
     void start_live_results(const std::vector<ClassifiedVariant>& variants, const QStringList& bams);
+    void start_live_disease_panel(const QStringList& bams);
     void drain_live_results();
-    void render_disease_panel();
+    // Disease-panel cards, one per hotspot in each disease group. With live set,
+    // every row starts waiting and the cards are registered in live_cards_.
+    void render_disease_panel(bool live = false);
+    void set_run_controls_enabled(bool enabled);
     void render_external_resources();
     void refresh_external_resource_rows();
     void select_external_variant(const VariantQuery& query);
@@ -121,6 +131,9 @@ private:
     QTabWidget* tabs_{};
     QWidget* disease_panel_container_{};
     QVBoxLayout* disease_panel_layout_{};
+    QPushButton* disease_panel_run_button_{};
+    QProgressBar* disease_panel_progress_{};
+    QLabel* disease_panel_status_{};
     QComboBox* external_variant_selector_{};
     QLabel* external_variant_identifier_{};
     QLabel* external_parse_status_{};
@@ -160,6 +173,9 @@ private:
     std::vector<VariantOrigin> result_variant_origins_;
     std::vector<VariantEvidence> disease_panel_results_;
     QStringList disease_panel_result_bam_paths_;
+    QStringList disease_panel_run_bams_;
+    QHash<QString, QString> disease_panel_failures_;  // "variant key\tBAM path" -> why there is no result.
+    RunKind run_kind_ = RunKind::variants;
     std::vector<PhaseEvidence> phase_results_;
     QStringList phase_result_bam_paths_;
     std::vector<DevLocalPhaseEvidence> dev_local_phase_results_;
@@ -171,8 +187,8 @@ private:
     bool clear_bam_input_after_load_ = false;
     bool refreshing_bam_list_ = false;
     QStringList result_run_bams_;
-    QHash<QString, QString> result_skips_;
-    QHash<QString, QString> result_failures_;  // "variant key\tBAM path" -> why there is no result.  // "variant key\tBAM path" -> reason the BAM was skipped.
+    QHash<QString, QString> result_skips_;     // "variant key\tBAM path" -> reason the BAM was skipped.
+    QHash<QString, QString> result_failures_;  // "variant key\tBAM path" -> why there is no result.
 
     // Shared between the calculation worker and the UI, which drains it on a timer.
     struct LiveUpdate {
@@ -189,12 +205,14 @@ private:
         std::atomic<int> completed{0};
         std::atomic<int> total{0};
         std::atomic<int> skipped{0};
+        std::atomic<int> phasing_total{0};      // Phase pairs and dev-local groups, per BAM.
+        std::atomic<int> phasing_completed{0};
     };
     std::shared_ptr<LiveRun> live_run_;
     QTimer* live_timer_{};
     QStringList live_run_bams_;                // In worker (engine) order.
     QStringList live_display_bams_;            // Rows of each card.
-    QHash<QString, VariantCard*> live_cards_;  // By variant key.
+    QHash<QString, QList<VariantCard*>> live_cards_;  // By variant key; a panel hotspot can have several.
 
     struct BamLoadBatch {
         QStringList bams;

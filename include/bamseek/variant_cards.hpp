@@ -68,8 +68,10 @@ struct VariantCardSample {
 struct VariantCardData {
     QString title;        // Gene and protein change, or the genomic position.
     QString coordinates;  // chr:pos REF>ALT and coding change.
+    QString coordinates_tooltip;  // Full alleles, when coordinates shortens them.
     QString variant_type;
     VariantOrigin origin = VariantOrigin::both;
+    QString badge;        // Replaces the origin badge when set, e.g. for disease-panel hotspots.
     std::vector<VariantCardSample> samples;  // Current BAM first.
     std::function<void()> copy_identifier;
     std::function<void()> open_external;

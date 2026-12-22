@@ -77,9 +77,14 @@ public:
     [[nodiscard]] bool reverse_strand() const noexcept { return reverse_strand_; }
     void set_translation(bool enabled);
     [[nodiscard]] bool translation() const noexcept { return translation_; }
-    // Sorts every BAM's rows by the base at this zero-based position, now and
-    // whenever new reads arrive, until another sort position is set.
-    void sort_at(std::int64_t position);
+    // Sorts every BAM's rows at this zero-based position, now and whenever new
+    // reads arrive, until another sort is set. As in IGV, reads with a
+    // non-reference base or a deletion there come first, most frequent allele
+    // first, then N, then reference, then reads that do not cover it. With
+    // insertion set, reads carrying an insertion right after the position go
+    // first. fallback_reference stands in for the reference base while the
+    // reference sequence is unavailable.
+    void sort_at(std::int64_t position, char fallback_reference = 0, bool insertion = false);
 
     // Reference base at a zero-based position, or 0 when it is not loaded.
     [[nodiscard]] char reference_base(std::int64_t position) const;
@@ -153,7 +158,12 @@ private:
     bool first_of_pair_ = true;
     bool reverse_strand_ = false;
     bool translation_ = false;
-    std::optional<std::int64_t> sort_position_;
+    struct SortSpec {
+        std::int64_t position{};
+        char fallback_reference = 0;
+        bool insertion = false;
+    };
+    std::optional<SortSpec> sort_;
 
     QPoint press_point_;
     double press_start_{};

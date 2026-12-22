@@ -80,6 +80,38 @@ std::int64_t sort_position(const VariantQuery& query) {
     return query.position;
 }
 
+// A left-anchored insertion: REF is a prefix of a longer ALT.
+bool is_insertion(const VariantQuery& query) {
+    return !query.reference.empty() && query.alternate.size() > query.reference.size()
+        && query.alternate.compare(0, query.reference.size(), query.reference) == 0;
+}
+
+// The VCF REF base at a zero-based position inside the variant, or 0.
+char query_reference_at(const VariantQuery& query, const std::int64_t position) {
+    const auto offset = position - query.position;
+    if (offset < 0 || offset >= static_cast<std::int64_t>(query.reference.size())) return 0;
+    return query.reference[static_cast<std::size_t>(offset)];
+}
+
+// Window that puts the base at a zero-based position in the exact center,
+// with whole bases at both edges.
+Locus centered_locus(const QString& contig, const std::int64_t position, const double half_window) {
+    const double start = static_cast<double>(position) - half_window;
+    return {contig, start, start + 2 * half_window + 1};
+}
+
+// Sorts reads at a variant: by insertion after the anchor for insertions,
+// otherwise by the base (or deletion) at its sort position.
+void sort_at_variant(TrackView* tracks, const VariantQuery& query) {
+    if (is_insertion(query)) {
+        const auto anchor = query.position + static_cast<std::int64_t>(query.reference.size()) - 1;
+        tracks->sort_at(anchor, query_reference_at(query, anchor), true);
+        return;
+    }
+    const auto position = sort_position(query);
+    tracks->sort_at(position, query_reference_at(query, position));
+}
+
 QString safe_error(QString message, const ViewerBam& bam) {
     if (!bam.path.isEmpty()) message.replace(bam.path, bam.name);
     return message;
@@ -464,9 +496,8 @@ void VisualizationPanel::show_variant(const VariantQuery& query, const QString& 
     select_variant(variant_key(query), true);
     // A variant outside the list still gets shown.
     if (active_variant() == nullptr) {
-        const double center = static_cast<double>(sort_position(query)) + 0.5;
-        navigate({QString::fromStdString(query.contig), center - variant_half_window, center + variant_half_window + 1});
-        tracks_->sort_at(sort_position(query));
+        navigate(centered_locus(QString::fromStdString(query.contig), sort_position(query), variant_half_window));
+        sort_at_variant(tracks_, query);
     }
 }
 
@@ -585,10 +616,8 @@ void VisualizationPanel::select_variant(const QString& key, const bool navigate_
     update_evidence_strip();
     const auto* variant = active_variant();
     if (variant == nullptr || !navigate_to) return;
-    const auto position = sort_position(variant->query);
-    const double center = static_cast<double>(position) + 0.5;
-    navigate({QString::fromStdString(variant->query.contig), center - variant_half_window, center + variant_half_window + 1});
-    tracks_->sort_at(position);
+    navigate(centered_locus(QString::fromStdString(variant->query.contig), sort_position(variant->query), variant_half_window));
+    sort_at_variant(tracks_, variant->query);
 }
 
 void VisualizationPanel::move_selection(const int step) {
@@ -619,8 +648,8 @@ void VisualizationPanel::go_to_text(const QString& text) {
         const auto contig = match.captured(1);
         const double first = match.captured(2).toDouble();
         if (match.captured(3).isEmpty()) {
-            const double center = first - 0.5;
-            navigate({contig, center - variant_half_window, center + variant_half_window + 1});
+            // A 1-based position: center its base.
+            navigate(centered_locus(contig, static_cast<std::int64_t>(first) - 1, variant_half_window));
         } else {
             const double last = match.captured(3).toDouble();
             if (last < first) {
@@ -920,7 +949,12 @@ void VisualizationPanel::sort_at_active() {
     if (variant != nullptr && variant_key(variant->query).section(':', 0, 0)
             == QString(locus.contig).toUpper().remove(QRegularExpression("^CHR"))) {
         const auto variant_position = sort_position(variant->query);
-        if (variant_position >= locus.start && variant_position < locus.end) position = variant_position;
+        if (variant_position >= locus.start && variant_position < locus.end) {
+            sort_at_variant(tracks_, variant->query);
+            toast(is_insertion(variant->query) ? "S · sorted by insertion at " + thousands(variant->query.position + 1)
+                                               : "S · sorted at " + thousands(variant_position + 1));
+            return;
+        }
     }
     tracks_->sort_at(position);
     toast("S · sorted at " + thousands(position + 1));
