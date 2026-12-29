@@ -13,16 +13,52 @@ if(WIN32)
     # whatever the case of the directory name.
     get_filename_component(bam_seek_toolchain_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
     install(TARGETS bam-seek
-        RUNTIME_DEPENDENCIES
-            DIRECTORIES
-                "$<TARGET_FILE_DIR:bam-seek>"
-                "$<TARGET_FILE_DIR:Qt6::Core>"
-                "${bam_seek_toolchain_bin}"
-            PRE_EXCLUDE_REGEXES
-                "[Aa][Pp][Ii]-[Mm][Ss]-.*"
-                "[Ee][Xx][Tt]-[Mm][Ss]-.*"
-            POST_EXCLUDE_REGEXES
-                ".*[\\\\/][Ww][Ii][Nn][Dd][Oo][Ww][Ss][\\\\/].*"
+        RUNTIME_DEPENDENCY_SET bam_seek_runtime
+        RUNTIME DESTINATION . COMPONENT Runtime
+    )
+
+    # Qt plugins, each in the folder Qt looks for next to the executable
+    # (platforms/qwindows.dll and so on). They are installed directly rather
+    # than through windeployqt, which is not reliable with MSYS2's Qt. The
+    # platform plugin is required: without it the app cannot open a window.
+    if(NOT TARGET Qt6::QWindowsIntegrationPlugin)
+        message(FATAL_ERROR "Qt's Windows platform plugin (Qt6::QWindowsIntegrationPlugin) was not found")
+    endif()
+    set(bam_seek_qt_plugins
+        "platforms:QWindowsIntegrationPlugin"
+        "styles:QModernWindowsStylePlugin"
+        "styles:QWindowsVistaStylePlugin"
+        "tls:QSchannelBackendPlugin"
+        "tls:QTlsBackendOpenSSLPlugin"
+        "tls:QTlsBackendCertOnlyPlugin"
+        "networkinformation:QNLMNIPlugin"
+        "iconengines:QSvgIconPlugin"
+        "imageformats:QSvgPlugin"
+    )
+    foreach(bam_seek_qt_plugin IN LISTS bam_seek_qt_plugins)
+        string(REPLACE ":" ";" bam_seek_qt_plugin "${bam_seek_qt_plugin}")
+        list(GET bam_seek_qt_plugin 0 bam_seek_plugin_type)
+        list(GET bam_seek_qt_plugin 1 bam_seek_plugin_name)
+        if(TARGET Qt6::${bam_seek_plugin_name})
+            install(IMPORTED_RUNTIME_ARTIFACTS Qt6::${bam_seek_plugin_name}
+                RUNTIME_DEPENDENCY_SET bam_seek_runtime
+                LIBRARY DESTINATION ${bam_seek_plugin_type} COMPONENT Runtime
+            )
+        endif()
+    endforeach()
+
+    # Every DLL the executable and the plugins load, from Qt, HTSlib, libcurl,
+    # OpenSSL and the GCC runtime, goes next to the executable.
+    install(RUNTIME_DEPENDENCY_SET bam_seek_runtime
+        DIRECTORIES
+            "$<TARGET_FILE_DIR:bam-seek>"
+            "$<TARGET_FILE_DIR:Qt6::Core>"
+            "${bam_seek_toolchain_bin}"
+        PRE_EXCLUDE_REGEXES
+            "[Aa][Pp][Ii]-[Mm][Ss]-.*"
+            "[Ee][Xx][Tt]-[Mm][Ss]-.*"
+        POST_EXCLUDE_REGEXES
+            ".*[\\\\/][Ww][Ii][Nn][Dd][Oo][Ww][Ss][\\\\/].*"
         RUNTIME DESTINATION . COMPONENT Runtime
         LIBRARY DESTINATION . COMPONENT Runtime
     )
@@ -93,17 +129,8 @@ qt_deploy_runtime_dependencies(
 )
 ]=]
     )
-else()
-    # windeployqt copies Qt DLLs plus the platform, image, network, and TLS
-    # plugins selected for the application.
-    qt_generate_deploy_app_script(
-        TARGET bam-seek
-        OUTPUT_SCRIPT bam_seek_deploy_script
-        NO_TRANSLATIONS
-        NO_UNSUPPORTED_PLATFORM_ERROR
-    )
+    install(SCRIPT "${bam_seek_deploy_script}" COMPONENT Runtime)
 endif()
-install(SCRIPT "${bam_seek_deploy_script}" COMPONENT Runtime)
 
 set(CPACK_PACKAGE_NAME "BAM Seek")
 set(CPACK_PACKAGE_VENDOR "BAM Seek")
