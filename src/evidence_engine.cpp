@@ -972,7 +972,10 @@ PhaseEvidence EvidenceEngine::phase_pair(
 }
 
 std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
-    const std::vector<VariantQuery>& variants, const FilterSettings& filters) const {
+    const std::vector<VariantQuery>& variants, const FilterSettings& filters, const std::atomic<bool>* cancel) const {
+    const auto check_cancel = [cancel] {
+        if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) throw CalculationCancelled();
+    };
     validate_filters(filters);
     if (variants.size() < 2) return {};
     constexpr double minimum_rare_marker_fraction = 0.02;
@@ -1009,6 +1012,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     std::vector<igv::Alignment> alignments;
     std::unordered_set<std::string> seen_alignments;
     for (const auto& variant : resolved) {
+        check_cancel();
         for (auto alignment : reader_->get(variant.query_window(0))) {
             if (!include_alignment(alignment, filters)) continue;
             const auto key = alignment_record_key(alignment);
@@ -1041,6 +1045,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
                     || (alignment.flags & (flag_paired | flag_proper_pair)) != (flag_paired | flag_proper_pair)) continue;
                 const auto mate_query_key = alignment.name + '|' + std::to_string(alignment.mate->start);
                 if (!queried_mates.insert(mate_query_key).second) continue;
+                check_cancel();
                 const auto read_name = alignment.name;
                 const auto read_flags = alignment.flags;
                 const auto mate_contig = alignment.mate->contig;
@@ -1128,6 +1133,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
             bool added = false;
             for (const auto position : frontier) {
                 if (queried_positions.size() >= maximum_marker_queries) break;
+                check_cancel();
                 queried_positions.insert(position);
                 for (auto alignment : reader_->get({resolved.front().contig, position, position + 1})) {
                     if (!include_alignment(alignment, filters)) continue;
@@ -1173,6 +1179,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     molecules.reserve(grouped_alignments.size());
     for (const auto& [identifier, records] : grouped_alignments) {
         (void)identifier;
+        check_cancel();
         MoleculeObservations molecule;
         molecule.targets.resize(resolved.size(), Allele::no_call);
         for (std::size_t target = 0; target < resolved.size(); ++target) {
@@ -1267,6 +1274,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     struct Anchor { std::size_t marker{}; int support{}; };
     std::vector<std::vector<Anchor>> anchors(resolved.size());
     for (std::size_t target = 0; target < resolved.size(); ++target) {
+        check_cancel();
         for (std::size_t marker = 0; marker < markers.size(); ++marker) {
             int cooccurring_molecules = 0;
             for (const auto& molecule : molecules) {
@@ -1281,6 +1289,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     struct Edge { std::size_t marker{}; int support{}; };
     std::vector<std::vector<Edge>> graph(markers.size());
     for (std::size_t first = 0; first < markers.size(); ++first) {
+        check_cancel();
         for (std::size_t second = first + 1; second < markers.size(); ++second) {
             int cooccurring_molecules = 0;
             for (const auto& molecule : molecules) {
@@ -1350,6 +1359,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     struct CommonAnchor { std::size_t marker{}; int allele{}; int support{}; int conflict{}; };
     std::vector<std::vector<CommonAnchor>> common_anchors(resolved.size());
     for (std::size_t target = 0; target < resolved.size(); ++target) {
+        check_cancel();
         for (std::size_t marker = 0; marker < common_markers.size(); ++marker) {
             int counts[2]{};
             for (const auto& molecule : molecules) {
@@ -1371,6 +1381,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     struct CommonEdge { std::size_t marker{}; int parity{}; };
     std::vector<std::vector<CommonEdge>> common_graph(common_markers.size());
     for (std::size_t first = 0; first < common_markers.size(); ++first) {
+        check_cancel();
         for (std::size_t second = first + 1; second < common_markers.size(); ++second) {
             int counts[2][2]{};
             for (const auto& molecule : molecules) {

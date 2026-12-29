@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -11,6 +13,12 @@
 #include <igv/resource.hpp>
 
 namespace bamseek {
+
+// Thrown by a long calculation when the caller asks it to stop.
+class CalculationCancelled : public std::runtime_error {
+public:
+    CalculationCancelled() : std::runtime_error("Calculation stopped") {}
+};
 
 // raw_reads groups alignments into paired fragments by read name; it does not use a UMI.
 enum class MoleculeMode { raw_reads, auto_detect, selected_tag };
@@ -206,8 +214,10 @@ public:
     [[nodiscard]] BatchEvidence evaluate(const std::vector<Query>& queries, const FilterSettings& filters) const;
     [[nodiscard]] PhaseEvidence phase_pair(
         const VariantQuery& first, const VariantQuery& second, const FilterSettings& filters) const;
+    // Throws CalculationCancelled soon after *cancel becomes true.
     [[nodiscard]] std::vector<DevLocalPhaseEvidence> dev_local_phase(
-        const std::vector<VariantQuery>& variants, const FilterSettings& filters) const;
+        const std::vector<VariantQuery>& variants, const FilterSettings& filters,
+        const std::atomic<bool>* cancel = nullptr) const;
     [[nodiscard]] PileupData pileup(const VariantQuery& query, const FilterSettings& filters, std::int64_t padding = 80) const;
     [[nodiscard]] BaseCountWindow base_counts(
         const std::string& contig, std::int64_t start, std::int64_t end, const FilterSettings& filters) const;

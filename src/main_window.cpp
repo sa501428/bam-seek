@@ -624,12 +624,16 @@ MainWindow::MainWindow() {
     progress_->setFixedWidth(220);
     progress_->setTextVisible(true);
     progress_->setVisible(false);
+    stop_button_ = new QPushButton("Stop", analysis_content);
+    stop_button_->setToolTip("Stop calculating. Results already found are kept; unfinished lookups and phasing are dropped.");
+    stop_button_->setVisible(false);
     live_timer_ = new QTimer(this);
     live_timer_->setInterval(150);
     connect(live_timer_, &QTimer::timeout, this, [this] { drain_live_results(); });
     status_->setWordWrap(true);
     action_row->addWidget(status_, 1);
     action_row->addWidget(progress_);
+    action_row->addWidget(stop_button_);
     action_row->addWidget(run_button_);
     analysis_layout->addLayout(action_row);
 
@@ -831,6 +835,10 @@ MainWindow::MainWindow() {
     disease_panel_progress_->setTextVisible(true);
     disease_panel_progress_->setVisible(false);
     disease_actions->addWidget(disease_panel_progress_);
+    disease_panel_stop_button_ = new QPushButton("Stop", disease_intro);
+    disease_panel_stop_button_->setToolTip("Stop checking hotspots. Results already found are kept.");
+    disease_panel_stop_button_->setVisible(false);
+    disease_actions->addWidget(disease_panel_stop_button_);
     disease_panel_status_ = new QLabel(disease_intro);
     disease_panel_status_->setObjectName("MutedLabel");
     disease_panel_status_->setWordWrap(true);
@@ -1106,6 +1114,8 @@ MainWindow::MainWindow() {
     connect(loaded_bams_, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) { set_current_bam(item); });
     connect(run_button_, &QPushButton::clicked, this, [this] { run_queries(); });
     connect(disease_panel_run_button_, &QPushButton::clicked, this, [this] { run_disease_panel(); });
+    connect(stop_button_, &QPushButton::clicked, this, [this] { stop_run(); });
+    connect(disease_panel_stop_button_, &QPushButton::clicked, this, [this] { stop_run(); });
     connect(copy_summary_button_, &QPushButton::clicked, this, [this] { copy_summary(); });
     connect(current_query_text_, &QPlainTextEdit::textChanged, this, [this] {
         render_external_resources();
@@ -1716,6 +1726,18 @@ void MainWindow::set_run_controls_enabled(const bool enabled) {
     }
 }
 
+void MainWindow::stop_run() {
+    if (!live_run_ || !watcher_.isRunning() || live_run_->cancelled.exchange(true)) return;
+    // Queued jobs are dropped and dev-local phasing aborts at its next check;
+    // lookups already reading a BAM finish first, so this takes a moment.
+    for (auto* button : {stop_button_, disease_panel_stop_button_}) {
+        button->setEnabled(false);
+        button->setText("Stopping…");
+    }
+    (run_kind_ == RunKind::disease_panel ? disease_panel_status_ : status_)
+        ->setText("Stopping, keeping finished results…");
+}
+
 void MainWindow::start_run(const RunKind kind) {
     if (busy()) return;
     const bool panel_run = kind == RunKind::disease_panel;
@@ -1860,6 +1882,7 @@ void MainWindow::start_run(const RunKind kind) {
             std::optional<VariantEvidence> result;
             std::vector<std::string> errors;
             QString skipped;
+            bool stopped = false;  // Not run because the user stopped the calculation.
             bool reported = false;
         };
         const auto source_count = engines.size();
@@ -1876,6 +1899,8 @@ void MainWindow::start_run(const RunKind kind) {
             std::lock_guard lock(live->mutex);
             live->updates.push_back(std::move(update));
         };
+        const auto stopped = [&live] { return live->cancelled.load(); };
+        const QString stopped_note = "calculation was stopped before this BAM was looked up";
         const auto skip_reason = [&](const VariantEvidence& current) -> QString {
             if (!skip_minimum || current.counts.alternate_molecules >= *skip_minimum) return {};
             if (current.counts.depth() == 0) {
@@ -1954,10 +1979,12 @@ void MainWindow::start_run(const RunKind kind) {
         struct PhaseSlot {
             PhaseEvidence result;
             std::optional<std::string> error;
+            bool stopped = false;
         };
         struct DevLocalSlot {
             std::vector<DevLocalPhaseEvidence> results;
             std::optional<std::string> error;
+            bool stopped = false;
         };
         std::vector<PhaseSlot> phase_slots(source_count * phasing_pairs.size());
         std::vector<DevLocalSlot> dev_local_slots(source_count * dev_local_phasing_groups.size());
@@ -1988,6 +2015,21 @@ void MainWindow::start_run(const RunKind kind) {
         std::function<void(std::size_t)> run_evidence = [&](const std::size_t index) {
             auto& job = evidence_jobs[index];
             const auto& bam = bams[static_cast<qsizetype>(job.source_index)];
+            if (stopped()) {
+                // Neither this lookup nor the historical ones waiting on it run.
+                const auto mark_stopped = [&](EvidenceJob& not_run) {
+                    not_run.stopped = true;
+                    LiveUpdate update{not_run.source_index, not_run.variant_key, std::nullopt, {}, false};
+                    update.stopped = true;
+                    post(std::move(update));
+                };
+                mark_stopped(job);
+                for (const auto dependent : job.dependents) {
+                    mark_stopped(evidence_jobs[dependent]);
+                    ++live->completed;
+                }
+                return;
+            }
             try {
                 auto evaluated = engines[job.source_index]->evaluate({Query{job.query}}, filter_values);
                 job.errors = std::move(evaluated.errors);
@@ -2035,6 +2077,11 @@ void MainWindow::start_run(const RunKind kind) {
                 start([&, pair, source_index] {
                     auto& slot = phase_slots[source_index * phasing_pairs.size() + pair];
                     const auto& [first, second] = phasing_pairs[pair];
+                    if (stopped()) {
+                        slot.stopped = true;
+                        ++live->phasing_completed;
+                        return;
+                    }
                     try {
                         slot.result = engines[source_index]->phase_pair(first, second, filter_values);
                     } catch (const std::exception& error) {
@@ -2054,7 +2101,12 @@ void MainWindow::start_run(const RunKind kind) {
                 start([&, group, source_index] {
                     auto& slot = dev_local_slots[source_index * dev_local_phasing_groups.size() + group];
                     try {
-                        slot.results = engines[source_index]->dev_local_phase(dev_local_phasing_groups[group], filter_values);
+                        if (stopped()) throw CalculationCancelled();
+                        slot.results = engines[source_index]->dev_local_phase(dev_local_phasing_groups[group], filter_values,
+                                                                              &live->cancelled);
+                    } catch (const CalculationCancelled&) {
+                        slot.stopped = true;
+                        slot.results.clear();
                     } catch (const std::exception& error) {
                         slot.error = sanitized_error(error.what(), bams[static_cast<qsizetype>(source_index)]);
                     }
@@ -2068,11 +2120,19 @@ void MainWindow::start_run(const RunKind kind) {
         }
         pool.waitForDone();
 
+        combined.stopped = stopped();
+        const auto stopped_jobs = static_cast<std::size_t>(std::count_if(evidence_jobs.begin(), evidence_jobs.end(),
+            [](const EvidenceJob& job) { return job.stopped; }));
+        const auto stopped_phase = static_cast<std::size_t>(std::count_if(phase_slots.begin(), phase_slots.end(),
+            [](const PhaseSlot& slot) { return slot.stopped; }));
+        const auto stopped_dev_local = static_cast<std::size_t>(std::count_if(dev_local_slots.begin(), dev_local_slots.end(),
+            [](const DevLocalSlot& slot) { return slot.stopped; }));
+        combined.stopped_calculations = stopped_jobs + stopped_phase + stopped_dev_local;
         combined.skipped = static_cast<std::size_t>(live->skipped.load());
         for (const auto& entries : skipped_upfront) combined.skipped += entries.size();
-        combined.calculations = evidence_jobs.size() - static_cast<std::size_t>(live->skipped.load());
-        combined.phase_calculations = phase_slots.size();
-        combined.dev_local_phase_calculations = dev_local_slots.size();
+        combined.calculations = evidence_jobs.size() - static_cast<std::size_t>(live->skipped.load()) - stopped_jobs;
+        combined.phase_calculations = phase_slots.size() - stopped_phase;
+        combined.dev_local_phase_calculations = dev_local_slots.size() - stopped_dev_local;
         for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
             const auto& bam = bams[static_cast<qsizetype>(source_index)];
             const auto& bam_key = bam_keys[source_index];
@@ -2092,6 +2152,12 @@ void MainWindow::start_run(const RunKind kind) {
                 auto& job = evidence_jobs[job_by_key[source_index].at(key)];
                 if (!job.skipped.isEmpty()) {
                     combined.skips.insert(job.variant_key + '\t' + bam, job.skipped);
+                    return std::nullopt;
+                }
+                if (job.stopped) {
+                    // Panel rows show failures; entered-variant rows show skips.
+                    if (from_panel) combined.failures.insert(job.variant_key + '\t' + bam, stopped_note);
+                    else combined.skips.insert(job.variant_key + '\t' + bam, "Stopped: " + stopped_note);
                     return std::nullopt;
                 }
                 if (!job.result) {
@@ -2126,12 +2192,14 @@ void MainWindow::start_run(const RunKind kind) {
             }
             for (std::size_t pair = 0; pair < phasing_pairs.size(); ++pair) {
                 auto& slot = phase_slots[source_index * phasing_pairs.size() + pair];
+                if (slot.stopped) continue;
                 if (slot.error) combined.batch.errors.push_back(bam_label + "[Phasing] " + *slot.error);
                 combined.phase_results.push_back(std::move(slot.result));
                 combined.phase_result_bams.append(bam);
             }
             for (std::size_t group = 0; group < dev_local_phasing_groups.size(); ++group) {
                 auto& slot = dev_local_slots[source_index * dev_local_phasing_groups.size() + group];
+                if (slot.stopped) continue;
                 if (slot.error) {
                     const auto& variants = dev_local_phasing_groups[group];
                     for (std::size_t first = 0; first < variants.size(); ++first) {
@@ -2166,6 +2234,10 @@ void MainWindow::show_results() {
     live_cards_.clear();
     progress_->setVisible(false);
     disease_panel_progress_->setVisible(false);
+    stop_button_->setVisible(false);
+    disease_panel_stop_button_->setVisible(false);
+    const auto stopped_text = combined.stopped
+        ? QString(" · stopped early, %1 calculation(s) not run").arg(combined.stopped_calculations) : QString();
     for (auto& [bam, entries] : combined.cache_updates) {
         auto& destination = evidence_cache_[bam];
         for (auto& [key, evidence] : entries) destination[key] = std::move(evidence);
@@ -2184,7 +2256,7 @@ void MainWindow::show_results() {
         for (const auto& evidence : disease_panel_results_) present += evidence_present(evidence) ? 1 : 0;
         disease_panel_status_->setText(QString("%1 hotspot result(s) ready · %2 with evidence present · %3 reused · %4 calculated · %5 issue(s)")
             .arg(disease_panel_results_.size()).arg(present).arg(combined.cache_hits).arg(combined.calculations)
-            .arg(combined.batch.errors.size()));
+            .arg(combined.batch.errors.size()) + stopped_text);
         disease_panel_status_->setToolTip(combined.batch.errors.empty() ? QString() : [&] {
             QStringList lines;
             for (const auto& error : combined.batch.errors) lines << QString::fromStdString(error);
@@ -2208,7 +2280,8 @@ void MainWindow::show_results() {
             .arg(dev_local_phase_results_.size()).arg(combined.cache_hits)
             .arg(combined.calculations + combined.phase_calculations + combined.dev_local_phase_calculations)
             .arg(last_batch_.errors.size())
-            + (combined.skipped > 0 ? QString(" · %1 historical lookup(s) skipped").arg(combined.skipped) : QString()));
+            + (combined.skipped > 0 ? QString(" · %1 historical lookup(s) skipped").arg(combined.skipped) : QString())
+            + stopped_text);
     }
     if (!queued_receiver_bams_.isEmpty()) {
         QTimer::singleShot(0, this, [this] { load_queued_receiver_bams(); });
@@ -2404,6 +2477,9 @@ void MainWindow::start_live_results(const std::vector<ClassifiedVariant>& varian
     progress_->setRange(0, 0);  // Busy until the worker knows how many jobs there are.
     progress_->setFormat("%v / %m");
     progress_->setVisible(true);
+    stop_button_->setText("Stop");
+    stop_button_->setEnabled(true);
+    stop_button_->setVisible(true);
     live_timer_->start();
 }
 
@@ -2415,6 +2491,9 @@ void MainWindow::start_live_disease_panel(const QStringList& bams) {
     disease_panel_progress_->setRange(0, 0);  // Busy until the worker knows how many jobs there are.
     disease_panel_progress_->setFormat("%v / %m");
     disease_panel_progress_->setVisible(true);
+    disease_panel_stop_button_->setText("Stop");
+    disease_panel_stop_button_->setEnabled(true);
+    disease_panel_stop_button_->setVisible(true);
     live_timer_->start();
 }
 
@@ -2435,6 +2514,9 @@ void MainWindow::drain_live_results() {
         } else if (!update.skipped.isEmpty()) {
             sample.state = SampleState::skipped;
             sample.note = update.skipped;
+        } else if (update.stopped) {
+            sample.state = SampleState::skipped;
+            sample.note = "Stopped: calculation was stopped before this BAM was looked up";
         } else {
             sample.state = SampleState::not_evaluated;
             sample.note = "No result: " + update.error;
@@ -2459,7 +2541,8 @@ void MainWindow::drain_live_results() {
         });
         bams_done += done ? 1 : 0;
     }
-    QString text = QString("Calculating… %1 of %2 %3 complete · %4 of %5 BAM(s) complete")
+    QString text = QString("%1… %2 of %3 %4 complete · %5 of %6 BAM(s) complete")
+        .arg(live_run_->cancelled.load() ? "Stopping, keeping finished results" : "Calculating")
         .arg(variants_done).arg(live_cards_.size()).arg(panel_run ? "hotspot(s)" : "variant(s)")
         .arg(bams_done).arg(live_display_bams_.size());
     if (const int phasing = live_run_->phasing_total.load(); phasing > 0) {

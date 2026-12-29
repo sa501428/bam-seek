@@ -79,6 +79,8 @@ private:
     // every row starts waiting and the cards are registered in live_cards_.
     void render_disease_panel(bool live = false);
     void set_run_controls_enabled(bool enabled);
+    // Stops the running calculation, keeping every result already finished.
+    void stop_run();
     void render_external_resources();
     void refresh_external_resource_rows();
     void select_external_variant(const VariantQuery& query);
@@ -133,6 +135,7 @@ private:
     QVBoxLayout* disease_panel_layout_{};
     QPushButton* disease_panel_run_button_{};
     QProgressBar* disease_panel_progress_{};
+    QPushButton* disease_panel_stop_button_{};
     QLabel* disease_panel_status_{};
     QComboBox* external_variant_selector_{};
     QLabel* external_variant_identifier_{};
@@ -142,6 +145,7 @@ private:
     QPushButton* external_open_button_{};
     QLabel* status_{};
     QProgressBar* progress_{};
+    QPushButton* stop_button_{};
     QCheckBox* skip_historical_{};
     QLineEdit* skip_historical_molecules_{};
     QPushButton* run_button_{};
@@ -198,6 +202,7 @@ private:
         QString skipped;  // Set when the BAM was skipped for this variant.
         bool failed = false;
         QString error;  // Why there is no result, when failed.
+        bool stopped = false;  // Not looked up because the user stopped the run.
     };
     struct LiveRun {
         std::mutex mutex;
@@ -207,6 +212,7 @@ private:
         std::atomic<int> skipped{0};
         std::atomic<int> phasing_total{0};      // Phase pairs and dev-local groups, per BAM.
         std::atomic<int> phasing_completed{0};
+        std::atomic<bool> cancelled{false};     // Set by Stop: queued jobs are dropped, long phasing aborts.
     };
     std::shared_ptr<LiveRun> live_run_;
     QTimer* live_timer_{};
@@ -238,6 +244,8 @@ private:
         std::size_t phase_calculations{};
         std::size_t dev_local_phase_calculations{};
         std::size_t skipped{};
+        bool stopped = false;                   // The user stopped the run; only finished work is here.
+        std::size_t stopped_calculations{};     // Jobs that did not run because of the stop.
         QStringList bams;
         QHash<QString, QString> skips;
         QHash<QString, QString> failures;
