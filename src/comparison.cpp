@@ -94,11 +94,11 @@ std::string evidence_item(const VariantEvidence& evidence, const bool force_zero
     return label + " (" + detail_text + ')';
 }
 
-bool retrospective_evidence_present(const VariantEvidence& evidence) {
-    // Preserve the established canned-comment rule: a non-zero independently
-    // grouped molecule is treated as prior evidence. Read counts remain visible
-    // in the accompanying evidence detail.
-    return evidence.molecule_counts_available && evidence.counts.alternate_molecules > 0;
+bool alternate_seen(const VariantEvidence& evidence) {
+    // A variant is "not seen" only with truly zero ALT reads; any ALT read (or
+    // grouped ALT molecule) counts as low-level evidence.
+    return evidence.counts.alternate_reads > 0
+        || (evidence.molecule_counts_available && evidence.counts.alternate_molecules > 0);
 }
 
 struct RetrospectiveVariant {
@@ -119,7 +119,7 @@ RetrospectiveVariant& retrospective_group(
 std::string detected_variant_item(const RetrospectiveVariant& group) {
     std::vector<std::string> observations;
     for (const auto* item : group.observations) {
-        if (!retrospective_evidence_present(item->evidence)) continue;
+        if (!alternate_seen(item->evidence)) continue;
         observations.push_back(item->bam_name + ": " + evidence_item(item->evidence, false, true));
     }
     return observations.size() == 1 ? observations.front()
@@ -161,18 +161,29 @@ std::string absent_paragraph(const std::vector<RetrospectiveVariant>& variants) 
 }
 
 std::string lost_paragraph(const std::vector<const VariantEvidence*>& variants) {
-    std::vector<std::string> labels;
+    // "Not identified" is reserved for variants with no ALT reads at all; any
+    // ALT read means the variant is seen, only below the noise of the assay.
+    std::vector<std::string> absent_labels;
     std::vector<std::string> low_level_labels;
-    labels.reserve(variants.size());
     for (const auto* variant : variants) {
-        labels.push_back(evidence_item(*variant, false, true));
-        if (retrospective_evidence_present(*variant)) low_level_labels.push_back(annotated_name(variant->query));
+        (alternate_seen(*variant) ? low_level_labels : absent_labels)
+            .push_back(evidence_item(*variant, false, true));
     }
-    auto paragraph = "Historical variants not currently called — A detailed investigation in IGV does NOT identify the previously reported " + natural_list(labels)
-        + (variants.size() > 1 ? " mutations" : " mutation") + " above the level of noise of the assay.";
-    if (!low_level_labels.empty()) {
-        paragraph += " Low-level evidence is present for " + natural_list(low_level_labels)
-            + ", but remains below the applicable calling/detection threshold.";
+    const auto mutations = [](const std::vector<std::string>& labels) {
+        return natural_list(labels) + (labels.size() > 1 ? " mutations" : " mutation");
+    };
+    const auto below_noise = [](const std::vector<std::string>& labels) {
+        return std::string(labels.size() > 1 ? " are" : " is") + " seen only below the level of noise of the assay.";
+    };
+    std::string paragraph = "Historical variants not currently called — ";
+    if (!absent_labels.empty()) {
+        paragraph += "A detailed investigation in IGV does NOT identify the previously reported " + mutations(absent_labels) + '.';
+        if (!low_level_labels.empty()) {
+            paragraph += " The previously reported " + mutations(low_level_labels) + below_noise(low_level_labels);
+        }
+    } else {
+        paragraph += "On detailed investigation in IGV, the previously reported " + mutations(low_level_labels)
+            + below_noise(low_level_labels);
     }
     return paragraph;
 }
@@ -216,7 +227,7 @@ std::string comparison_narrative(const std::vector<ComparativeEvidence>& evidenc
     std::vector<RetrospectiveVariant> absent;
     for (auto& group : current_only) {
         const bool has_prior_evidence = std::any_of(group.observations.begin(), group.observations.end(), [](const auto* item) {
-            return retrospective_evidence_present(item->evidence);
+            return alternate_seen(item->evidence);
         });
         (has_prior_evidence ? detected : absent).push_back(std::move(group));
     }
