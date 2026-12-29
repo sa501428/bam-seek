@@ -213,3 +213,9 @@ The generated installers are not Authenticode signed, so public distribution may
 - `-DBAM_SEEK_BUILD_GUI=OFF` builds only the core library and its tests, without Qt.
 - `-DBUILD_TESTING=OFF` skips the tests.
 - `-DBAM_SEEK_ENABLE_SANITIZERS=ON` enables AddressSanitizer and UndefinedBehaviorSanitizer on Clang or GCC.
+
+## About
+
+BAM Seek is written by Muhammad Shamim (msshamim@pm.me). Code was written with the use of AI coding assistants (Claude, OpenAI).
+
+Released under the [MIT License](LICENSE). The vendored igv-cpp in `third_party/igv-cpp` keeps its own MIT license.

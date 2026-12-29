@@ -64,6 +64,10 @@
 #include <tuple>
 #include <utility>
 
+#ifndef BAM_SEEK_VERSION
+#define BAM_SEEK_VERSION "unknown"
+#endif
+
 namespace bamseek {
 namespace {
 
@@ -505,7 +509,7 @@ MainWindow::MainWindow() {
     viewer_update_timer_->setSingleShot(true);
     viewer_update_timer_->setInterval(200);
     connect(viewer_update_timer_, &QTimer::timeout, this, [this] { update_viewer_state(); });
-    setWindowTitle("BAM Seek — variant allele frequency");
+    setWindowTitle("BAM Seek");
     setAcceptDrops(true);
     resize(1440, 980);
     setMinimumSize(1080, 760);
@@ -1162,6 +1166,23 @@ MainWindow::MainWindow() {
     broadcast_text_->setMinimumHeight(240);
     receiver_layout->addWidget(broadcast_text_, 1);
     settings_layout->addWidget(receiver_card, 1);
+
+    auto* about_card = new QFrame(settings_content);
+    about_card->setObjectName("Card");
+    auto* about_layout = new QVBoxLayout(about_card);
+    about_layout->setContentsMargins(18, 16, 18, 16);
+    about_layout->setSpacing(6);
+    about_layout->addWidget(section_title("About", about_card));
+    auto* about_text = muted_label(QString("BAM Seek %1 · Quick review tools for BAM files (GRCh37/hg19).\n"
+                                           "Built with Qt %2 and igv-cpp. BAM data is never uploaded.\n\n"
+                                           "Muhammad Shamim · msshamim@pm.me · MIT License.\n"
+                                           "Code was written with the use of AI coding assistants (Claude, OpenAI).")
+                                       .arg(BAM_SEEK_VERSION, QString::fromLatin1(qVersion())),
+                                   about_card);
+    about_text->setWordWrap(true);
+    about_text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    about_layout->addWidget(about_text);
+    settings_layout->addWidget(about_card);
 
     auto* visualization_page = new QWidget(tabs_);
     visualization_page->setObjectName("AppRoot");
