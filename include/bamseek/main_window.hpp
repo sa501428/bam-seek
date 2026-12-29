@@ -57,11 +57,19 @@ private:
     void refresh_loaded_bams();
     void set_current_bam(QListWidgetItem* changed_item);
     void clear_results();
-    // What a calculation run covers: the entered variants (with phasing), or
-    // the fixed disease-panel hotspots.
-    enum class RunKind { variants, disease_panel };
+    // What a calculation run covers: the entered variants, the fixed
+    // disease-panel hotspots, or the variant pairs picked in the Phasing tab.
+    enum class RunKind { variants, disease_panel, phasing };
     void run_queries();
     void run_disease_panel();
+    void run_phasing();
+    // Phasing tab: one checkable card per entered variant, and the results of
+    // the last phasing run as a pair-by-BAM grid plus molecule-level detail.
+    void refresh_phasing_variants();
+    void update_phasing_selection();
+    [[nodiscard]] std::vector<VariantQuery> checked_phasing_variants() const;
+    void start_live_phasing();
+    void render_phasing();
     void start_run(RunKind kind);
     void show_results();
     void render_results();
@@ -113,6 +121,9 @@ private:
     QLineEdit* molecule_tag_{};
     QPlainTextEdit* current_query_text_{};
     QPlainTextEdit* historical_query_text_{};
+    QPushButton* clear_current_button_{};
+    QPushButton* clear_historical_button_{};
+    void update_clear_variant_buttons();
     QPlainTextEdit* summary_text_{};
     QWidget* sample_results_container_{};
     QVBoxLayout* sample_results_layout_{};
@@ -122,9 +133,28 @@ private:
     QWidget* variant_results_view_{};
     QWidget* sample_results_view_{};
     bool results_by_variant_ = true;
-    QWidget* phasing_findings_section_{};
-    QLabel* phasing_findings_summary_{};
-    QTableWidget* phasing_findings_{};
+    QWidget* phasing_variant_container_{};
+    QVBoxLayout* phasing_variant_layout_{};
+    struct PhasingChoice {
+        VariantQuery query;
+        VariantOrigin origin = VariantOrigin::current;
+        QString key;
+        QCheckBox* box{};
+    };
+    std::vector<PhasingChoice> phasing_choices_;
+    QStringList phasing_checked_keys_;          // Survives edits to the variant boxes.
+    QLabel* phasing_selection_label_{};
+    QPushButton* phasing_select_same_gene_{};
+    QPushButton* phasing_clear_selection_{};
+    QCheckBox* phasing_include_local_{};
+    QPushButton* phasing_run_button_{};
+    QPushButton* phasing_stop_button_{};
+    QProgressBar* phasing_progress_{};
+    QLabel* phasing_status_{};
+    QWidget* phasing_results_section_{};
+    QLabel* phasing_summary_{};
+    QTableWidget* phasing_matrix_{};
+    QLabel* phasing_empty_label_{};
     QLabel* phasing_title_{};
     QTableWidget* phasing_results_{};
     QWidget* dev_local_phasing_section_{};
@@ -184,6 +214,8 @@ private:
     QStringList phase_result_bam_paths_;
     std::vector<DevLocalPhaseEvidence> dev_local_phase_results_;
     QStringList dev_local_phase_result_bam_paths_;
+    std::vector<VariantQuery> phase_run_variants_;  // Checked variants of the last phasing run, in pair order.
+    QStringList phase_run_bams_;
     std::vector<VariantQuery> external_variants_;
     int external_tab_index_ = -1;
     int settings_tab_index_ = -1;
@@ -238,6 +270,7 @@ private:
         QStringList phase_result_bams;
         std::vector<DevLocalPhaseEvidence> dev_local_phase_results;
         QStringList dev_local_phase_result_bams;
+        std::vector<VariantQuery> phase_variants;  // The checked variants a phasing run paired up.
         std::unordered_map<std::string, std::unordered_map<std::string, VariantEvidence>> cache_updates;
         std::size_t cache_hits{};
         std::size_t calculations{};
