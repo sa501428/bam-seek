@@ -154,20 +154,20 @@ if(BUILD_TESTING)
 
     find_program(SAMTOOLS_EXECUTABLE samtools)
     if(SAMTOOLS_EXECUTABLE)
-        set(BAM_SEEK_INSERTION_BAM "${CMAKE_CURRENT_BINARY_DIR}/generated/insertion_clips.bam")
+        set(BAM_SEEK_INDEL_BAM "${CMAKE_CURRENT_BINARY_DIR}/generated/indel_clips.bam")
         add_custom_command(
-            OUTPUT "${BAM_SEEK_INSERTION_BAM}" "${BAM_SEEK_INSERTION_BAM}.bai"
+            OUTPUT "${BAM_SEEK_INDEL_BAM}" "${BAM_SEEK_INDEL_BAM}.bai"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
-            COMMAND "${SAMTOOLS_EXECUTABLE}" sort -o "${BAM_SEEK_INSERTION_BAM}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/insertion_clips.sam"
-            COMMAND "${SAMTOOLS_EXECUTABLE}" index -o "${BAM_SEEK_INSERTION_BAM}.bai" "${BAM_SEEK_INSERTION_BAM}"
-            DEPENDS tests/data/insertion_clips.sam
+            COMMAND "${SAMTOOLS_EXECUTABLE}" sort -o "${BAM_SEEK_INDEL_BAM}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/indel_clips.sam"
+            COMMAND "${SAMTOOLS_EXECUTABLE}" index -o "${BAM_SEEK_INDEL_BAM}.bai" "${BAM_SEEK_INDEL_BAM}"
+            DEPENDS tests/data/indel_clips.sam
         )
-        add_custom_target(bam_seek_insertion_bam DEPENDS "${BAM_SEEK_INSERTION_BAM}" "${BAM_SEEK_INSERTION_BAM}.bai")
-        add_executable(bam_seek_insertion_tests tests/test_insertion_calling.cpp)
-        add_dependencies(bam_seek_insertion_tests bam_seek_insertion_bam)
-        target_compile_definitions(bam_seek_insertion_tests PRIVATE BAM_SEEK_INSERTION_BAM="${BAM_SEEK_INSERTION_BAM}")
-        target_link_libraries(bam_seek_insertion_tests PRIVATE bamseek::core)
-        add_test(NAME bam_seek_insertion_tests COMMAND bam_seek_insertion_tests)
+        add_custom_target(bam_seek_indel_bam DEPENDS "${BAM_SEEK_INDEL_BAM}" "${BAM_SEEK_INDEL_BAM}.bai")
+        add_executable(bam_seek_indel_tests tests/test_indel_calling.cpp)
+        add_dependencies(bam_seek_indel_tests bam_seek_indel_bam)
+        target_compile_definitions(bam_seek_indel_tests PRIVATE BAM_SEEK_INDEL_BAM="${BAM_SEEK_INDEL_BAM}")
+        target_link_libraries(bam_seek_indel_tests PRIVATE bamseek::core)
+        add_test(NAME bam_seek_indel_tests COMMAND bam_seek_indel_tests)
     endif()
 
     # The evidence tests convert igv-cpp's test SAM files, which the vendored
