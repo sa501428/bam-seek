@@ -2,12 +2,14 @@
 
 #include <QFontMetrics>
 #include <QFrame>
+#include <QGraphicsOpacityEffect>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLocale>
 #include <QPainter>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QVBoxLayout>
 
@@ -127,15 +129,27 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
     header->addWidget(external_button);
     if (data.copy_identifier) connect(copy_button, &QPushButton::clicked, this, data.copy_identifier);
     if (data.open_external) connect(external_button, &QPushButton::clicked, this, data.open_external);
+    if (data.toggle_no_call) {
+        no_call_button_ = new QPushButton("NOCALL", this);
+        no_call_button_->setObjectName("NoCallButton");
+        no_call_button_->setCheckable(true);
+        no_call_button_->setToolTip("Suppress this variant: leave it out of the comparison narrative and the Phasing, "
+                                    "Visualization, and External resources tabs. Click again to restore it.");
+        header->addWidget(no_call_button_);
+        connect(no_call_button_, &QPushButton::toggled, this, data.toggle_no_call);
+    }
     layout->addLayout(header);
 
-    auto* grid = new QGridLayout();
+    body_ = new QWidget(this);
+    layout->addWidget(body_);
+    auto* grid = new QGridLayout(body_);
+    grid->setContentsMargins(0, 0, 0, 0);
     grid->setHorizontalSpacing(12);
     grid->setVerticalSpacing(6);
     const QStringList headings{"Sample", "Reads ALT/depth", "Read VAF", "", "Molecules ALT/depth", "Molecule VAF", "",
                                "ALT F/R", ""};
     for (int column = 0; column < headings.size(); ++column) {
-        auto* heading = label(headings[column], this, "MutedLabel");
+        auto* heading = label(headings[column], body_, "MutedLabel");
         if (column == 1 || column == 2 || column == 4 || column == 5 || column == 7) heading->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         grid->addWidget(heading, 0, column);
     }
@@ -156,7 +170,7 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
         const int grid_row = static_cast<int>(index) + 1;
         const auto& sample = data.samples[index];
         auto& row = rows_[index];
-        auto* name_box = new QWidget(this);
+        auto* name_box = new QWidget(body_);
         auto* name_layout = new QHBoxLayout(name_box);
         name_layout->setContentsMargins(0, 0, 0, 0);
         name_layout->setSpacing(6);
@@ -169,15 +183,15 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
         name_layout->addWidget(row.name, 1);
         grid->addWidget(name_box, grid_row, 0);
 
-        row.reads = value_label({}, this);
-        row.read_vaf = value_label({}, this);
-        row.read_bar = new VafBar(this);
-        row.molecules = value_label({}, this);
-        row.molecule_vaf = value_label({}, this);
-        row.molecule_bar = new VafBar(this);
-        row.strands = value_label({}, this);
-        row.note = label({}, this, "MutedLabel");
-        row.igv = new QPushButton("Open IGV", this);
+        row.reads = value_label({}, body_);
+        row.read_vaf = value_label({}, body_);
+        row.read_bar = new VafBar(body_);
+        row.molecules = value_label({}, body_);
+        row.molecule_vaf = value_label({}, body_);
+        row.molecule_bar = new VafBar(body_);
+        row.strands = value_label({}, body_);
+        row.note = label({}, body_, "MutedLabel");
+        row.igv = new QPushButton("Open IGV", body_);
         row.igv->setObjectName("IgvButton");
         row.igv->setToolTip("Show this variant in the Visualization tab, focused on this BAM");
         for (auto* bar : {row.read_bar, row.molecule_bar}) {
@@ -198,7 +212,21 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
         });
         set_sample(static_cast<int>(index), sample);
     }
-    layout->addLayout(grid);
+    set_no_call(data.no_call);
+}
+
+void VariantCard::set_no_call(const bool no_call) {
+    if (no_call_button_ != nullptr) {
+        const QSignalBlocker blocker(no_call_button_);
+        no_call_button_->setChecked(no_call);
+    }
+    if (no_call) {
+        auto* fade = new QGraphicsOpacityEffect(body_);
+        fade->setOpacity(0.4);
+        body_->setGraphicsEffect(fade);  // Replaces, and deletes, any earlier effect.
+    } else {
+        body_->setGraphicsEffect(nullptr);
+    }
 }
 
 bool VariantCard::waiting(const int row) const {

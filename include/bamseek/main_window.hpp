@@ -5,6 +5,8 @@
 
 #include <QFutureWatcher>
 #include <QHash>
+#include <QPointer>
+#include <QSet>
 #include <QMainWindow>
 #include <QString>
 #include <QStringList>
@@ -74,6 +76,15 @@ private:
     void show_results();
     void render_results();
     void render_variant_cards(QVBoxLayout* layout);
+    // NOCALL: entered variants the user suppressed. They keep their cards and
+    // rows, dimmed, but leave the comparison narrative and the Phasing,
+    // Visualization, and External resources tabs until restored.
+    void set_no_call(const VariantQuery& query, bool no_call);
+    [[nodiscard]] bool is_no_call(const VariantQuery& query) const;
+    void refresh_no_call_views();
+    // Result rows in display order: current BAM first, then by BAM and variant.
+    [[nodiscard]] std::vector<std::size_t> result_display_order() const;
+    void update_comparison_narrative();
     [[nodiscard]] QStringList display_bam_order(QStringList bams) const;
     [[nodiscard]] VariantCardData variant_card_data(const VariantQuery& query, VariantOrigin origin, const QStringList& bams,
                                                     const QString& set_hint = "entered");
@@ -250,7 +261,15 @@ private:
     QTimer* live_timer_{};
     QStringList live_run_bams_;                // In worker (engine) order.
     QStringList live_display_bams_;            // Rows of each card.
-    QHash<QString, QList<VariantCard*>> live_cards_;  // By variant key; a panel hotspot can have several.
+    QHash<QString, QList<VariantCard*>> live_cards_;
+    QSet<QString> no_call_keys_;  // By variant key.
+    // Every NOCALL toggle on screen, kept in step when one of them changes.
+    struct NoCallView {
+        QString key;
+        QPointer<VariantCard> card;
+        QPointer<QPushButton> button;
+    };
+    std::vector<NoCallView> no_call_views_;  // By variant key; a panel hotspot can have several.
 
     struct BamLoadBatch {
         QStringList bams;

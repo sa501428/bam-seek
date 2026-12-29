@@ -282,6 +282,14 @@ ClassifiedInput classified_input(const QPlainTextEdit* current_edit, const QPlai
 }
 
 
+// The classified input without the variants marked NOCALL.
+ClassifiedInput without_no_calls(ClassifiedInput input, const QSet<QString>& no_call_keys) {
+    std::erase_if(input.variants, [&](const ClassifiedVariant& item) {
+        return no_call_keys.contains(VisualizationPanel::variant_key(item.query));
+    });
+    return input;
+}
+
 QString premium_style(const bool dark) {
     QString style = R"QSS(
 QMainWindow, QWidget#AppRoot {
@@ -405,6 +413,9 @@ QPushButton#ThemeButton { padding: 5px 11px; margin: 5px 2px 5px 8px; }
 QPushButton#IgvButton { padding: 5px 10px; color: @IGV_TEXT@; background: @IGV_BG@; border-color: @IGV_BORDER@; }
 QPushButton#IgvButton:hover { background: @IGV_HOVER@; border-color: @IGV_HOVER_BORDER@; }
 QPushButton#ViewToggle { padding: 4px 11px; }
+QTableWidget QPushButton { padding: 5px 10px; }
+QPushButton#NoCallButton { padding: 5px 10px; font-weight: 600; }
+QPushButton#NoCallButton:checked { color: @NOCALL_TEXT@; background: @NOCALL_BG@; border-color: @NOCALL_BORDER@; }
 QProgressBar {
     border: 1px solid @FIELD_BORDER@;
     border-radius: 6px;
@@ -489,6 +500,9 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
     replace("@DISABLED_BG@", "#111722", "#f1f3f6", dark);
     replace("@DISABLED_BORDER@", "#202938", "#e1e5eb", dark);
     replace("@DANGER@", "#f1a5ad", "#c24155", dark);
+    replace("@NOCALL_TEXT@", "#ffe1e4", "#ffffff", dark);
+    replace("@NOCALL_BG@", "#8a2c3c", "#c24155", dark);
+    replace("@NOCALL_BORDER@", "#c2566a", "#a5354a", dark);
     replace("@HEADER@", "#151e2b", "#f2f5f9", dark);
     replace("@HEADER_TEXT@", "#9eabc0", "#667085", dark);
     replace("@HEADER_BORDER@", "#2a3547", "#dce2eb", dark);
@@ -1405,6 +1419,12 @@ void MainWindow::apply_theme_colors() {
                 }
                 if (table->item(row, 5) != nullptr) table->item(row, 5)->setForeground(accent);
                 if (table->item(row, 8) != nullptr) table->item(row, 8)->setForeground(accent);
+                if (table->item(row, 1) != nullptr && no_call_keys_.contains(table->item(row, 1)->data(Qt::UserRole).toString())) {
+                    const QColor dimmed(dark_mode_ ? "#566074" : "#a7afbd");
+                    for (int column = 0; column < table->columnCount(); ++column) {
+                        if (auto* item = table->item(row, column)) item->setForeground(dimmed);
+                    }
+                }
             }
         }
     }
@@ -2512,7 +2532,7 @@ void MainWindow::render_external_resources() {
         had_selection = true;
     }
 
-    const auto input = classified_input(current_query_text_, historical_query_text_);
+    const auto input = without_no_calls(classified_input(current_query_text_, historical_query_text_), no_call_keys_);
     const auto& classified = input.variants;
     const auto issue_count = input.issues;
     external_variants_.clear();
@@ -2613,7 +2633,7 @@ std::vector<VariantQuery> MainWindow::checked_phasing_variants() const {
 
 void MainWindow::refresh_phasing_variants() {
     if (phasing_variant_layout_ == nullptr) return;
-    const auto input = classified_input(current_query_text_, historical_query_text_);
+    const auto input = without_no_calls(classified_input(current_query_text_, historical_query_text_), no_call_keys_);
     // Rebuild only when the list changed, so typing elsewhere keeps the cards.
     QStringList keys;
     for (const auto& item : input.variants) keys << VisualizationPanel::variant_key(item.query);
@@ -2698,6 +2718,7 @@ void MainWindow::render_phasing() {
     std::vector<PairRow> pairs;
     for (std::size_t first = 0; first < phase_run_variants_.size(); ++first) {
         for (std::size_t second = first + 1; second < phase_run_variants_.size(); ++second) {
+            if (is_no_call(phase_run_variants_[first]) || is_no_call(phase_run_variants_[second])) continue;
             pairs.push_back({phase_run_variants_[first], phase_run_variants_[second]});
         }
     }
@@ -2786,6 +2807,7 @@ void MainWindow::render_phasing() {
 
     for (const auto source_row : phase_order) {
         const auto& phase = phase_results_[source_row];
+        if (is_no_call(phase.first) || is_no_call(phase.second)) continue;
         const auto& bam_path = phase_result_bam_paths_[static_cast<qsizetype>(source_row)];
         const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
         const int row = phasing_results_->rowCount();
@@ -2842,6 +2864,7 @@ void MainWindow::render_phasing() {
     int local_unresolved = 0;
     for (const auto source_row : local_order) {
         const auto& phase = dev_local_phase_results_[source_row];
+        if (is_no_call(phase.first) || is_no_call(phase.second)) continue;
         const auto& bam_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(source_row)];
         const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
         if (phase.classification == DevLocalPhaseClassification::cis) ++local_cis;
@@ -2914,10 +2937,13 @@ void MainWindow::start_live_results(const std::vector<ClassifiedVariant>& varian
     for (const auto& variant : variants) {
         const auto key = VisualizationPanel::variant_key(variant.query);
         if (live_cards_.contains(key)) continue;
-        auto* card = new VariantCard(variant_card_data(variant.query, variant.origin, live_display_bams_), dark_mode_,
-                                     variant_results_view_);
+        auto data = variant_card_data(variant.query, variant.origin, live_display_bams_);
+        data.no_call = no_call_keys_.contains(key);
+        data.toggle_no_call = [this, query = variant.query](const bool checked) { set_no_call(query, checked); };
+        auto* card = new VariantCard(data, dark_mode_, variant_results_view_);
         cards->addWidget(card);
         live_cards_[key].append(card);
+        no_call_views_.push_back({key, card, nullptr});
     }
     progress_->setRange(0, 0);  // Busy until the worker knows how many jobs there are.
     progress_->setFormat("%v / %m");
@@ -3132,6 +3158,8 @@ void MainWindow::render_variant_cards(QVBoxLayout* layout) {
 
     for (const auto& group : groups) {
         auto card = variant_card_data(group.query, group.origin, bams);
+        card.no_call = no_call_keys_.contains(group.key);
+        card.toggle_no_call = [this, query = group.query](const bool checked) { set_no_call(query, checked); };
         for (qsizetype row = 0; row < bams.size(); ++row) {
             auto& sample = card.samples[static_cast<std::size_t>(row)];
             const auto found = group.by_bam.find(bams[row]);
@@ -3147,7 +3175,9 @@ void MainWindow::render_variant_cards(QVBoxLayout* layout) {
                 sample.note = "No result: " + *failure;
             }
         }
-        layout->addWidget(new VariantCard(card, dark_mode_, variant_results_view_));
+        auto* widget = new VariantCard(card, dark_mode_, variant_results_view_);
+        layout->addWidget(widget);
+        no_call_views_.push_back({group.key, widget, nullptr});
     }
 }
 
@@ -3171,23 +3201,17 @@ void MainWindow::render_results() {
     sample_results_layout_->addWidget(sample_results_view_);
     variant_results_view_->setVisible(results_by_variant_);
     sample_results_view_->setVisible(!results_by_variant_);
-    std::vector<std::size_t> order(last_batch_.results.size());
-    for (std::size_t index = 0; index < order.size(); ++index) order[index] = index;
-    std::sort(order.begin(), order.end(), [this](const std::size_t left, const std::size_t right) {
-        const bool left_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(left)] == current_bam_path_;
-        const bool right_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(right)] == current_bam_path_;
-        if (left_current != right_current) return left_current;
-        const auto left_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(left)]).toCaseFolded();
-        const auto right_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(right)]).toCaseFolded();
-        if (left_bam != right_bam) return left_bam < right_bam;
-        const auto* left_evidence = std::get_if<VariantEvidence>(&last_batch_.results[left]);
-        const auto* right_evidence = std::get_if<VariantEvidence>(&last_batch_.results[right]);
-        if (left_evidence == nullptr || right_evidence == nullptr) return left < right;
-        return display_query(left_evidence->query).toCaseFolded() < display_query(right_evidence->query).toCaseFolded();
-    });
+    // NOCALL marks outlive a run only for variants that are still entered.
+    QSet<QString> entered_keys;
+    for (const auto& result : last_batch_.results) {
+        if (const auto* evidence = std::get_if<VariantEvidence>(&result)) {
+            entered_keys.insert(VisualizationPanel::variant_key(evidence->query));
+        }
+    }
+    no_call_keys_.intersect(entered_keys);
+    no_call_views_.clear();
 
-    std::vector<ComparativeEvidence> narrative_evidence;
-    narrative_evidence.reserve(last_batch_.results.size());
+    const auto order = result_display_order();
     QString active_bam;
     QTableWidget* active_table = nullptr;
     const QStringList result_headers{"Classification", "Variant", "Evidence", "ALT reads", "REF reads", "VAF",
@@ -3196,7 +3220,8 @@ void MainWindow::render_results() {
         "Whether any alternate read or molecule evidence was observed", "Alternate-supporting reads",
         "Reference-supporting reads", "Read variant allele frequency", "Alternate-supporting molecules",
         "Reference-supporting molecules", "Molecule variant allele frequency", "OTHER/N reads",
-        "Ambiguous molecules", "ALT forward / reverse reads", "Copy the identifier, open IGV, or review external resources"};
+        "Ambiguous molecules", "ALT forward / reverse reads",
+        "Copy the identifier, open IGV, review external resources, or suppress the variant with NOCALL"};
     for (const auto source_row : order) {
         const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[source_row]);
         if (evidence == nullptr) continue;
@@ -3240,7 +3265,7 @@ void MainWindow::render_results() {
             active_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             active_table->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             active_table->horizontalHeader()->setSectionResizeMode(result_headers.size() - 1, QHeaderView::Fixed);
-            active_table->horizontalHeader()->resizeSection(result_headers.size() - 1, 350);
+            active_table->horizontalHeader()->resizeSection(result_headers.size() - 1, 520);
             active_table->setMinimumHeight(90);
             active_table->setMaximumHeight(390);
             sample_layout->addWidget(active_table);
@@ -3271,6 +3296,7 @@ void MainWindow::render_results() {
             auto* item = new QTableWidgetItem(values[column]);
             item->setTextAlignment(column >= 2 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
             if (column == 0) item->setData(Qt::UserRole, static_cast<int>(origin));
+            if (column == 1) item->setData(Qt::UserRole, VisualizationPanel::variant_key(evidence->query));
             if (column == 1 || (column >= 2 && column <= 9)) item->setToolTip(diagnostic);
             active_table->setItem(row, column, item);
         }
@@ -3285,10 +3311,19 @@ void MainWindow::render_results() {
         igv_button->setToolTip("Show this variant in the Visualization tab, focused on this BAM");
         auto* external_button = new QPushButton("External resources", action_widget);
         external_button->setToolTip("Select this variant in the External resources tab");
+        auto* no_call_button = new QPushButton("NOCALL", action_widget);
+        no_call_button->setObjectName("NoCallButton");
+        no_call_button->setCheckable(true);
+        no_call_button->setToolTip("Suppress this variant: leave it out of the comparison narrative and the Phasing, "
+                                   "Visualization, and External resources tabs. Click again to restore it.");
         action_layout->addWidget(copy_button);
         action_layout->addWidget(igv_button);
         action_layout->addWidget(external_button);
+        action_layout->addWidget(no_call_button);
         const auto query = evidence->query;
+        no_call_button->setChecked(is_no_call(query));
+        connect(no_call_button, &QPushButton::toggled, this, [this, query](const bool checked) { set_no_call(query, checked); });
+        no_call_views_.push_back({VisualizationPanel::variant_key(query), nullptr, no_call_button});
         connect(copy_button, &QPushButton::clicked, this, [this, query] {
             QApplication::clipboard()->setText(QString::fromStdString(external_variant_identifier(query)));
             status_->setText("Copied structured variant identifier.");
@@ -3299,7 +3334,6 @@ void MainWindow::render_results() {
         connect(external_button, &QPushButton::clicked, this, [this, query] { select_external_variant(query); });
         active_table->setCellWidget(row, result_headers.size() - 1, action_widget);
         active_table->setRowHeight(row, 38);
-        narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam, origin, *evidence});
     }
     // Size each table once, after its rows are in: resizing per inserted row
     // re-measured every row of the content-sized columns each time.
@@ -3313,11 +3347,84 @@ void MainWindow::render_results() {
     QString issue_text;
     for (const auto& error : last_batch_.errors) issue_text += QString::fromStdString(error) + '\n';
     status_->setToolTip(issue_text.trimmed());
+    update_comparison_narrative();
+}
+
+std::vector<std::size_t> MainWindow::result_display_order() const {
+    std::vector<std::size_t> order(last_batch_.results.size());
+    for (std::size_t index = 0; index < order.size(); ++index) order[index] = index;
+    std::sort(order.begin(), order.end(), [this](const std::size_t left, const std::size_t right) {
+        const bool left_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(left)] == current_bam_path_;
+        const bool right_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(right)] == current_bam_path_;
+        if (left_current != right_current) return left_current;
+        const auto left_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(left)]).toCaseFolded();
+        const auto right_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(right)]).toCaseFolded();
+        if (left_bam != right_bam) return left_bam < right_bam;
+        const auto* left_evidence = std::get_if<VariantEvidence>(&last_batch_.results[left]);
+        const auto* right_evidence = std::get_if<VariantEvidence>(&last_batch_.results[right]);
+        if (left_evidence == nullptr || right_evidence == nullptr) return left < right;
+        return display_query(left_evidence->query).toCaseFolded() < display_query(right_evidence->query).toCaseFolded();
+    });
+    return order;
+}
+
+void MainWindow::update_comparison_narrative() {
+    std::vector<ComparativeEvidence> narrative_evidence;
+    narrative_evidence.reserve(last_batch_.results.size());
+    int suppressed = 0;
+    for (const auto source_row : result_display_order()) {
+        const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[source_row]);
+        if (evidence == nullptr) continue;
+        if (is_no_call(evidence->query)) {
+            ++suppressed;
+            continue;
+        }
+        const auto& bam_path = result_bam_paths_[static_cast<qsizetype>(source_row)];
+        const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
+        narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam,
+                                      result_variant_origins_[source_row], *evidence});
+    }
     const auto narrative = QString::fromStdString(comparison_narrative(narrative_evidence)).trimmed();
     summary_text_->setPlainText(narrative.isEmpty()
-        ? "No comparison-specific narrative was generated. Variants listed in both sets are excluded, and historical-only variants require a current BAM."
+        ? QString("No comparison-specific narrative was generated. Variants listed in both sets are excluded, "
+                  "and historical-only variants require a current BAM.")
+            + (suppressed > 0 ? " Variants marked NOCALL are left out." : "")
         : narrative);
     copy_summary_button_->setEnabled(!narrative.isEmpty());
+}
+
+bool MainWindow::is_no_call(const VariantQuery& query) const {
+    return no_call_keys_.contains(VisualizationPanel::variant_key(query));
+}
+
+void MainWindow::set_no_call(const VariantQuery& query, const bool no_call) {
+    const auto key = VisualizationPanel::variant_key(query);
+    if (no_call == no_call_keys_.contains(key)) return;
+    if (no_call) no_call_keys_.insert(key);
+    else no_call_keys_.remove(key);
+    refresh_no_call_views();
+    status_->setText((no_call ? "Marked NOCALL: " : "Restored: ") + display_query(query)
+        + (no_call ? ". It is left out of the narrative, Phasing, Visualization, and External resources."
+                   : ". It is back in the narrative, Phasing, Visualization, and External resources."));
+}
+
+void MainWindow::refresh_no_call_views() {
+    std::erase_if(no_call_views_, [](const NoCallView& view) { return view.card.isNull() && view.button.isNull(); });
+    for (const auto& view : no_call_views_) {
+        const bool no_call = no_call_keys_.contains(view.key);
+        if (view.card) view.card->set_no_call(no_call);
+        if (view.button) {
+            const QSignalBlocker blocker(view.button.data());
+            view.button->setChecked(no_call);
+        }
+    }
+    apply_theme_colors();
+    // A running variant calculation rewrites the narrative when it finishes.
+    if (!(busy() && run_kind_ == RunKind::variants)) update_comparison_narrative();
+    refresh_phasing_variants();
+    render_phasing();
+    render_external_resources();
+    update_viewer_state();
 }
 
 void MainWindow::copy_summary() {
@@ -3392,7 +3499,7 @@ void MainWindow::update_viewer_state() {
 
     QList<ViewerVariantSet> sets;
     ViewerVariantSet entered{"entered", "Entered variants", {}, 0, {}};
-    const auto input = classified_input(current_query_text_, historical_query_text_);
+    const auto input = without_no_calls(classified_input(current_query_text_, historical_query_text_), no_call_keys_);
     entered.issues = static_cast<int>(input.issues);
     for (const auto& item : input.variants) {
         entered.variants.append(make_variant(item.query, item.origin == VariantOrigin::current ? "current"
