@@ -75,9 +75,24 @@ case "${format}" in
 esac
 generator_list="$(IFS=';'; echo "${generators[*]}")"
 
+# HTSlib's htslib.pc records its include and library directories as absolute
+# MSYS paths (includedir=/ucrt64/include), unlike most .pc files, which derive
+# them from a prefix that pkgconf relocates. The native Windows CMake cannot
+# open an MSYS path, so give pkgconf a copy written with Windows paths
+# (D:/msys64/ucrt64/include). MSYS converts PKG_CONFIG_PATH for native tools.
+msys_prefix="${MINGW_PREFIX:-/ucrt64}"
+windows_prefix="$(cygpath -m "${msys_prefix}")"
+pkgconfig_directory="$(cygpath -u "${build_directory}")/pkgconfig"
+mkdir -p "${pkgconfig_directory}"
+sed -E "s#(^|[=[:space:]]|-I|-L)${msys_prefix}(/|[[:space:]]|\$)#\\1${windows_prefix}\\2#g" \
+    "${msys_prefix}/lib/pkgconfig/htslib.pc" > "${pkgconfig_directory}/htslib.pc"
+export PKG_CONFIG_PATH="${pkgconfig_directory}${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+
+# -U makes CMake look HTSlib up again, in case an earlier configure cached it.
 cmake \
     -S "${source_directory}" \
     -B "${build_directory}" \
+    -U "__pkg_config_checked_HTSLIB" \
     -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=OFF \
