@@ -75,6 +75,9 @@ struct VariantCardData {
     std::vector<VariantCardSample> samples;  // Current BAM first.
     std::function<void()> copy_identifier;
     std::function<void()> open_external;
+    // When set, the card has a NOCALL toggle that reports each change here.
+    std::function<void(bool)> toggle_no_call;
+    bool no_call = false;
 };
 
 // One variant with a row per BAM: read and molecule VAFs as numbers and bars.
@@ -86,6 +89,8 @@ public:
     VariantCard(const VariantCardData& data, bool dark, QWidget* parent);
 
     void set_sample(int row, VariantCardSample sample);
+    // Checks the NOCALL toggle without reporting it, and dims the rows.
+    void set_no_call(bool no_call);
     [[nodiscard]] int rows() const noexcept { return static_cast<int>(rows_.size()); }
     [[nodiscard]] const VariantCardSample& sample(int row) const { return rows_[static_cast<std::size_t>(row)].sample; }
     [[nodiscard]] bool waiting(int row) const;
@@ -106,6 +111,8 @@ private:
         QPushButton* igv{};
     };
     std::vector<Row> rows_;
+    QWidget* body_{};
+    QPushButton* no_call_button_{};
 };
 
 }  // namespace bamseek

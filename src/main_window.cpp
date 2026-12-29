@@ -40,6 +40,8 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QTabBar>
 #include <QTimer>
 #include <QUrl>
@@ -61,6 +63,10 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+
+#ifndef BAM_SEEK_VERSION
+#define BAM_SEEK_VERSION "unknown"
+#endif
 
 namespace bamseek {
 namespace {
@@ -276,6 +282,14 @@ ClassifiedInput classified_input(const QPlainTextEdit* current_edit, const QPlai
 }
 
 
+// The classified input without the variants marked NOCALL.
+ClassifiedInput without_no_calls(ClassifiedInput input, const QSet<QString>& no_call_keys) {
+    std::erase_if(input.variants, [&](const ClassifiedVariant& item) {
+        return no_call_keys.contains(VisualizationPanel::variant_key(item.query));
+    });
+    return input;
+}
+
 QString premium_style(const bool dark) {
     QString style = R"QSS(
 QMainWindow, QWidget#AppRoot {
@@ -399,6 +413,9 @@ QPushButton#ThemeButton { padding: 5px 11px; margin: 5px 2px 5px 8px; }
 QPushButton#IgvButton { padding: 5px 10px; color: @IGV_TEXT@; background: @IGV_BG@; border-color: @IGV_BORDER@; }
 QPushButton#IgvButton:hover { background: @IGV_HOVER@; border-color: @IGV_HOVER_BORDER@; }
 QPushButton#ViewToggle { padding: 4px 11px; }
+QTableWidget QPushButton { padding: 5px 10px; }
+QPushButton#NoCallButton { padding: 5px 10px; font-weight: 600; }
+QPushButton#NoCallButton:checked { color: @NOCALL_TEXT@; background: @NOCALL_BG@; border-color: @NOCALL_BORDER@; }
 QProgressBar {
     border: 1px solid @FIELD_BORDER@;
     border-radius: 6px;
@@ -483,6 +500,9 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
     replace("@DISABLED_BG@", "#111722", "#f1f3f6", dark);
     replace("@DISABLED_BORDER@", "#202938", "#e1e5eb", dark);
     replace("@DANGER@", "#f1a5ad", "#c24155", dark);
+    replace("@NOCALL_TEXT@", "#ffe1e4", "#ffffff", dark);
+    replace("@NOCALL_BG@", "#8a2c3c", "#c24155", dark);
+    replace("@NOCALL_BORDER@", "#c2566a", "#a5354a", dark);
     replace("@HEADER@", "#151e2b", "#f2f5f9", dark);
     replace("@HEADER_TEXT@", "#9eabc0", "#667085", dark);
     replace("@HEADER_BORDER@", "#2a3547", "#dce2eb", dark);
@@ -503,7 +523,7 @@ MainWindow::MainWindow() {
     viewer_update_timer_->setSingleShot(true);
     viewer_update_timer_->setInterval(200);
     connect(viewer_update_timer_, &QTimer::timeout, this, [this] { update_viewer_state(); });
-    setWindowTitle("BAM Seek — variant allele frequency");
+    setWindowTitle("BAM Seek");
     setAcceptDrops(true);
     resize(1440, 980);
     setMinimumSize(1080, 760);
@@ -595,6 +615,9 @@ MainWindow::MainWindow() {
     auto* current_header = new QHBoxLayout();
     current_header->addWidget(role_label("Current variants", "CurrentRole", variant_card));
     current_header->addStretch(1);
+    clear_current_button_ = new QPushButton("Clear", variant_card);
+    clear_current_button_->setToolTip("Remove every current variant (Undo restores them)");
+    current_header->addWidget(clear_current_button_);
     variant_layout->addLayout(current_header);
     current_query_text_ = new QPlainTextEdit(variant_card);
     current_query_text_->setPlaceholderText(
@@ -603,6 +626,9 @@ MainWindow::MainWindow() {
     auto* historical_header = new QHBoxLayout();
     historical_header->addWidget(role_label("Historical variants", "HistoricalRole", variant_card));
     historical_header->addStretch(1);
+    clear_historical_button_ = new QPushButton("Clear", variant_card);
+    clear_historical_button_->setToolTip("Remove every historical variant (Undo restores them)");
+    historical_header->addWidget(clear_historical_button_);
     variant_layout->addLayout(historical_header);
     historical_query_text_ = new QPlainTextEdit(variant_card);
     historical_query_text_->setPlaceholderText(
@@ -625,7 +651,7 @@ MainWindow::MainWindow() {
     progress_->setTextVisible(true);
     progress_->setVisible(false);
     stop_button_ = new QPushButton("Stop", analysis_content);
-    stop_button_->setToolTip("Stop calculating. Results already found are kept; unfinished lookups and phasing are dropped.");
+    stop_button_->setToolTip("Stop calculating. Results already found are kept; unfinished lookups are dropped.");
     stop_button_->setVisible(false);
     live_timer_ = new QTimer(this);
     live_timer_->setInterval(150);
@@ -686,40 +712,125 @@ MainWindow::MainWindow() {
     sample_results_layout_->addWidget(muted_label("Run the analysis to review results.", sample_results_container_));
     results_layout->addWidget(sample_results_container_);
 
-    phasing_findings_section_ = new QWidget(results_card);
-    auto* phasing_findings_layout = new QVBoxLayout(phasing_findings_section_);
-    phasing_findings_layout->setContentsMargins(0, 8, 0, 4);
-    phasing_findings_layout->setSpacing(8);
-    phasing_findings_layout->addWidget(section_title("Phasing findings", phasing_findings_section_));
-    phasing_findings_summary_ = muted_label({}, phasing_findings_section_);
-    phasing_findings_layout->addWidget(phasing_findings_summary_);
-    phasing_findings_ = new QTableWidget(phasing_findings_section_);
-    phasing_findings_->setColumnCount(5);
-    phasing_findings_->setHorizontalHeaderLabels({"Finding", "Sample", "Gene", "Variant pair", "Interpretation"});
-    const QStringList finding_header_tips{"Whether the pair was resolved or could not be phased", "Current or historical sample",
-        "Gene containing the evaluated pair", "Variants evaluated together", "Plain-language reason for the finding"};
-    for (int column = 0; column < finding_header_tips.size(); ++column) {
-        phasing_findings_->horizontalHeaderItem(column)->setToolTip(finding_header_tips[column]);
-    }
-    phasing_findings_->setAlternatingRowColors(true);
-    phasing_findings_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    phasing_findings_->setSelectionMode(QAbstractItemView::SingleSelection);
-    phasing_findings_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    phasing_findings_->setShowGrid(false);
-    phasing_findings_->verticalHeader()->setVisible(false);
-    phasing_findings_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    phasing_findings_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
-    phasing_findings_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
-    phasing_findings_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    phasing_findings_->setMinimumHeight(100);
-    phasing_findings_layout->addWidget(phasing_findings_);
-    phasing_findings_section_->setVisible(false);
-    results_layout->addWidget(phasing_findings_section_);
+    auto* summary_panel = new QFrame(results_card);
+    summary_panel->setObjectName("SummaryPanel");
+    auto* summary_layout = new QVBoxLayout(summary_panel);
+    summary_layout->setContentsMargins(10, 6, 10, 8);
+    summary_layout->setSpacing(5);
+    auto* summary_header = new QHBoxLayout();
+    summary_header->addWidget(muted_label("Comparison narrative", summary_panel));
+    summary_header->addStretch(1);
+    copy_summary_button_ = new QPushButton("Copy summary", summary_panel);
+    copy_summary_button_->setEnabled(false);
+    summary_header->addWidget(copy_summary_button_);
+    summary_layout->addLayout(summary_header);
+    summary_text_ = new QPlainTextEdit(summary_panel);
+    summary_text_->setObjectName("SummaryBox");
+    summary_text_->setReadOnly(true);
+    summary_text_->setMinimumHeight(120);
+    summary_text_->setMaximumHeight(190);
+    summary_text_->setPlaceholderText("Run the analysis to generate copy-ready comparison paragraphs.");
+    summary_layout->addWidget(summary_text_);
+    results_layout->addWidget(summary_panel);
+    analysis_layout->addWidget(results_card, 1);
 
-    phasing_title_ = section_title("Molecule-level phasing evidence", results_card);
+    // Phasing tab: pick variants, then phase every pair of them in every BAM.
+    auto* phasing_page = new QScrollArea(tabs_);
+    phasing_page->setWidgetResizable(true);
+    phasing_page->setFrameShape(QFrame::NoFrame);
+    phasing_page->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    auto* phasing_content = new QWidget(phasing_page);
+    phasing_content->setObjectName("AppRoot");
+    phasing_page->setWidget(phasing_content);
+    auto* phasing_page_layout = new QVBoxLayout(phasing_content);
+    phasing_page_layout->setContentsMargins(4, 14, 8, 8);
+    phasing_page_layout->setSpacing(14);
+    auto* phasing_intro = new QFrame(phasing_content);
+    phasing_intro->setObjectName("Card");
+    auto* phasing_intro_layout = new QVBoxLayout(phasing_intro);
+    phasing_intro_layout->setContentsMargins(18, 16, 18, 16);
+    phasing_intro_layout->setSpacing(9);
+    phasing_intro_layout->addWidget(section_title("Phasing", phasing_intro));
+    phasing_intro_layout->addWidget(muted_label(
+        "Check the variants to phase, then click Try phasing. Every pair of checked variants is phased in every prepared BAM "
+        "from molecules that cover both positions. Variants come from the Current and Historical boxes in the VAF workspace; "
+        "support and conflict thresholds are in Settings.",
+        phasing_intro));
+    auto* phasing_selection_row = new QHBoxLayout();
+    phasing_selection_row->setSpacing(8);
+    phasing_selection_label_ = muted_label({}, phasing_intro);
+    phasing_selection_row->addWidget(phasing_selection_label_, 1);
+    phasing_select_same_gene_ = new QPushButton("Check same-gene variants", phasing_intro);
+    phasing_select_same_gene_->setToolTip("Check every variant whose gene has at least one other entered variant");
+    phasing_selection_row->addWidget(phasing_select_same_gene_);
+    phasing_clear_selection_ = new QPushButton("Clear", phasing_intro);
+    phasing_clear_selection_->setToolTip("Uncheck every variant");
+    phasing_selection_row->addWidget(phasing_clear_selection_);
+    phasing_intro_layout->addLayout(phasing_selection_row);
+    phasing_variant_container_ = new QWidget(phasing_intro);
+    phasing_variant_layout_ = new QVBoxLayout(phasing_variant_container_);
+    phasing_variant_layout_->setContentsMargins(0, 0, 0, 0);
+    phasing_variant_layout_->setSpacing(6);
+    phasing_intro_layout->addWidget(phasing_variant_container_);
+    phasing_include_local_ = new QCheckBox("Also try experimental local phasing (slower)", phasing_intro);
+    phasing_include_local_->setToolTip(
+        "Infers phase from nearby rare and common markers when no single molecule covers both variants. Experimental.");
+    phasing_intro_layout->addWidget(phasing_include_local_);
+    auto* phasing_actions = new QHBoxLayout();
+    phasing_actions->setSpacing(12);
+    phasing_run_button_ = new QPushButton("Try phasing", phasing_intro);
+    phasing_run_button_->setObjectName("PrimaryButton");
+    phasing_run_button_->setCursor(Qt::PointingHandCursor);
+    phasing_run_button_->setEnabled(false);
+    phasing_actions->addWidget(phasing_run_button_);
+    phasing_progress_ = new QProgressBar(phasing_intro);
+    phasing_progress_->setFixedWidth(220);
+    phasing_progress_->setTextVisible(true);
+    phasing_progress_->setVisible(false);
+    phasing_actions->addWidget(phasing_progress_);
+    phasing_stop_button_ = new QPushButton("Stop", phasing_intro);
+    phasing_stop_button_->setToolTip("Stop phasing. Pairs already phased are kept.");
+    phasing_stop_button_->setVisible(false);
+    phasing_actions->addWidget(phasing_stop_button_);
+    phasing_status_ = new QLabel(phasing_intro);
+    phasing_status_->setObjectName("MutedLabel");
+    phasing_status_->setWordWrap(true);
+    phasing_actions->addWidget(phasing_status_, 1);
+    phasing_intro_layout->addLayout(phasing_actions);
+    phasing_page_layout->addWidget(phasing_intro);
+
+    auto* phasing_results_card = new QFrame(phasing_content);
+    phasing_results_card->setObjectName("Card");
+    auto* phasing_results_layout = new QVBoxLayout(phasing_results_card);
+    phasing_results_layout->setContentsMargins(14, 12, 14, 14);
+    phasing_results_layout->setSpacing(8);
+    phasing_results_section_ = new QWidget(phasing_results_card);
+    auto* phasing_matrix_layout = new QVBoxLayout(phasing_results_section_);
+    phasing_matrix_layout->setContentsMargins(0, 0, 0, 4);
+    phasing_matrix_layout->setSpacing(8);
+    auto* phasing_results_header = new QHBoxLayout();
+    phasing_results_header->addWidget(section_title("Phase by sample", phasing_results_section_));
+    phasing_results_header->addStretch(1);
+    phasing_matrix_layout->addLayout(phasing_results_header);
+    phasing_summary_ = muted_label({}, phasing_results_section_);
+    phasing_summary_->setWordWrap(true);
+    phasing_matrix_layout->addWidget(phasing_summary_);
+    phasing_matrix_ = new QTableWidget(phasing_results_section_);
+    phasing_matrix_->setAlternatingRowColors(true);
+    phasing_matrix_->setSelectionBehavior(QAbstractItemView::SelectItems);
+    phasing_matrix_->setSelectionMode(QAbstractItemView::SingleSelection);
+    phasing_matrix_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    phasing_matrix_->setShowGrid(false);
+    phasing_matrix_->verticalHeader()->setVisible(false);
+    phasing_matrix_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    phasing_matrix_->setMinimumHeight(80);
+    phasing_matrix_layout->addWidget(phasing_matrix_);
+    phasing_results_section_->setVisible(false);
+    phasing_results_layout->addWidget(phasing_results_section_);
+    phasing_title_ = section_title("Molecule-level phasing evidence", phasing_results_card);
     phasing_title_->setVisible(false);
-    results_layout->addWidget(phasing_title_);
-    phasing_results_ = new QTableWidget(results_card);
+    phasing_results_layout->addWidget(phasing_title_);
+    phasing_results_ = new QTableWidget(phasing_results_card);
     phasing_results_->setColumnCount(11);
     phasing_results_->setHorizontalHeaderLabels({"Sample", "BAM", "Gene", "Variant pair", "Distance", "Phase",
         "Informative", "AB", "Ab", "aB", "ab"});
@@ -742,9 +853,9 @@ MainWindow::MainWindow() {
     phasing_results_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     phasing_results_->setMinimumHeight(100);
     phasing_results_->setVisible(false);
-    results_layout->addWidget(phasing_results_, 1);
+    phasing_results_layout->addWidget(phasing_results_, 1);
 
-    dev_local_phasing_section_ = new QWidget(results_card);
+    dev_local_phasing_section_ = new QWidget(phasing_results_card);
     auto* dev_local_layout = new QVBoxLayout(dev_local_phasing_section_);
     dev_local_layout->setContentsMargins(0, 12, 0, 4);
     dev_local_layout->setSpacing(8);
@@ -781,28 +892,10 @@ MainWindow::MainWindow() {
     dev_local_phasing_results_->setMinimumHeight(100);
     dev_local_layout->addWidget(dev_local_phasing_results_);
     dev_local_phasing_section_->setVisible(false);
-    results_layout->addWidget(dev_local_phasing_section_);
-    auto* summary_panel = new QFrame(results_card);
-    summary_panel->setObjectName("SummaryPanel");
-    auto* summary_layout = new QVBoxLayout(summary_panel);
-    summary_layout->setContentsMargins(10, 6, 10, 8);
-    summary_layout->setSpacing(5);
-    auto* summary_header = new QHBoxLayout();
-    summary_header->addWidget(muted_label("Comparison narrative", summary_panel));
-    summary_header->addStretch(1);
-    copy_summary_button_ = new QPushButton("Copy summary", summary_panel);
-    copy_summary_button_->setEnabled(false);
-    summary_header->addWidget(copy_summary_button_);
-    summary_layout->addLayout(summary_header);
-    summary_text_ = new QPlainTextEdit(summary_panel);
-    summary_text_->setObjectName("SummaryBox");
-    summary_text_->setReadOnly(true);
-    summary_text_->setMinimumHeight(120);
-    summary_text_->setMaximumHeight(190);
-    summary_text_->setPlaceholderText("Run the analysis to generate copy-ready comparison paragraphs.");
-    summary_layout->addWidget(summary_text_);
-    results_layout->addWidget(summary_panel);
-    analysis_layout->addWidget(results_card, 1);
+    phasing_results_layout->addWidget(dev_local_phasing_section_);
+    phasing_empty_label_ = muted_label("Check at least two variants, then click Try phasing.", phasing_results_card);
+    phasing_results_layout->addWidget(phasing_empty_label_);
+    phasing_page_layout->addWidget(phasing_results_card, 1);
 
     auto* disease_panel_page = new QScrollArea(tabs_);
     disease_panel_page->setWidgetResizable(true);
@@ -1039,7 +1132,7 @@ MainWindow::MainWindow() {
     phasing_controls->addStretch(1);
     evidence_settings_layout->addLayout(phasing_controls);
     evidence_settings_layout->addWidget(muted_label(
-        "Phasing is attempted automatically for every pair when a gene has at least two variants. Cis requires ALT/ALT support; trans requires reciprocal ALT/REF and REF/ALT support.",
+        "Used by the Phasing tab, which phases only the variants you check there. Cis requires ALT/ALT support; trans requires reciprocal ALT/REF and REF/ALT support.",
         evidence_settings_card));
     settings_layout->addWidget(evidence_settings_card);
 
@@ -1088,6 +1181,23 @@ MainWindow::MainWindow() {
     receiver_layout->addWidget(broadcast_text_, 1);
     settings_layout->addWidget(receiver_card, 1);
 
+    auto* about_card = new QFrame(settings_content);
+    about_card->setObjectName("Card");
+    auto* about_layout = new QVBoxLayout(about_card);
+    about_layout->setContentsMargins(18, 16, 18, 16);
+    about_layout->setSpacing(6);
+    about_layout->addWidget(section_title("About", about_card));
+    auto* about_text = muted_label(QString("BAM Seek %1 · Quick review tools for BAM files (GRCh37/hg19).\n"
+                                           "Built with Qt %2 and igv-cpp. BAM data is never uploaded.\n\n"
+                                           "Muhammad Shamim · msshamim@pm.me · MIT License.\n"
+                                           "Code was written with the use of AI coding assistants (Claude, OpenAI).")
+                                       .arg(BAM_SEEK_VERSION, QString::fromLatin1(qVersion())),
+                                   about_card);
+    about_text->setWordWrap(true);
+    about_text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    about_layout->addWidget(about_text);
+    settings_layout->addWidget(about_card);
+
     auto* visualization_page = new QWidget(tabs_);
     visualization_page->setObjectName("AppRoot");
     auto* visualization_layout = new QVBoxLayout(visualization_page);
@@ -1098,6 +1208,7 @@ MainWindow::MainWindow() {
 
     tabs_->addTab(analysis_page, "VAF workspace");
     tabs_->addTab(disease_panel_page, "Disease panel");
+    tabs_->addTab(phasing_page, "Phasing");
     visualization_tab_index_ = tabs_->addTab(visualization_page, "Visualization");
     external_tab_index_ = tabs_->addTab(external_page, "External resources");
     settings_tab_index_ = tabs_->addTab(settings_page, "Settings");
@@ -1116,13 +1227,40 @@ MainWindow::MainWindow() {
     connect(disease_panel_run_button_, &QPushButton::clicked, this, [this] { run_disease_panel(); });
     connect(stop_button_, &QPushButton::clicked, this, [this] { stop_run(); });
     connect(disease_panel_stop_button_, &QPushButton::clicked, this, [this] { stop_run(); });
+    connect(phasing_run_button_, &QPushButton::clicked, this, [this] { run_phasing(); });
+    connect(phasing_stop_button_, &QPushButton::clicked, this, [this] { stop_run(); });
+    connect(phasing_clear_selection_, &QPushButton::clicked, this, [this] {
+        for (auto& choice : phasing_choices_) choice.box->setChecked(false);
+    });
+    connect(phasing_select_same_gene_, &QPushButton::clicked, this, [this] {
+        std::map<std::string, int> per_gene;
+        for (const auto& choice : phasing_choices_) {
+            if (!choice.query.gene.empty()) ++per_gene[normalized_gene(choice.query.gene)];
+        }
+        for (auto& choice : phasing_choices_) {
+            if (!choice.query.gene.empty() && per_gene[normalized_gene(choice.query.gene)] >= 2) choice.box->setChecked(true);
+        }
+    });
     connect(copy_summary_button_, &QPushButton::clicked, this, [this] { copy_summary(); });
+    // Clearing through a cursor keeps the edit undoable, unlike QPlainTextEdit::clear().
+    const auto clear_box = [](QPlainTextEdit* box) {
+        QTextCursor cursor(box->document());
+        cursor.select(QTextCursor::Document);
+        cursor.removeSelectedText();
+    };
+    connect(clear_current_button_, &QPushButton::clicked, this, [this, clear_box] { clear_box(current_query_text_); });
+    connect(clear_historical_button_, &QPushButton::clicked, this, [this, clear_box] { clear_box(historical_query_text_); });
+    connect(current_query_text_, &QPlainTextEdit::textChanged, this, [this] { update_clear_variant_buttons(); });
+    connect(historical_query_text_, &QPlainTextEdit::textChanged, this, [this] { update_clear_variant_buttons(); });
+    update_clear_variant_buttons();
     connect(current_query_text_, &QPlainTextEdit::textChanged, this, [this] {
         render_external_resources();
+        refresh_phasing_variants();
         schedule_viewer_update();
     });
     connect(historical_query_text_, &QPlainTextEdit::textChanged, this, [this] {
         render_external_resources();
+        refresh_phasing_variants();
         schedule_viewer_update();
     });
     connect(tabs_, &QTabWidget::currentChanged, this, [this](const int index) {
@@ -1192,6 +1330,7 @@ MainWindow::MainWindow() {
         save_analysis_settings();
     });
     render_external_resources();
+    refresh_phasing_variants();
 
     command_receiver_ = new IgvCommandReceiver(this);
     connect(receiver_enabled_, &QCheckBox::toggled, this, [this](const bool enabled) { set_receiver_enabled(enabled); });
@@ -1280,6 +1419,12 @@ void MainWindow::apply_theme_colors() {
                 }
                 if (table->item(row, 5) != nullptr) table->item(row, 5)->setForeground(accent);
                 if (table->item(row, 8) != nullptr) table->item(row, 8)->setForeground(accent);
+                if (table->item(row, 1) != nullptr && no_call_keys_.contains(table->item(row, 1)->data(Qt::UserRole).toString())) {
+                    const QColor dimmed(dark_mode_ ? "#566074" : "#a7afbd");
+                    for (int column = 0; column < table->columnCount(); ++column) {
+                        if (auto* item = table->item(row, column)) item->setForeground(dimmed);
+                    }
+                }
             }
         }
     }
@@ -1295,18 +1440,20 @@ void MainWindow::apply_theme_colors() {
             if (phasing_results_->item(row, 5) != nullptr) phasing_results_->item(row, 5)->setForeground(accent);
         }
     }
-    if (phasing_findings_ != nullptr) {
+    if (phasing_matrix_ != nullptr) {
         const QColor cis_color(dark_mode_ ? "#88e1d4" : "#087568");
         const QColor trans_color(dark_mode_ ? "#c9c2ff" : "#563fd1");
         const QColor unresolved_color(dark_mode_ ? "#ffd18a" : "#9a5b05");
         const QColor unphaseable_color(dark_mode_ ? "#f1a5ad" : "#c24155");
-        for (int row = 0; row < phasing_findings_->rowCount(); ++row) {
-            auto* item = phasing_findings_->item(row, 0);
-            if (item == nullptr) continue;
-            const auto classification = static_cast<PhaseClassification>(item->data(Qt::UserRole).toInt());
-            item->setForeground(classification == PhaseClassification::cis ? cis_color
-                : classification == PhaseClassification::trans ? trans_color
-                : classification == PhaseClassification::indeterminate ? unresolved_color : unphaseable_color);
+        for (int row = 0; row < phasing_matrix_->rowCount(); ++row) {
+            for (int column = 0; column < phasing_matrix_->columnCount(); ++column) {
+                auto* item = phasing_matrix_->item(row, column);
+                if (item == nullptr || !item->data(Qt::UserRole).isValid()) continue;
+                const auto classification = static_cast<PhaseClassification>(item->data(Qt::UserRole).toInt());
+                item->setForeground(classification == PhaseClassification::cis ? cis_color
+                    : classification == PhaseClassification::trans ? trans_color
+                    : classification == PhaseClassification::indeterminate ? unresolved_color : unphaseable_color);
+            }
         }
     }
     if (dev_local_phasing_results_ != nullptr) {
@@ -1638,6 +1785,7 @@ void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
     if (has_results) {
         render_results();
         render_disease_panel();
+        render_phasing();
     }
     status_->setText(current_bam_path_.isEmpty()
         ? QString("No current BAM selected; all BAMs are historical.%1").arg(has_results ? " Existing evidence reused." : "")
@@ -1678,14 +1826,9 @@ void MainWindow::clear_results() {
     disease_panel_run_bams_.clear();
     disease_panel_failures_.clear();
     if (disease_panel_layout_ != nullptr) render_disease_panel();
-    phasing_results_->setRowCount(0);
-    phasing_findings_->setRowCount(0);
-    phasing_findings_summary_->clear();
-    phasing_findings_section_->setVisible(false);
-    phasing_title_->setVisible(false);
-    phasing_results_->setVisible(false);
-    dev_local_phasing_results_->setRowCount(0);
-    dev_local_phasing_section_->setVisible(false);
+    phase_run_variants_.clear();
+    phase_run_bams_.clear();
+    render_phasing();
     summary_text_->clear();
     copy_summary_button_->setEnabled(false);
     schedule_viewer_update();
@@ -1713,13 +1856,24 @@ void MainWindow::run_queries() { start_run(RunKind::variants); }
 
 void MainWindow::run_disease_panel() { start_run(RunKind::disease_panel); }
 
+void MainWindow::run_phasing() { start_run(RunKind::phasing); }
+
+void MainWindow::update_clear_variant_buttons() {
+    // Off while a run has the boxes locked, and when there is nothing to clear.
+    clear_current_button_->setEnabled(current_query_text_->isEnabled() && !current_query_text_->document()->isEmpty());
+    clear_historical_button_->setEnabled(historical_query_text_->isEnabled() && !historical_query_text_->document()->isEmpty());
+}
+
 void MainWindow::set_run_controls_enabled(const bool enabled) {
     run_button_->setEnabled(enabled);
     disease_panel_run_button_->setEnabled(enabled);
+    update_phasing_selection();  // Enables Try phasing only when idle with two variants checked.
+    if (!enabled) phasing_run_button_->setEnabled(false);  // The run has not started yet, so busy() is still false.
     load_bams_button_->setEnabled(enabled);
     loaded_bams_->setEnabled(enabled);
     current_query_text_->setEnabled(enabled);
     historical_query_text_->setEnabled(enabled);
+    update_clear_variant_buttons();
     if (!enabled) {
         remove_bams_button_->setEnabled(false);
         clear_bams_button_->setEnabled(false);
@@ -1730,17 +1884,18 @@ void MainWindow::stop_run() {
     if (!live_run_ || !watcher_.isRunning() || live_run_->cancelled.exchange(true)) return;
     // Queued jobs are dropped and dev-local phasing aborts at its next check;
     // lookups already reading a BAM finish first, so this takes a moment.
-    for (auto* button : {stop_button_, disease_panel_stop_button_}) {
+    for (auto* button : {stop_button_, disease_panel_stop_button_, phasing_stop_button_}) {
         button->setEnabled(false);
         button->setText("Stopping…");
     }
-    (run_kind_ == RunKind::disease_panel ? disease_panel_status_ : status_)
+    (run_kind_ == RunKind::disease_panel ? disease_panel_status_ : run_kind_ == RunKind::phasing ? phasing_status_ : status_)
         ->setText("Stopping, keeping finished results…");
 }
 
 void MainWindow::start_run(const RunKind kind) {
     if (busy()) return;
     const bool panel_run = kind == RunKind::disease_panel;
+    const bool phasing_run = kind == RunKind::phasing;
     if (loaded_engines_.empty()) {
         QMessageBox::warning(this, "No prepared BAMs", "Add at least one BAM to the BAM panel first.");
         return;
@@ -1762,10 +1917,11 @@ void MainWindow::start_run(const RunKind kind) {
         return;
     }
     save_analysis_settings();
-    // A disease-panel run looks up only the panel hotspots; a variant run only
-    // the entered variants (and their phasing).
-    auto current_parsed = panel_run ? ParsedQueries{} : parse_queries(current_query_text_->toPlainText().toStdString());
-    auto historical_parsed = panel_run ? ParsedQueries{} : parse_queries(historical_query_text_->toPlainText().toStdString());
+    // A disease-panel run looks up only the panel hotspots, a variant run only
+    // the entered variants, and a phasing run only the pairs checked for it.
+    const bool variant_run = kind == RunKind::variants;
+    auto current_parsed = variant_run ? parse_queries(current_query_text_->toPlainText().toStdString()) : ParsedQueries{};
+    auto historical_parsed = variant_run ? parse_queries(historical_query_text_->toPlainText().toStdString()) : ParsedQueries{};
     std::vector<VariantQuery> current_variants;
     std::vector<VariantQuery> historical_variants;
     std::vector<std::string> errors;
@@ -1780,7 +1936,7 @@ void MainWindow::start_run(const RunKind kind) {
     collect(current_parsed, current_variants, "Current variants");
     collect(historical_parsed, historical_variants, "Historical variants");
     auto classified = classify_variants(current_variants, historical_variants);
-    if (!panel_run && classified.empty()) {
+    if (variant_run && classified.empty()) {
         QStringList problems;
         for (const auto& error : errors) {
             if (problems.size() == 5) break;
@@ -1793,40 +1949,35 @@ void MainWindow::start_run(const RunKind kind) {
         return;
     }
     const auto panel_variants = panel_run ? unique_disease_panel_variants() : std::vector<VariantQuery>{};
-    std::map<std::string, std::vector<VariantQuery>> variants_by_gene;
-    for (const auto& item : classified) {
-        if (!item.query.gene.empty()) variants_by_gene[normalized_gene(item.query.gene)].push_back(item.query);
-    }
+    // Phasing runs only from the Phasing tab: every pair of the checked variants.
+    std::vector<VariantQuery> phase_variants;
     std::vector<std::pair<VariantQuery, VariantQuery>> phasing_pairs;
-    constexpr std::size_t maximum_phasing_pairs = 10000;
-    bool phase_pair_limit_reached = false;
-    for (auto& [gene, variants] : variants_by_gene) {
-        (void)gene;
-        std::sort(variants.begin(), variants.end(), [](const auto& left, const auto& right) {
-            return std::tie(left.contig, left.position, left.reference, left.alternate)
-                < std::tie(right.contig, right.position, right.reference, right.alternate);
-        });
-        for (std::size_t first = 0; first < variants.size(); ++first) {
-            for (std::size_t second = first + 1; second < variants.size(); ++second) {
-                if (same_genomic_allele(variants[first], variants[second])) continue;
+    std::vector<std::vector<VariantQuery>> dev_local_phasing_groups;
+    if (phasing_run) {
+        phase_variants = checked_phasing_variants();
+        if (phase_variants.size() < 2) {
+            QMessageBox::information(this, "Check two variants", "Check at least two variants to phase.");
+            return;
+        }
+        constexpr std::size_t maximum_phasing_pairs = 10000;
+        for (std::size_t first = 0; first < phase_variants.size() && phasing_pairs.size() < maximum_phasing_pairs; ++first) {
+            for (std::size_t second = first + 1; second < phase_variants.size(); ++second) {
                 if (phasing_pairs.size() == maximum_phasing_pairs) {
-                    phase_pair_limit_reached = true;
+                    errors.push_back("[Phasing] Pairwise phasing is limited to 10,000 variant pairs per run.");
                     break;
                 }
-                phasing_pairs.emplace_back(variants[first], variants[second]);
+                phasing_pairs.emplace_back(phase_variants[first], phase_variants[second]);
             }
-            if (phase_pair_limit_reached) break;
         }
-        if (phase_pair_limit_reached) break;
-    }
-    if (phase_pair_limit_reached) {
-        errors.push_back("[Phasing] Pairwise phasing is limited to 10,000 variant pairs per run.");
-    }
-    std::vector<std::vector<VariantQuery>> dev_local_phasing_groups;
-    dev_local_phasing_groups.reserve(variants_by_gene.size());
-    for (const auto& [gene, variants] : variants_by_gene) {
-        (void)gene;
-        if (variants.size() >= 2) dev_local_phasing_groups.push_back(variants);
+        if (phasing_include_local_->isChecked()) {
+            // Local phasing walks markers along one contig, so it gets one group per contig.
+            std::map<std::string, std::vector<VariantQuery>> by_contig;
+            for (const auto& query : phase_variants) by_contig[normalized_gene(query.contig)].push_back(query);
+            for (auto& [contig, variants] : by_contig) {
+                (void)contig;
+                if (variants.size() >= 2) dev_local_phasing_groups.push_back(std::move(variants));
+            }
+        }
     }
     last_filters_ = filters();
     const auto bams = loaded_bam_paths_;
@@ -1837,9 +1988,15 @@ void MainWindow::start_run(const RunKind kind) {
     if (panel_run) {
         disease_panel_status_->setText(QString("Checking %1 disease-panel hotspot(s) across %2 prepared BAM(s)…")
             .arg(panel_variants.size()).arg(bams.size()));
+    } else if (phasing_run) {
+        phasing_status_->setText(QString("Phasing %1 variant pair(s)%2 across %3 prepared BAM(s)…")
+            .arg(phasing_pairs.size())
+            .arg(dev_local_phasing_groups.empty() ? QString()
+                : QString(" and %1 local phasing group(s)").arg(dev_local_phasing_groups.size()))
+            .arg(bams.size()));
     } else {
-        status_->setText(QString("Calculating %1 entered variant(s), %2 direct phase pair(s), and %3 dev-local gene group(s) across %4 prepared BAM(s)…")
-            .arg(classified.size()).arg(phasing_pairs.size()).arg(dev_local_phasing_groups.size()).arg(bams.size()));
+        status_->setText(QString("Calculating %1 entered variant(s) across %2 prepared BAM(s)…")
+            .arg(classified.size()).arg(bams.size()));
     }
     // For current-only variants the current BAM is checked first, and the
     // historical BAMs are looked up only if it has enough ALT molecules.
@@ -1854,9 +2011,10 @@ void MainWindow::start_run(const RunKind kind) {
     }
     live_run_ = std::make_shared<LiveRun>();
     if (panel_run) start_live_disease_panel(bams);
+    else if (phasing_run) start_live_phasing();
     else start_live_results(classified, bams);
     watcher_.setFuture(QtConcurrent::run([classified = std::move(classified), errors = std::move(errors),
-                                          panel_variants,
+                                          panel_variants, phase_variants = std::move(phase_variants),
                                           phasing_pairs = std::move(phasing_pairs),
                                           dev_local_phasing_groups = std::move(dev_local_phasing_groups),
                                           filter_values = last_filters_, bams, engines,
@@ -1865,6 +2023,7 @@ void MainWindow::start_run(const RunKind kind) {
         MultiBamBatch combined;
         combined.batch.errors = errors;
         combined.bams = bams;
+        combined.phase_variants = phase_variants;
         // Each (BAM, variant) evaluation, phase pair and dev-local gene group is
         // an independent job. Jobs run in parallel and write only to their own
         // slot; results are then assembled in the original order, so the output
@@ -2234,8 +2393,10 @@ void MainWindow::show_results() {
     live_cards_.clear();
     progress_->setVisible(false);
     disease_panel_progress_->setVisible(false);
+    phasing_progress_->setVisible(false);
     stop_button_->setVisible(false);
     disease_panel_stop_button_->setVisible(false);
+    phasing_stop_button_->setVisible(false);
     const auto stopped_text = combined.stopped
         ? QString(" · stopped early, %1 calculation(s) not run").arg(combined.stopped_calculations) : QString();
     for (auto& [bam, entries] : combined.cache_updates) {
@@ -2244,7 +2405,30 @@ void MainWindow::show_results() {
     }
     set_run_controls_enabled(true);
     refresh_loaded_bams();
-    if (run_kind_ == RunKind::disease_panel) {
+    if (run_kind_ == RunKind::phasing) {
+        // Only the phasing results change; VAF and panel results stay.
+        phase_results_ = std::move(combined.phase_results);
+        phase_result_bam_paths_ = std::move(combined.phase_result_bams);
+        dev_local_phase_results_ = std::move(combined.dev_local_phase_results);
+        dev_local_phase_result_bam_paths_ = std::move(combined.dev_local_phase_result_bams);
+        phase_run_variants_ = std::move(combined.phase_variants);
+        phase_run_bams_ = combined.bams;
+        render_phasing();
+        int cis = 0;
+        int trans = 0;
+        for (const auto& phase : phase_results_) {
+            cis += phase.classification == PhaseClassification::cis ? 1 : 0;
+            trans += phase.classification == PhaseClassification::trans ? 1 : 0;
+        }
+        phasing_status_->setText(QString("%1 pair result(s) ready · %2 cis · %3 trans · %4 not resolved or not phaseable · %5 issue(s)")
+            .arg(phase_results_.size()).arg(cis).arg(trans).arg(phase_results_.size() - static_cast<std::size_t>(cis + trans))
+            .arg(combined.batch.errors.size()) + stopped_text);
+        phasing_status_->setToolTip(combined.batch.errors.empty() ? QString() : [&] {
+            QStringList lines;
+            for (const auto& error : combined.batch.errors) lines << QString::fromStdString(error);
+            return lines.join('\n');
+        }());
+    } else if (run_kind_ == RunKind::disease_panel) {
         // Only the panel results change; the entered-variant results stay.
         disease_panel_results_ = std::move(combined.disease_panel_results);
         disease_panel_result_bam_paths_ = std::move(combined.disease_panel_result_bams);
@@ -2269,16 +2453,10 @@ void MainWindow::show_results() {
         last_batch_ = std::move(combined.batch);
         result_bam_paths_ = std::move(combined.result_bams);
         result_variant_origins_ = std::move(combined.result_variant_origins);
-        phase_results_ = std::move(combined.phase_results);
-        phase_result_bam_paths_ = std::move(combined.phase_result_bams);
-        dev_local_phase_results_ = std::move(combined.dev_local_phase_results);
-        dev_local_phase_result_bam_paths_ = std::move(combined.dev_local_phase_result_bams);
         render_results();
         update_viewer_state();
-        status_->setText(QString("%1 entered VAF, %2 direct phase, and %3 dev-local phase result(s) ready · %4 reused · %5 calculated · %6 issue(s)")
-            .arg(last_batch_.results.size()).arg(phase_results_.size())
-            .arg(dev_local_phase_results_.size()).arg(combined.cache_hits)
-            .arg(combined.calculations + combined.phase_calculations + combined.dev_local_phase_calculations)
+        status_->setText(QString("%1 VAF result(s) ready · %2 reused · %3 calculated · %4 issue(s)")
+            .arg(last_batch_.results.size()).arg(combined.cache_hits).arg(combined.calculations)
             .arg(last_batch_.errors.size())
             + (combined.skipped > 0 ? QString(" · %1 historical lookup(s) skipped").arg(combined.skipped) : QString())
             + stopped_text);
@@ -2354,7 +2532,7 @@ void MainWindow::render_external_resources() {
         had_selection = true;
     }
 
-    const auto input = classified_input(current_query_text_, historical_query_text_);
+    const auto input = without_no_calls(classified_input(current_query_text_, historical_query_text_), no_call_keys_);
     const auto& classified = input.variants;
     const auto issue_count = input.issues;
     external_variants_.clear();
@@ -2437,6 +2615,296 @@ void MainWindow::select_external_variant(const VariantQuery& query) {
     tabs_->setCurrentIndex(external_tab_index_);
 }
 
+std::vector<VariantQuery> MainWindow::checked_phasing_variants() const {
+    std::vector<VariantQuery> chosen;
+    for (const auto& choice : phasing_choices_) {
+        if (!choice.box->isChecked()) continue;
+        const bool duplicate = std::any_of(chosen.begin(), chosen.end(), [&](const VariantQuery& existing) {
+            return same_genomic_allele(existing, choice.query);
+        });
+        if (!duplicate) chosen.push_back(choice.query);
+    }
+    std::sort(chosen.begin(), chosen.end(), [](const VariantQuery& left, const VariantQuery& right) {
+        return std::tie(left.contig, left.position, left.reference, left.alternate)
+            < std::tie(right.contig, right.position, right.reference, right.alternate);
+    });
+    return chosen;
+}
+
+void MainWindow::refresh_phasing_variants() {
+    if (phasing_variant_layout_ == nullptr) return;
+    const auto input = without_no_calls(classified_input(current_query_text_, historical_query_text_), no_call_keys_);
+    // Rebuild only when the list changed, so typing elsewhere keeps the cards.
+    QStringList keys;
+    for (const auto& item : input.variants) keys << VisualizationPanel::variant_key(item.query);
+    QStringList existing;
+    for (const auto& choice : phasing_choices_) existing << choice.key;
+    if (keys == existing && !phasing_choices_.empty()) {
+        update_phasing_selection();
+        return;
+    }
+    while (phasing_variant_layout_->count() > 0) {
+        auto* item = phasing_variant_layout_->takeAt(0);
+        delete item->widget();
+        delete item;
+    }
+    phasing_choices_.clear();
+    if (input.variants.empty()) {
+        phasing_variant_layout_->addWidget(muted_label(
+            "Enter variants under Current or Historical variants in the VAF workspace to phase them here.",
+            phasing_variant_container_));
+    }
+    for (const auto& item : input.variants) {
+        const auto key = VisualizationPanel::variant_key(item.query);
+        if (std::any_of(phasing_choices_.begin(), phasing_choices_.end(), [&](const auto& c) { return c.key == key; })) continue;
+        const auto data = variant_card_data(item.query, item.origin, {});
+        auto* card = new QFrame(phasing_variant_container_);
+        card->setObjectName("SampleCard");
+        auto* layout = new QHBoxLayout(card);
+        layout->setContentsMargins(12, 8, 12, 8);
+        layout->setSpacing(10);
+        auto* box = new QCheckBox(data.title, card);
+        box->setObjectName("PhasingChoice");
+        box->setChecked(phasing_checked_keys_.contains(key));
+        layout->addWidget(box);
+        auto* coordinates = muted_label(data.coordinates.isEmpty() ? QString() : data.coordinates, card);
+        coordinates->setWordWrap(false);
+        if (!data.coordinates_tooltip.isEmpty()) coordinates->setToolTip(data.coordinates_tooltip);
+        layout->addWidget(coordinates);
+        if (!data.variant_type.isEmpty()) layout->addWidget(role_label(data.variant_type, "Pill", card));
+        layout->addWidget(role_label(item.origin == VariantOrigin::current ? "Current only"
+                                         : item.origin == VariantOrigin::historical ? "Historical only" : "Both",
+                                     item.origin == VariantOrigin::current ? "CategoryCurrent"
+                                         : item.origin == VariantOrigin::historical ? "CategoryHistorical" : "CategoryBoth",
+                                     card));
+        layout->addStretch(1);
+        connect(box, &QCheckBox::toggled, this, [this, key](const bool checked) {
+            phasing_checked_keys_.removeAll(key);
+            if (checked) phasing_checked_keys_.append(key);
+            update_phasing_selection();
+        });
+        phasing_variant_layout_->addWidget(card);
+        phasing_choices_.push_back({item.query, item.origin, key, box});
+    }
+    update_phasing_selection();
+}
+
+void MainWindow::update_phasing_selection() {
+    if (phasing_selection_label_ == nullptr) return;
+    const auto checked = checked_phasing_variants().size();
+    const auto pairs = checked < 2 ? 0 : checked * (checked - 1) / 2;
+    phasing_selection_label_->setText(phasing_choices_.empty() ? QString("No variants entered.")
+        : checked < 2 ? QString("%1 of %2 variant(s) checked. Check at least two to phase.").arg(checked).arg(phasing_choices_.size())
+        : QString("%1 of %2 variant(s) checked · %3 pair(s) to phase in each BAM.")
+            .arg(checked).arg(phasing_choices_.size()).arg(pairs));
+    phasing_run_button_->setEnabled(!busy() && checked >= 2);
+    phasing_clear_selection_->setEnabled(checked > 0);
+    phasing_select_same_gene_->setEnabled(!phasing_choices_.empty());
+}
+
+void MainWindow::render_phasing() {
+    if (phasing_matrix_ == nullptr) return;
+    phasing_results_->setRowCount(0);
+    phasing_matrix_->clear();
+    phasing_matrix_->setRowCount(0);
+    phasing_matrix_->setColumnCount(0);
+    const bool has_phasing = !phase_results_.empty();
+    const bool has_local = !dev_local_phase_results_.empty();
+    phasing_empty_label_->setVisible(!has_phasing && !has_local);
+
+    // The grid: one row per checked pair, one column per BAM (current first).
+    const auto bams = display_bam_order(phase_run_bams_);
+    struct PairRow { VariantQuery first; VariantQuery second; };
+    std::vector<PairRow> pairs;
+    for (std::size_t first = 0; first < phase_run_variants_.size(); ++first) {
+        for (std::size_t second = first + 1; second < phase_run_variants_.size(); ++second) {
+            if (is_no_call(phase_run_variants_[first]) || is_no_call(phase_run_variants_[second])) continue;
+            pairs.push_back({phase_run_variants_[first], phase_run_variants_[second]});
+        }
+    }
+    const auto find_phase = [&](const PairRow& pair, const QString& bam) -> const PhaseEvidence* {
+        for (std::size_t index = 0; index < phase_results_.size(); ++index) {
+            if (phase_result_bam_paths_[static_cast<qsizetype>(index)] != bam) continue;
+            const auto& phase = phase_results_[index];
+            if ((same_genomic_allele(phase.first, pair.first) && same_genomic_allele(phase.second, pair.second))
+                || (same_genomic_allele(phase.first, pair.second) && same_genomic_allele(phase.second, pair.first))) {
+                return &phase;
+            }
+        }
+        return nullptr;
+    };
+    QStringList headers{"Variant pair"};
+    for (const auto& bam : bams) {
+        const bool current = !current_bam_path_.isEmpty() && bam == current_bam_path_;
+        headers << (current ? "Current · " : "Historical · ") + compact_resource_label(bam, phasing_matrix_->font());
+    }
+    phasing_matrix_->setColumnCount(static_cast<int>(headers.size()));
+    phasing_matrix_->setHorizontalHeaderLabels(headers);
+    for (int column = 1; column < headers.size(); ++column) {
+        phasing_matrix_->horizontalHeaderItem(column)->setToolTip(sanitized_resource_uri(bams[column - 1]));
+    }
+    int cis = 0;
+    int trans = 0;
+    int unresolved = 0;
+    int unphaseable = 0;
+    for (const auto& pair : pairs) {
+        const int row = phasing_matrix_->rowCount();
+        phasing_matrix_->insertRow(row);
+        auto* name = new QTableWidgetItem(display_query(pair.first) + "  ↔  " + display_query(pair.second));
+        name->setTextAlignment(Qt::AlignVCenter | Qt::AlignLeft);
+        phasing_matrix_->setItem(row, 0, name);
+        for (qsizetype column = 0; column < bams.size(); ++column) {
+            const auto* phase = find_phase(pair, bams[column]);
+            QTableWidgetItem* cell = nullptr;
+            if (phase == nullptr) {
+                cell = new QTableWidgetItem("—");
+                cell->setToolTip("No result: the run was stopped, or this BAM was not phased.");
+            } else {
+                switch (phase->classification) {
+                    case PhaseClassification::cis: ++cis; break;
+                    case PhaseClassification::trans: ++trans; break;
+                    case PhaseClassification::indeterminate: ++unresolved; break;
+                    case PhaseClassification::too_far_apart: ++unphaseable; break;
+                }
+                const auto& counts = phase->counts;
+                cell = new QTableWidgetItem(phase_finding_name(phase->classification));
+                cell->setData(Qt::UserRole, static_cast<int>(phase->classification));
+                cell->setToolTip(phase_interpretation(*phase)
+                    + QString("\n%1 informative molecule(s): ALT/ALT %2 · ALT/REF %3 · REF/ALT %4 · REF/REF %5")
+                        .arg(counts.informative_molecules()).arg(counts.alternate_alternate).arg(counts.alternate_reference)
+                        .arg(counts.reference_alternate).arg(counts.reference_reference));
+            }
+            cell->setTextAlignment(Qt::AlignCenter);
+            phasing_matrix_->setItem(row, static_cast<int>(column) + 1, cell);
+        }
+        phasing_matrix_->setRowHeight(row, 36);
+    }
+    phasing_matrix_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    phasing_matrix_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    phasing_matrix_->setFixedHeight(std::min(420, 42 + phasing_matrix_->rowCount() * 36));
+    phasing_summary_->setText(QString(
+        "%1 pair(s) in %2 BAM(s): %3 phased in cis, %4 phased in trans, %5 not resolved, and %6 not directly phaseable "
+        "(no molecule covers both positions). Hover a cell for molecule counts.")
+        .arg(pairs.size()).arg(bams.size()).arg(cis).arg(trans).arg(unresolved).arg(unphaseable));
+    phasing_results_section_->setVisible(has_phasing);
+
+    std::vector<std::size_t> phase_order(phase_results_.size());
+    for (std::size_t index = 0; index < phase_order.size(); ++index) phase_order[index] = index;
+    std::sort(phase_order.begin(), phase_order.end(), [this](const std::size_t left, const std::size_t right) {
+        const auto& left_path = phase_result_bam_paths_[static_cast<qsizetype>(left)];
+        const auto& right_path = phase_result_bam_paths_[static_cast<qsizetype>(right)];
+        const bool left_current = !current_bam_path_.isEmpty() && left_path == current_bam_path_;
+        const bool right_current = !current_bam_path_.isEmpty() && right_path == current_bam_path_;
+        if (left_current != right_current) return left_current;
+        const auto left_bam = resource_label(left_path).toCaseFolded();
+        const auto right_bam = resource_label(right_path).toCaseFolded();
+        if (left_bam != right_bam) return left_bam < right_bam;
+        const auto& left_phase = phase_results_[left];
+        const auto& right_phase = phase_results_[right];
+        return std::tie(left_phase.gene, left_phase.first.position, left_phase.second.position)
+            < std::tie(right_phase.gene, right_phase.first.position, right_phase.second.position);
+    });
+
+    for (const auto source_row : phase_order) {
+        const auto& phase = phase_results_[source_row];
+        if (is_no_call(phase.first) || is_no_call(phase.second)) continue;
+        const auto& bam_path = phase_result_bam_paths_[static_cast<qsizetype>(source_row)];
+        const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
+        const int row = phasing_results_->rowCount();
+        phasing_results_->insertRow(row);
+        const auto distance = phase.genomic_distance < 0
+            ? QString("N/A") : QString::number(phase.genomic_distance) + " bp";
+        const auto pair = display_query(phase.first) + "  ↔  " + display_query(phase.second);
+        const QList<QString> values{current_bam ? "Current" : "Historical",
+            compact_resource_label(bam_path, phasing_results_->font()), QString::fromStdString(phase.gene), pair,
+            distance, display_phase_name(phase.classification), QString::number(phase.counts.informative_molecules()),
+            QString::number(phase.counts.alternate_alternate), QString::number(phase.counts.alternate_reference),
+            QString::number(phase.counts.reference_alternate), QString::number(phase.counts.reference_reference)};
+        const auto diagnostic = QString("%1\nDirect physical linkage: %2\nMolecule grouping: %3\n"
+                                        "Discordant: %4 (%5%)\nNon-informative molecules: %6\nReads missing selected tag: %7")
+            .arg(QString::fromStdString(phase.reason))
+            .arg(phase.direct_phasing_possible ? "yes" : "no")
+            .arg(QString::fromStdString(phase.molecule_tag_used))
+            .arg(phase.discordant_molecules)
+            .arg(phase.discordant_fraction * 100.0, 0, 'f', 1)
+            .arg(phase.counts.noninformative_molecules)
+            .arg(phase.reads_missing_molecule_tag);
+        for (int column = 0; column < values.size(); ++column) {
+            auto* item = new QTableWidgetItem(values[column]);
+            item->setTextAlignment(column >= 4 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
+            if (column == 0) item->setData(Qt::UserRole, current_bam);
+            if (column == 1) item->setToolTip(sanitized_resource_uri(bam_path));
+            if (column >= 3) item->setToolTip(diagnostic);
+            phasing_results_->setItem(row, column, item);
+        }
+    }
+    phasing_results_->setFixedHeight(std::min(420, 42 + phasing_results_->rowCount() * 32));
+    phasing_title_->setVisible(has_phasing);
+    phasing_results_->setVisible(has_phasing);
+
+    dev_local_phasing_results_->setRowCount(0);
+    std::vector<std::size_t> local_order(dev_local_phase_results_.size());
+    for (std::size_t index = 0; index < local_order.size(); ++index) local_order[index] = index;
+    std::sort(local_order.begin(), local_order.end(), [this](const std::size_t left, const std::size_t right) {
+        const auto& left_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(left)];
+        const auto& right_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(right)];
+        const bool left_current = !current_bam_path_.isEmpty() && left_path == current_bam_path_;
+        const bool right_current = !current_bam_path_.isEmpty() && right_path == current_bam_path_;
+        if (left_current != right_current) return left_current;
+        const auto left_bam = resource_label(left_path).toCaseFolded();
+        const auto right_bam = resource_label(right_path).toCaseFolded();
+        if (left_bam != right_bam) return left_bam < right_bam;
+        const auto& left_phase = dev_local_phase_results_[left];
+        const auto& right_phase = dev_local_phase_results_[right];
+        return std::tie(left_phase.gene, left_phase.first.position, left_phase.second.position)
+            < std::tie(right_phase.gene, right_phase.first.position, right_phase.second.position);
+    });
+    int local_cis = 0;
+    int local_trans = 0;
+    int local_unresolved = 0;
+    for (const auto source_row : local_order) {
+        const auto& phase = dev_local_phase_results_[source_row];
+        if (is_no_call(phase.first) || is_no_call(phase.second)) continue;
+        const auto& bam_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(source_row)];
+        const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
+        if (phase.classification == DevLocalPhaseClassification::cis) ++local_cis;
+        else if (phase.classification == DevLocalPhaseClassification::trans) ++local_trans;
+        else ++local_unresolved;
+        const int row = dev_local_phasing_results_->rowCount();
+        dev_local_phasing_results_->insertRow(row);
+        const auto pair = display_query(phase.first) + "  ↔  " + display_query(phase.second);
+        const QList<QString> values{current_bam ? "Current" : "Historical",
+            compact_resource_label(bam_path, dev_local_phasing_results_->font()),
+            phase.gene.empty() ? "Unannotated" : QString::fromStdString(phase.gene), pair,
+            display_dev_local_phase_name(phase.classification), QString::number(phase.discovered_snps),
+            QString::number(phase.common_snps), QString::number(phase.supporting_chains),
+            phase.chain_description.empty() ? "—" : QString::fromStdString(phase.chain_description)};
+        const auto diagnostic = QString("%1\nTumor ALT anchors only: yes\nHigh-confidence rare markers: %2\n"
+                                        "High-confidence common markers: %3\nSupported chains: %4\n"
+                                        "Common same-haplotype evidence cannot call cis: yes\nMolecule grouping: %5\n"
+                                        "Reads missing selected tag: %6")
+            .arg(QString::fromStdString(phase.reason)).arg(phase.discovered_snps)
+            .arg(phase.common_snps).arg(phase.supporting_chains).arg(QString::fromStdString(phase.molecule_tag_used))
+            .arg(phase.reads_missing_molecule_tag);
+        for (int column = 0; column < values.size(); ++column) {
+            auto* item = new QTableWidgetItem(values[column]);
+            item->setTextAlignment(column >= 4 && column <= 7 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
+            if (column == 0) item->setData(Qt::UserRole, current_bam);
+            if (column == 1) item->setToolTip(sanitized_resource_uri(bam_path));
+            if (column == 4) item->setData(Qt::UserRole, static_cast<int>(phase.classification));
+            if (column >= 3) item->setToolTip(diagnostic);
+            dev_local_phasing_results_->setItem(row, column, item);
+        }
+    }
+    dev_local_phasing_summary_->setText(QString(
+        "Experimental tumor-context inference: %1 cis-linked through rare positive barcodes, %2 trans through opposite "
+        "common-marker haplotypes, and %3 unresolved. Common same-haplotype linkage never produces a cis call.")
+        .arg(local_cis).arg(local_trans).arg(local_unresolved));
+    dev_local_phasing_results_->setFixedHeight(std::min(330, 42 + dev_local_phasing_results_->rowCount() * 38));
+    dev_local_phasing_section_->setVisible(!dev_local_phase_results_.empty());
+    apply_theme_colors();
+}
+
 void MainWindow::start_live_results(const std::vector<ClassifiedVariant>& variants, const QStringList& bams) {
     // Replace the previous results with one waiting card per entered variant.
     while (sample_results_layout_->count() > 0) {
@@ -2469,10 +2937,13 @@ void MainWindow::start_live_results(const std::vector<ClassifiedVariant>& varian
     for (const auto& variant : variants) {
         const auto key = VisualizationPanel::variant_key(variant.query);
         if (live_cards_.contains(key)) continue;
-        auto* card = new VariantCard(variant_card_data(variant.query, variant.origin, live_display_bams_), dark_mode_,
-                                     variant_results_view_);
+        auto data = variant_card_data(variant.query, variant.origin, live_display_bams_);
+        data.no_call = no_call_keys_.contains(key);
+        data.toggle_no_call = [this, query = variant.query](const bool checked) { set_no_call(query, checked); };
+        auto* card = new VariantCard(data, dark_mode_, variant_results_view_);
         cards->addWidget(card);
         live_cards_[key].append(card);
+        no_call_views_.push_back({key, card, nullptr});
     }
     progress_->setRange(0, 0);  // Busy until the worker knows how many jobs there are.
     progress_->setFormat("%v / %m");
@@ -2494,6 +2965,17 @@ void MainWindow::start_live_disease_panel(const QStringList& bams) {
     disease_panel_stop_button_->setText("Stop");
     disease_panel_stop_button_->setEnabled(true);
     disease_panel_stop_button_->setVisible(true);
+    live_timer_->start();
+}
+
+void MainWindow::start_live_phasing() {
+    live_cards_.clear();
+    phasing_progress_->setRange(0, 0);  // Busy until the worker knows how many jobs there are.
+    phasing_progress_->setFormat("%v / %m");
+    phasing_progress_->setVisible(true);
+    phasing_stop_button_->setText("Stop");
+    phasing_stop_button_->setEnabled(true);
+    phasing_stop_button_->setVisible(true);
     live_timer_->start();
 }
 
@@ -2525,11 +3007,18 @@ void MainWindow::drain_live_results() {
     }
 
     const bool panel_run = run_kind_ == RunKind::disease_panel;
-    auto* progress = panel_run ? disease_panel_progress_ : progress_;
+    const bool phasing_run = run_kind_ == RunKind::phasing;
+    auto* progress = panel_run ? disease_panel_progress_ : phasing_run ? phasing_progress_ : progress_;
     const int total = live_run_->total.load();
     if (total > 0) {
         progress->setRange(0, total);
         progress->setValue(std::min(total, live_run_->completed.load()));
+    }
+    if (phasing_run) {
+        phasing_status_->setText(QString("%1… %2 of %3 phasing job(s) complete")
+            .arg(live_run_->cancelled.load() ? "Stopping, keeping finished results" : "Phasing")
+            .arg(live_run_->phasing_completed.load()).arg(live_run_->phasing_total.load()));
+        return;
     }
     // Every card of a variant fills in together, so the first one stands for it.
     int variants_done = 0;
@@ -2545,10 +3034,6 @@ void MainWindow::drain_live_results() {
         .arg(live_run_->cancelled.load() ? "Stopping, keeping finished results" : "Calculating")
         .arg(variants_done).arg(live_cards_.size()).arg(panel_run ? "hotspot(s)" : "variant(s)")
         .arg(bams_done).arg(live_display_bams_.size());
-    if (const int phasing = live_run_->phasing_total.load(); phasing > 0) {
-        // Phasing jobs count toward the progress bar too; say so.
-        text += QString(" · phasing %1 of %2").arg(live_run_->phasing_completed.load()).arg(phasing);
-    }
     if (const int skipped = live_run_->skipped.load(); skipped > 0) {
         text += QString(" · %1 historical lookup(s) skipped").arg(skipped);
     }
@@ -2673,6 +3158,8 @@ void MainWindow::render_variant_cards(QVBoxLayout* layout) {
 
     for (const auto& group : groups) {
         auto card = variant_card_data(group.query, group.origin, bams);
+        card.no_call = no_call_keys_.contains(group.key);
+        card.toggle_no_call = [this, query = group.query](const bool checked) { set_no_call(query, checked); };
         for (qsizetype row = 0; row < bams.size(); ++row) {
             auto& sample = card.samples[static_cast<std::size_t>(row)];
             const auto found = group.by_bam.find(bams[row]);
@@ -2688,7 +3175,9 @@ void MainWindow::render_variant_cards(QVBoxLayout* layout) {
                 sample.note = "No result: " + *failure;
             }
         }
-        layout->addWidget(new VariantCard(card, dark_mode_, variant_results_view_));
+        auto* widget = new VariantCard(card, dark_mode_, variant_results_view_);
+        layout->addWidget(widget);
+        no_call_views_.push_back({group.key, widget, nullptr});
     }
 }
 
@@ -2712,23 +3201,17 @@ void MainWindow::render_results() {
     sample_results_layout_->addWidget(sample_results_view_);
     variant_results_view_->setVisible(results_by_variant_);
     sample_results_view_->setVisible(!results_by_variant_);
-    std::vector<std::size_t> order(last_batch_.results.size());
-    for (std::size_t index = 0; index < order.size(); ++index) order[index] = index;
-    std::sort(order.begin(), order.end(), [this](const std::size_t left, const std::size_t right) {
-        const bool left_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(left)] == current_bam_path_;
-        const bool right_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(right)] == current_bam_path_;
-        if (left_current != right_current) return left_current;
-        const auto left_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(left)]).toCaseFolded();
-        const auto right_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(right)]).toCaseFolded();
-        if (left_bam != right_bam) return left_bam < right_bam;
-        const auto* left_evidence = std::get_if<VariantEvidence>(&last_batch_.results[left]);
-        const auto* right_evidence = std::get_if<VariantEvidence>(&last_batch_.results[right]);
-        if (left_evidence == nullptr || right_evidence == nullptr) return left < right;
-        return display_query(left_evidence->query).toCaseFolded() < display_query(right_evidence->query).toCaseFolded();
-    });
+    // NOCALL marks outlive a run only for variants that are still entered.
+    QSet<QString> entered_keys;
+    for (const auto& result : last_batch_.results) {
+        if (const auto* evidence = std::get_if<VariantEvidence>(&result)) {
+            entered_keys.insert(VisualizationPanel::variant_key(evidence->query));
+        }
+    }
+    no_call_keys_.intersect(entered_keys);
+    no_call_views_.clear();
 
-    std::vector<ComparativeEvidence> narrative_evidence;
-    narrative_evidence.reserve(last_batch_.results.size());
+    const auto order = result_display_order();
     QString active_bam;
     QTableWidget* active_table = nullptr;
     const QStringList result_headers{"Classification", "Variant", "Evidence", "ALT reads", "REF reads", "VAF",
@@ -2737,7 +3220,8 @@ void MainWindow::render_results() {
         "Whether any alternate read or molecule evidence was observed", "Alternate-supporting reads",
         "Reference-supporting reads", "Read variant allele frequency", "Alternate-supporting molecules",
         "Reference-supporting molecules", "Molecule variant allele frequency", "OTHER/N reads",
-        "Ambiguous molecules", "ALT forward / reverse reads", "Copy the identifier, open IGV, or review external resources"};
+        "Ambiguous molecules", "ALT forward / reverse reads",
+        "Copy the identifier, open IGV, review external resources, or suppress the variant with NOCALL"};
     for (const auto source_row : order) {
         const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[source_row]);
         if (evidence == nullptr) continue;
@@ -2781,7 +3265,7 @@ void MainWindow::render_results() {
             active_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             active_table->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             active_table->horizontalHeader()->setSectionResizeMode(result_headers.size() - 1, QHeaderView::Fixed);
-            active_table->horizontalHeader()->resizeSection(result_headers.size() - 1, 350);
+            active_table->horizontalHeader()->resizeSection(result_headers.size() - 1, 520);
             active_table->setMinimumHeight(90);
             active_table->setMaximumHeight(390);
             sample_layout->addWidget(active_table);
@@ -2812,6 +3296,7 @@ void MainWindow::render_results() {
             auto* item = new QTableWidgetItem(values[column]);
             item->setTextAlignment(column >= 2 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
             if (column == 0) item->setData(Qt::UserRole, static_cast<int>(origin));
+            if (column == 1) item->setData(Qt::UserRole, VisualizationPanel::variant_key(evidence->query));
             if (column == 1 || (column >= 2 && column <= 9)) item->setToolTip(diagnostic);
             active_table->setItem(row, column, item);
         }
@@ -2826,10 +3311,19 @@ void MainWindow::render_results() {
         igv_button->setToolTip("Show this variant in the Visualization tab, focused on this BAM");
         auto* external_button = new QPushButton("External resources", action_widget);
         external_button->setToolTip("Select this variant in the External resources tab");
+        auto* no_call_button = new QPushButton("NOCALL", action_widget);
+        no_call_button->setObjectName("NoCallButton");
+        no_call_button->setCheckable(true);
+        no_call_button->setToolTip("Suppress this variant: leave it out of the comparison narrative and the Phasing, "
+                                   "Visualization, and External resources tabs. Click again to restore it.");
         action_layout->addWidget(copy_button);
         action_layout->addWidget(igv_button);
         action_layout->addWidget(external_button);
+        action_layout->addWidget(no_call_button);
         const auto query = evidence->query;
+        no_call_button->setChecked(is_no_call(query));
+        connect(no_call_button, &QPushButton::toggled, this, [this, query](const bool checked) { set_no_call(query, checked); });
+        no_call_views_.push_back({VisualizationPanel::variant_key(query), nullptr, no_call_button});
         connect(copy_button, &QPushButton::clicked, this, [this, query] {
             QApplication::clipboard()->setText(QString::fromStdString(external_variant_identifier(query)));
             status_->setText("Copied structured variant identifier.");
@@ -2840,7 +3334,6 @@ void MainWindow::render_results() {
         connect(external_button, &QPushButton::clicked, this, [this, query] { select_external_variant(query); });
         active_table->setCellWidget(row, result_headers.size() - 1, action_widget);
         active_table->setRowHeight(row, 38);
-        narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam, origin, *evidence});
     }
     // Size each table once, after its rows are in: resizing per inserted row
     // re-measured every row of the content-sized columns each time.
@@ -2850,178 +3343,88 @@ void MainWindow::render_results() {
     }
     render_variant_cards(variant_view_layout);
 
-    phasing_results_->setRowCount(0);
-    phasing_findings_->setRowCount(0);
-    std::vector<std::size_t> phase_order(phase_results_.size());
-    for (std::size_t index = 0; index < phase_order.size(); ++index) phase_order[index] = index;
-    std::sort(phase_order.begin(), phase_order.end(), [this](const std::size_t left, const std::size_t right) {
-        const auto& left_path = phase_result_bam_paths_[static_cast<qsizetype>(left)];
-        const auto& right_path = phase_result_bam_paths_[static_cast<qsizetype>(right)];
-        const bool left_current = !current_bam_path_.isEmpty() && left_path == current_bam_path_;
-        const bool right_current = !current_bam_path_.isEmpty() && right_path == current_bam_path_;
-        if (left_current != right_current) return left_current;
-        const auto left_bam = resource_label(left_path).toCaseFolded();
-        const auto right_bam = resource_label(right_path).toCaseFolded();
-        if (left_bam != right_bam) return left_bam < right_bam;
-        const auto& left_phase = phase_results_[left];
-        const auto& right_phase = phase_results_[right];
-        return std::tie(left_phase.gene, left_phase.first.position, left_phase.second.position)
-            < std::tie(right_phase.gene, right_phase.first.position, right_phase.second.position);
-    });
-
-    auto findings_order = phase_order;
-    std::stable_sort(findings_order.begin(), findings_order.end(), [this](const std::size_t left, const std::size_t right) {
-        const auto left_rank = phase_finding_rank(phase_results_[left].classification);
-        const auto right_rank = phase_finding_rank(phase_results_[right].classification);
-        return left_rank < right_rank;
-    });
-    int cis_findings = 0;
-    int trans_findings = 0;
-    int unresolved_findings = 0;
-    int unphaseable_findings = 0;
-    for (const auto source_row : findings_order) {
-        const auto& phase = phase_results_[source_row];
-        const auto& bam_path = phase_result_bam_paths_[static_cast<qsizetype>(source_row)];
-        const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
-        switch (phase.classification) {
-            case PhaseClassification::cis: ++cis_findings; break;
-            case PhaseClassification::trans: ++trans_findings; break;
-            case PhaseClassification::indeterminate: ++unresolved_findings; break;
-            case PhaseClassification::too_far_apart: ++unphaseable_findings; break;
-        }
-        const int row = phasing_findings_->rowCount();
-        phasing_findings_->insertRow(row);
-        const auto pair = display_query(phase.first) + "  ↔  " + display_query(phase.second);
-        const QList<QString> values{phase_finding_name(phase.classification),
-            (current_bam ? "Current · " : "Historical · ") + compact_resource_label(bam_path, phasing_findings_->font()),
-            phase.gene.empty() ? "Unannotated" : QString::fromStdString(phase.gene), pair,
-            phase_interpretation(phase)};
-        for (int column = 0; column < values.size(); ++column) {
-            auto* item = new QTableWidgetItem(values[column]);
-            item->setTextAlignment(column == 0 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
-            if (column == 0) item->setData(Qt::UserRole, static_cast<int>(phase.classification));
-            if (column == 1) item->setToolTip(sanitized_resource_uri(bam_path));
-            if (column >= 3) item->setToolTip(phase_interpretation(phase));
-            phasing_findings_->setItem(row, column, item);
-        }
-    }
-    phasing_findings_summary_->setText(QString(
-        "%1 sample-level pair finding(s): %2 phased in cis, %3 phased in trans, %4 not resolved, and %5 not directly phaseable.")
-        .arg(phase_results_.size()).arg(cis_findings).arg(trans_findings).arg(unresolved_findings).arg(unphaseable_findings));
-    phasing_findings_->setFixedHeight(std::min(330, 42 + phasing_findings_->rowCount() * 38));
-
-    std::vector<ComparativePhaseEvidence> narrative_phasing;
-    narrative_phasing.reserve(phase_results_.size());
-    for (const auto source_row : phase_order) {
-        const auto& phase = phase_results_[source_row];
-        const auto& bam_path = phase_result_bam_paths_[static_cast<qsizetype>(source_row)];
-        const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
-        const int row = phasing_results_->rowCount();
-        phasing_results_->insertRow(row);
-        const auto distance = phase.genomic_distance < 0
-            ? QString("N/A") : QString::number(phase.genomic_distance) + " bp";
-        const auto pair = display_query(phase.first) + "  ↔  " + display_query(phase.second);
-        const QList<QString> values{current_bam ? "Current" : "Historical",
-            compact_resource_label(bam_path, phasing_results_->font()), QString::fromStdString(phase.gene), pair,
-            distance, display_phase_name(phase.classification), QString::number(phase.counts.informative_molecules()),
-            QString::number(phase.counts.alternate_alternate), QString::number(phase.counts.alternate_reference),
-            QString::number(phase.counts.reference_alternate), QString::number(phase.counts.reference_reference)};
-        const auto diagnostic = QString("%1\nDirect physical linkage: %2\nMolecule grouping: %3\n"
-                                        "Discordant: %4 (%5%)\nNon-informative molecules: %6\nReads missing selected tag: %7")
-            .arg(QString::fromStdString(phase.reason))
-            .arg(phase.direct_phasing_possible ? "yes" : "no")
-            .arg(QString::fromStdString(phase.molecule_tag_used))
-            .arg(phase.discordant_molecules)
-            .arg(phase.discordant_fraction * 100.0, 0, 'f', 1)
-            .arg(phase.counts.noninformative_molecules)
-            .arg(phase.reads_missing_molecule_tag);
-        for (int column = 0; column < values.size(); ++column) {
-            auto* item = new QTableWidgetItem(values[column]);
-            item->setTextAlignment(column >= 4 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
-            if (column == 0) item->setData(Qt::UserRole, current_bam);
-            if (column == 1) item->setToolTip(sanitized_resource_uri(bam_path));
-            if (column >= 3) item->setToolTip(diagnostic);
-            phasing_results_->setItem(row, column, item);
-        }
-        narrative_phasing.push_back({resource_label(bam_path).toStdString(), current_bam, phase});
-    }
-    const bool has_phasing = !phase_results_.empty();
-    phasing_findings_section_->setVisible(has_phasing);
-    phasing_title_->setVisible(has_phasing);
-    phasing_results_->setVisible(has_phasing);
-
-    dev_local_phasing_results_->setRowCount(0);
-    std::vector<std::size_t> local_order(dev_local_phase_results_.size());
-    for (std::size_t index = 0; index < local_order.size(); ++index) local_order[index] = index;
-    std::sort(local_order.begin(), local_order.end(), [this](const std::size_t left, const std::size_t right) {
-        const auto& left_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(left)];
-        const auto& right_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(right)];
-        const bool left_current = !current_bam_path_.isEmpty() && left_path == current_bam_path_;
-        const bool right_current = !current_bam_path_.isEmpty() && right_path == current_bam_path_;
-        if (left_current != right_current) return left_current;
-        const auto left_bam = resource_label(left_path).toCaseFolded();
-        const auto right_bam = resource_label(right_path).toCaseFolded();
-        if (left_bam != right_bam) return left_bam < right_bam;
-        const auto& left_phase = dev_local_phase_results_[left];
-        const auto& right_phase = dev_local_phase_results_[right];
-        return std::tie(left_phase.gene, left_phase.first.position, left_phase.second.position)
-            < std::tie(right_phase.gene, right_phase.first.position, right_phase.second.position);
-    });
-    int local_cis = 0;
-    int local_trans = 0;
-    int local_unresolved = 0;
-    for (const auto source_row : local_order) {
-        const auto& phase = dev_local_phase_results_[source_row];
-        const auto& bam_path = dev_local_phase_result_bam_paths_[static_cast<qsizetype>(source_row)];
-        const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
-        if (phase.classification == DevLocalPhaseClassification::cis) ++local_cis;
-        else if (phase.classification == DevLocalPhaseClassification::trans) ++local_trans;
-        else ++local_unresolved;
-        const int row = dev_local_phasing_results_->rowCount();
-        dev_local_phasing_results_->insertRow(row);
-        const auto pair = display_query(phase.first) + "  ↔  " + display_query(phase.second);
-        const QList<QString> values{current_bam ? "Current" : "Historical",
-            compact_resource_label(bam_path, dev_local_phasing_results_->font()),
-            phase.gene.empty() ? "Unannotated" : QString::fromStdString(phase.gene), pair,
-            display_dev_local_phase_name(phase.classification), QString::number(phase.discovered_snps),
-            QString::number(phase.common_snps), QString::number(phase.supporting_chains),
-            phase.chain_description.empty() ? "—" : QString::fromStdString(phase.chain_description)};
-        const auto diagnostic = QString("%1\nTumor ALT anchors only: yes\nHigh-confidence rare markers: %2\n"
-                                        "High-confidence common markers: %3\nSupported chains: %4\n"
-                                        "Common same-haplotype evidence cannot call cis: yes\nMolecule grouping: %5\n"
-                                        "Reads missing selected tag: %6")
-            .arg(QString::fromStdString(phase.reason)).arg(phase.discovered_snps)
-            .arg(phase.common_snps).arg(phase.supporting_chains).arg(QString::fromStdString(phase.molecule_tag_used))
-            .arg(phase.reads_missing_molecule_tag);
-        for (int column = 0; column < values.size(); ++column) {
-            auto* item = new QTableWidgetItem(values[column]);
-            item->setTextAlignment(column >= 4 && column <= 7 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
-            if (column == 0) item->setData(Qt::UserRole, current_bam);
-            if (column == 1) item->setToolTip(sanitized_resource_uri(bam_path));
-            if (column == 4) item->setData(Qt::UserRole, static_cast<int>(phase.classification));
-            if (column >= 3) item->setToolTip(diagnostic);
-            dev_local_phasing_results_->setItem(row, column, item);
-        }
-    }
-    dev_local_phasing_summary_->setText(QString(
-        "Experimental tumor-context inference: %1 cis-linked through rare positive barcodes, %2 trans through opposite "
-        "common-marker haplotypes, and %3 unresolved. Common same-haplotype linkage never produces a cis call.")
-        .arg(local_cis).arg(local_trans).arg(local_unresolved));
-    dev_local_phasing_results_->setFixedHeight(std::min(330, 42 + dev_local_phasing_results_->rowCount() * 38));
-    dev_local_phasing_section_->setVisible(!dev_local_phase_results_.empty());
     apply_theme_colors();
     QString issue_text;
     for (const auto& error : last_batch_.errors) issue_text += QString::fromStdString(error) + '\n';
     status_->setToolTip(issue_text.trimmed());
-    const auto comparison = QString::fromStdString(comparison_narrative(narrative_evidence)).trimmed();
-    const auto phasing = QString::fromStdString(phasing_narrative(narrative_phasing)).trimmed();
-    QString narrative = comparison;
-    if (!narrative.isEmpty() && !phasing.isEmpty()) narrative += "\n\n";
-    narrative += phasing;
+    update_comparison_narrative();
+}
+
+std::vector<std::size_t> MainWindow::result_display_order() const {
+    std::vector<std::size_t> order(last_batch_.results.size());
+    for (std::size_t index = 0; index < order.size(); ++index) order[index] = index;
+    std::sort(order.begin(), order.end(), [this](const std::size_t left, const std::size_t right) {
+        const bool left_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(left)] == current_bam_path_;
+        const bool right_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(right)] == current_bam_path_;
+        if (left_current != right_current) return left_current;
+        const auto left_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(left)]).toCaseFolded();
+        const auto right_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(right)]).toCaseFolded();
+        if (left_bam != right_bam) return left_bam < right_bam;
+        const auto* left_evidence = std::get_if<VariantEvidence>(&last_batch_.results[left]);
+        const auto* right_evidence = std::get_if<VariantEvidence>(&last_batch_.results[right]);
+        if (left_evidence == nullptr || right_evidence == nullptr) return left < right;
+        return display_query(left_evidence->query).toCaseFolded() < display_query(right_evidence->query).toCaseFolded();
+    });
+    return order;
+}
+
+void MainWindow::update_comparison_narrative() {
+    std::vector<ComparativeEvidence> narrative_evidence;
+    narrative_evidence.reserve(last_batch_.results.size());
+    int suppressed = 0;
+    for (const auto source_row : result_display_order()) {
+        const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[source_row]);
+        if (evidence == nullptr) continue;
+        if (is_no_call(evidence->query)) {
+            ++suppressed;
+            continue;
+        }
+        const auto& bam_path = result_bam_paths_[static_cast<qsizetype>(source_row)];
+        const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
+        narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam,
+                                      result_variant_origins_[source_row], *evidence});
+    }
+    const auto narrative = QString::fromStdString(comparison_narrative(narrative_evidence)).trimmed();
     summary_text_->setPlainText(narrative.isEmpty()
-        ? "No comparison-specific narrative was generated. Variants listed in both sets are excluded, and historical-only variants require a current BAM."
+        ? QString("No comparison-specific narrative was generated. Variants listed in both sets are excluded, "
+                  "and historical-only variants require a current BAM.")
+            + (suppressed > 0 ? " Variants marked NOCALL are left out." : "")
         : narrative);
     copy_summary_button_->setEnabled(!narrative.isEmpty());
+}
+
+bool MainWindow::is_no_call(const VariantQuery& query) const {
+    return no_call_keys_.contains(VisualizationPanel::variant_key(query));
+}
+
+void MainWindow::set_no_call(const VariantQuery& query, const bool no_call) {
+    const auto key = VisualizationPanel::variant_key(query);
+    if (no_call == no_call_keys_.contains(key)) return;
+    if (no_call) no_call_keys_.insert(key);
+    else no_call_keys_.remove(key);
+    refresh_no_call_views();
+    status_->setText((no_call ? "Marked NOCALL: " : "Restored: ") + display_query(query)
+        + (no_call ? ". It is left out of the narrative, Phasing, Visualization, and External resources."
+                   : ". It is back in the narrative, Phasing, Visualization, and External resources."));
+}
+
+void MainWindow::refresh_no_call_views() {
+    std::erase_if(no_call_views_, [](const NoCallView& view) { return view.card.isNull() && view.button.isNull(); });
+    for (const auto& view : no_call_views_) {
+        const bool no_call = no_call_keys_.contains(view.key);
+        if (view.card) view.card->set_no_call(no_call);
+        if (view.button) {
+            const QSignalBlocker blocker(view.button.data());
+            view.button->setChecked(no_call);
+        }
+    }
+    apply_theme_colors();
+    // A running variant calculation rewrites the narrative when it finishes.
+    if (!(busy() && run_kind_ == RunKind::variants)) update_comparison_narrative();
+    refresh_phasing_variants();
+    render_phasing();
+    render_external_resources();
+    update_viewer_state();
 }
 
 void MainWindow::copy_summary() {
@@ -3096,7 +3499,7 @@ void MainWindow::update_viewer_state() {
 
     QList<ViewerVariantSet> sets;
     ViewerVariantSet entered{"entered", "Entered variants", {}, 0, {}};
-    const auto input = classified_input(current_query_text_, historical_query_text_);
+    const auto input = without_no_calls(classified_input(current_query_text_, historical_query_text_), no_call_keys_);
     entered.issues = static_cast<int>(input.issues);
     for (const auto& item : input.variants) {
         entered.variants.append(make_variant(item.query, item.origin == VariantOrigin::current ? "current"

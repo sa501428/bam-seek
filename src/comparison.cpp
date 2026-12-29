@@ -72,6 +72,12 @@ std::string phase_variant_name(const VariantQuery& query) {
         + query.reference + '>' + query.alternate;
 }
 
+std::string variant_label(const VariantQuery& query) {
+    auto label = annotated_name(query);
+    if (!query.coding_change.empty() && !query.protein_change.empty()) label += " (" + query.protein_change + ')';
+    return label;
+}
+
 std::string evidence_item(const VariantEvidence& evidence, const bool force_zero_reads, const bool include_molecules) {
     const auto& counts = evidence.counts;
     std::string label = annotated_name(evidence.query);
@@ -81,7 +87,8 @@ std::string evidence_item(const VariantEvidence& evidence, const bool force_zero
     }
     details.push_back(std::to_string(force_zero_reads ? 0 : counts.alternate_reads) + '/'
         + std::to_string(counts.alternate_reads + counts.reference_reads) + " consensus reads");
-    if (include_molecules) {
+    // With no ALT reads there can be no ALT molecules, so the count adds nothing.
+    if (include_molecules && counts.alternate_reads > 0) {
         const auto molecules = evidence.molecule_counts_available
             ? std::to_string(counts.alternate_molecules) : std::string("N/A");
         details.push_back(molecules + (molecules == "1" ? " molecule" : " molecules"));
@@ -143,7 +150,7 @@ std::string detected_paragraph(const std::vector<RetrospectiveVariant>& variants
     labels.reserve(variants.size());
     for (const auto& variant : variants) labels.push_back(detected_variant_item(variant));
     const bool plural = variants.size() > 1;
-    return "Current variants with prior sub-threshold evidence — Targeted manual review of sequence reads from "
+    return "Current variants with prior sub-threshold evidence — An automated review in BAM-Seek of sequence reads from "
         "previous samples from this patient shows that the " + natural_list(labels) + (plural
             ? " variants reported in the current sample were present previously, but at VAFs below the validated threshold for calling variants and, therefore, were not reported at those times. Accordingly, their presence now represents an increase in relative abundance, but not de novo new mutations for this patient."
             : " variant reported in the current sample was present previously, but at a VAF below the validated threshold for calling a variant and, therefore, was not reported at that time. Accordingly, its presence now represents an increase in relative abundance, but not a de novo new mutation for this patient.");
@@ -154,37 +161,54 @@ std::string absent_paragraph(const std::vector<RetrospectiveVariant>& variants) 
     labels.reserve(variants.size());
     for (const auto& variant : variants) labels.push_back(absent_variant_item(variant));
     const bool plural = variants.size() > 1;
-    return "Completely new variants — Targeted manual review of sequence reads from all previous samples from this "
+    return "Completely new variants — An automated review in BAM-Seek of sequence reads from all previous samples from this "
         "patient shows that the " + natural_list(labels) + (plural
             ? " variants reported in the current sample were not present and, therefore, their presence in the current sample represents new mutations for this patient."
             : " variant reported in the current sample was not present and, therefore, its presence in the current sample represents a new mutation for this patient.");
 }
 
+std::string uncovered_paragraph(const std::vector<RetrospectiveVariant>& variants) {
+    std::vector<std::string> labels;
+    labels.reserve(variants.size());
+    for (const auto& variant : variants) labels.push_back(variant_label(variant.query));
+    const bool plural = variants.size() > 1;
+    return "Not assessable in previous samples — No reads in any previous sample from this patient cover the "
+        + natural_list(labels) + (plural
+            ? " variants reported in the current sample, so whether they were present previously could not be assessed."
+            : " variant reported in the current sample, so whether it was present previously could not be assessed.");
+}
+
 std::string lost_paragraph(const std::vector<const VariantEvidence*>& variants) {
     // "Not identified" is reserved for variants with no ALT reads at all; any
     // ALT read means the variant is seen, only below the noise of the assay.
+    // With no reads at the position, nothing can be said either way.
     std::vector<std::string> absent_labels;
     std::vector<std::string> low_level_labels;
+    std::vector<std::string> uncovered_labels;
     for (const auto* variant : variants) {
-        (alternate_seen(*variant) ? low_level_labels : absent_labels)
-            .push_back(evidence_item(*variant, false, true));
+        if (variant->counts.depth() == 0) uncovered_labels.push_back(variant_label(variant->query));
+        else (alternate_seen(*variant) ? low_level_labels : absent_labels).push_back(evidence_item(*variant, false, true));
     }
     const auto mutations = [](const std::vector<std::string>& labels) {
         return natural_list(labels) + (labels.size() > 1 ? " mutations" : " mutation");
     };
-    const auto below_noise = [](const std::vector<std::string>& labels) {
-        return std::string(labels.size() > 1 ? " are" : " is") + " seen only below the level of noise of the assay.";
-    };
-    std::string paragraph = "Historical variants not currently called — ";
+    std::vector<std::string> sentences;
     if (!absent_labels.empty()) {
-        paragraph += "A detailed investigation in IGV does NOT identify the previously reported " + mutations(absent_labels) + '.';
-        if (!low_level_labels.empty()) {
-            paragraph += " The previously reported " + mutations(low_level_labels) + below_noise(low_level_labels);
-        }
-    } else {
-        paragraph += "On detailed investigation in IGV, the previously reported " + mutations(low_level_labels)
-            + below_noise(low_level_labels);
+        sentences.push_back("An automated investigation in BAM-Seek does NOT identify the previously reported "
+            + mutations(absent_labels) + '.');
     }
+    if (!low_level_labels.empty()) {
+        sentences.push_back(std::string(sentences.empty() ? "On automated investigation in BAM-Seek, the" : "The")
+            + " previously reported " + mutations(low_level_labels) + (low_level_labels.size() > 1 ? " are" : " is")
+            + " seen only below the level of noise of the assay.");
+    }
+    if (!uncovered_labels.empty()) {
+        sentences.push_back(std::string(sentences.empty() ? "On automated investigation in BAM-Seek, no" : "No")
+            + " reads in the current sample cover the previously reported " + mutations(uncovered_labels) + ", so "
+            + (uncovered_labels.size() > 1 ? "they" : "it") + " could not be assessed.");
+    }
+    std::string paragraph = "Historical variants not currently called —";
+    for (const auto& sentence : sentences) paragraph += ' ' + sentence;
     return paragraph;
 }
 
@@ -225,14 +249,19 @@ std::string comparison_narrative(const std::vector<ComparativeEvidence>& evidenc
     if (!lost_from_current.empty()) paragraphs.push_back(lost_paragraph(lost_from_current));
     std::vector<RetrospectiveVariant> detected;
     std::vector<RetrospectiveVariant> absent;
+    std::vector<RetrospectiveVariant> uncovered;
     for (auto& group : current_only) {
         const bool has_prior_evidence = std::any_of(group.observations.begin(), group.observations.end(), [](const auto* item) {
             return alternate_seen(item->evidence);
         });
-        (has_prior_evidence ? detected : absent).push_back(std::move(group));
+        const bool covered = std::any_of(group.observations.begin(), group.observations.end(), [](const auto* item) {
+            return item->evidence.counts.depth() > 0;
+        });
+        (has_prior_evidence ? detected : covered ? absent : uncovered).push_back(std::move(group));
     }
     if (!detected.empty()) paragraphs.push_back(detected_paragraph(detected));
     if (!absent.empty()) paragraphs.push_back(absent_paragraph(absent));
+    if (!uncovered.empty()) paragraphs.push_back(uncovered_paragraph(uncovered));
 
     std::ostringstream joined;
     for (std::size_t index = 0; index < paragraphs.size(); ++index) {
