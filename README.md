@@ -4,6 +4,20 @@ BAM Seek is a focused C++/Qt desktop application for calculating variant allele 
 
 The workspace supports persistent light and dark appearances through the small theme toggle at the upper right.
 
+## Install
+
+| Platform | Installer | How to get it |
+|---|---|---|
+| macOS (Apple silicon) | `BAM-Seek-<version>-macOS-arm64.dmg` | Build it with `./scripts/package-macos.sh` (see [macOS](#macos)), or download it from a release or the **Desktop packages** workflow run |
+| Windows 10/11 (x64) | `BAM-Seek-<version>-Windows-x64.exe` (NSIS) or `.msi` (WiX) | Build it with `./scripts/package-windows.ps1 -InstallerFormat NSIS -InstallPrerequisites` (see [Windows](#windows)), or download it from a release or the **Desktop packages** workflow run |
+
+Each installer carries everything it needs (Qt, HTSlib, and their libraries), so nothing else has to be installed. Every package comes with a `.sha256` checksum file.
+
+The **Desktop packages** GitHub Actions workflow (`.github/workflows/packages.yml`) builds the DMG on macOS and both Windows installers on Windows. Start it from the repository's **Actions** tab (**Run workflow**) and download the installers from the run's artifacts, or push a `v*` tag to attach them to a GitHub release. This is the easiest way to produce Windows installers from a Mac.
+
+- **macOS:** open the DMG and drag **BAM Seek** to **Applications**. The app is ad-hoc signed, not notarized, so the first launch of a downloaded copy is blocked by Gatekeeper. Control-click the app, choose **Open**, then confirm; or run `xattr -dr com.apple.quarantine "/Applications/BAM Seek.app"`.
+- **Windows:** run the `.exe` or `.msi`. Both add a Start menu entry (the `.exe` can also add a desktop shortcut) and an uninstaller, and installing a newer version replaces the old one. The installers are not Authenticode signed, so SmartScreen may warn; choose **More info**, then **Run anyway**.
+
 ## Workflow
 
 1. Add, remove, or clear local and HTTPS BAMs in the dedicated **BAM sources** panel. Check at most one prepared BAM to designate it as the **Current** sample; every unchecked BAM is **Historical**. If none is checked, all BAMs are historical.
@@ -23,11 +37,11 @@ IGV 9 139390861 NOTCH1 stop_gained c.7330C>T p.Q2444* G A 3.1
 
 Coordinates are one-based. Clinical labels may be included for display, but must be accompanied by a genomic coordinate and REF/ALT allele; BAM Seek does not use a clinical-mapping table or a reference FASTA.
 
-For report-style rows, `IGV` may be at the start of the row, combined with the chromosome in the first tab-separated field (for example, `IGV X`), on a separate line, or omitted. An optional transcript column is recognized before the variant type, and the protein-change column may be blank for intronic or splice variants. BAM Seek extracts chromosome, position, gene, type, coding change, protein change when present, REF, and ALT, and ignores every trailing column—including a previously reported VAF. Insertions, deletions, and duplications must use left-anchored REF/ALT alleles: the position is the shared normal anchor base, and the inserted or deleted sequence follows it. Equal-length substitutions and delins alleles are processed as listed.
+For report-style rows, `IGV` may be at the start of the row, combined with the chromosome in the first tab-separated field (for example, `IGV X`), on a separate line, or omitted. An optional transcript column is recognized before the variant type, and the protein-change column may be blank for intronic or splice variants. BAM Seek extracts chromosome, position, gene, type, coding change, protein change when present, REF, and ALT, and ignores every trailing column—including a previously reported VAF. Any REF/ALT shape is accepted. SNVs, MNPs, and left-anchored insertions, deletions, and duplications (the position is the shared anchor base and the inserted or deleted sequence follows it) are counted from each read's alignment events. Other shapes, such as delins (`A>CCCGAGACC`) or indels without a shared first base, are counted by comparing the read's bases between the reference bases flanking REF with REF and ALT, so it does not matter how the aligner represented the change; reads that do not span both flanks are not counted, and a read whose aligner shifted an indel of the same net length just outside the flanks is counted as OTHER. Lone `IGV` and `Add` lines copied from a report are ignored.
 
 Repeated variants are evaluated once. BAM Seek considers annotations duplicates when their gene matches and either their coding or protein notation matches; unannotated genomic inputs fall back to chromosome, position, REF, and ALT. A variant entered in both boxes is labeled **Both** in the results and excluded from the comparison narrative.
 
-The **Disease panel** tab is always included in a run, even when the current and historical variant boxes are empty. It checks a fixed GRCh37/hg19 hotspot set and organizes the results under NHL, CLL/MCL, myeloma, LPL/Waldenstrom, hairy-cell leukemia, hairy-cell variant, T-LGL/neutropenia, MPN, MPN with neutrophilia, CML/Ph+ BALL on TKI, and mastocytosis/core-binding-factor leukemia/eosinophilia. Each row reports read VAF, ALT and total informative molecules, molecule VAF, detection status, and an **Open IGV** action. Repeated hotspots are calculated once per BAM and displayed in each applicable disease group. The TP53 whole-gene item is labeled as pipeline-managed rather than represented by a misleading single hotspot. All IGV links explicitly load hg19.
+The **Disease panel** tab runs on its own: click **Run disease panel** there (it is not part of **Calculate VAFs**). It checks a fixed GRCh37/hg19 hotspot set in every prepared BAM and organizes the results under NHL, CLL/MCL, myeloma, LPL/Waldenstrom, hairy-cell leukemia, hairy-cell variant, T-LGL/neutropenia, MPN, MPN with neutrophilia, CML/Ph+ BALL on TKI, and mastocytosis/core-binding-factor leukemia/eosinophilia. Each hotspot is a variant card like those in the **By variant** results, with a row per BAM giving read and molecule VAFs as numbers and bars, strand counts, and an **Open IGV** action that shows the hotspot in the Visualization tab. Rows fill in as each BAM's result arrives, with a progress bar beside the button. Repeated hotspots are calculated once per BAM and displayed in each applicable disease group. The TP53 whole-gene item is labeled as pipeline-managed rather than represented by a misleading single hotspot. All IGV links explicitly load hg19.
 
 The **External resources** tab follows the structured variants in the VAF workspace and opens exactly one selected variant/provider deep link at a time. It supports VarSome, Genome Nexus, OncoKB, SpliceAI Lookup, Franklin, ProtVar/AlphaMissense, the GRCh37 gnomAD v2.1.1 browser, ClinVar, cBioPortal, and PubMed literature search. The table shows the exact provider-specific identifier before it is opened. ProtVar/AlphaMissense is enabled only for an explicit missense row with a usable gene and protein change. cBioPortal uses an exact protein alteration when possible and falls back to a codon query only when the reference amino acid and position are explicit. PubMed is labeled as a literature search rather than curated variant evidence. Links never include BAM paths, filenames, sample identifiers, comments, or original input text, and the feature does not use APIs, credentials, downloads, caching, or interpretation storage.
 
@@ -40,7 +54,16 @@ Each BAM and variant receives a separate result row containing:
 - OTHER/N reads and ambiguous paired fragments, which are reported but excluded from the VAF denominators
 - a copy-ready current-versus-historical comparison narrative
 
-Every variant row groups **Copy identifier**, **Open IGV**, and **External resources** actions. **Open IGV** opens a focused igv.js review in the default system browser at that variant for that row's BAM. The view starts with the coverage and alignment tracks visible, first-of-pair strand coloring, soft-clipped and mismatched bases shown, alignments sorted by the base at the variant, duplicate and vendor-failed reads filtered, the center guide visible, and read downsampling disabled. Local BAMs and indexes are made available to that browser tab through a random, short-lived URL on a loopback-only HTTP server inside BAM Seek; they are not uploaded. HTTPS BAMs remain remote and must permit browser cross-origin range requests. The page uses the hosted hg19 reference and loads the pinned igv.js browser library from jsDelivr, so opening the review requires network access even for a local BAM.
+Every variant row groups **Copy identifier**, **Open IGV**, and **External resources** actions. **Open IGV** switches to the **Visualization** tab, selects that variant, and focuses that row's BAM; the disease panel's **Open IGV** buttons do the same with the panel's variant list.
+
+The **Visualization** tab is a native, IGV-style viewer drawn by BAM Seek itself. It reads each BAM with the same igv-cpp reader used for VAF calculation, so anything BAM Seek can calculate on, local or HTTPS, it can also show. Every prepared BAM is stacked as its own coverage track and pileup at the same locus, current sample first, under a ruler, a RefSeq Curated gene track, and the reference sequence. Tracks follow the usual review settings: no downsampling, soft-clipped bases shown, mismatches shaded by base quality, coverage colored where any allele exceeds 0.5% of the depth, reads colored by first-of-pair strand or read strand, and a center line around the center base. Unmapped and QC-fail reads are never drawn; duplicates are drawn only when **Settings** includes them. Reads are sorted by the base at the variant (the first deleted base for a deletion), and reads appear at 30 kb or less.
+
+- The left panel lists the structured variants from the Current and Historical boxes, or any disease-panel group, with each BAM's ALT/depth and read VAF from the last calculation. Click a BAM line to use it for the histogram.
+- The **base %** histogram under the tracks shows A/C/G/T/N/deletion/insertion fractions per position for the selected BAM. They are computed with the current mapQ, baseQ, and flag filters and aligned column-for-column with the tracks (windows of 300 bp or less). Reference-matching bases are dimmed; dashed lines mark 2% and 5%; a star marks N above 5%. Click a bar for its counts, double-click to center on it, and drag the dotted split line to rescale the 0–10% band.
+- Navigate by dragging or scrolling sideways, ⌘/Ctrl+scroll or pinch to zoom, double-click to zoom in, or type a locus (`chr9:5,073,770`, `chr9:5,073,700-5,073,840`) or gene symbol in the locus box. Scrolling over a BAM moves through its reads. Click a read or the coverage track for details.
+- Keyboard: Up/Down variants, Q/E squished/expanded rows, S sort, C toggle strand coloring, B next histogram BAM, F/R reference strand, T three-frame translation, +/− zoom, Alt+Left/Right locus history, ? help.
+
+Reference bases stream by byte range from IGV's hosted hg19 FASTA (`s3.amazonaws.com/igv.broadinstitute.org`), and the RefSeq Curated table (about 4.6 MB) downloads once from UCSC and is cached for later sessions; both need network access. To work offline, choose a local indexed FASTA (`.fai`) or 2bit from the tab's **Reference** menu. BAM data is never uploaded.
 
 When a named gene contains two or more distinct variants, BAM Seek also evaluates every pair automatically in every loaded BAM. The read-based phasing table and copy-ready narrative report the genomic distance, number of informative independent molecules, `AB`, `Ab`, `aB`, and `ab` molecule counts, and one of four results:
 
@@ -71,18 +94,30 @@ Configure IGV's command listener for the selected forwarding port (default `6015
 
 ## Read-only operation
 
-VAF calculation is read-only and runs on the local machine. BAM Seek does not upload data, create indexes, modify BAMs, or export audit files. The optional igv.js review server binds only to `127.0.0.1`, uses unguessable session paths, and streams local BAM/index byte ranges only while BAM Seek is running. Remote servers necessarily receive HTTPS range requests while BAMs are prepared, queried, or reviewed in igv.js, so only approved remote sources should be used. HTTP and other BAM URL schemes are rejected. The copy-ready result paragraph is placed on the system clipboard only when requested.
+VAF calculation is read-only and runs on the local machine. BAM Seek does not upload data, create indexes, modify BAMs, or export audit files. Remote servers necessarily receive HTTPS range requests while BAMs are prepared, queried, or viewed, so only approved remote sources should be used. HTTP and other BAM URL schemes are rejected. The copy-ready result paragraph is placed on the system clipboard only when requested.
 
 ## Build
 
-The default build expects this checkout beside `igv-cpp` and requires CMake 3.24+, a C++20 compiler, Qt 6.5+ (Widgets, Concurrent, Network, and SVG), HTSlib, zlib, and pkg-config.
+Everything BAM Seek needs from igv-cpp is vendored in `third_party/igv-cpp`, so this repository builds on its own. Install these system dependencies first:
+
+| Dependency | Version | Used for |
+|---|---|---|
+| CMake | 3.24+ (3.30+ for the WiX 4 `.msi`) | Build |
+| C++ compiler | C++20 (Xcode 15+, or GCC 11+; on Windows, MSYS2's UCRT64 GCC) | Build |
+| Qt | 6.5+ with Widgets, Concurrent, Network, and SVG | Desktop app |
+| HTSlib | 1.17+ | BAM/CRAM reading (through igv-cpp) |
+| zlib | any | igv-cpp |
+| pkg-config | any | Locating HTSlib |
+| samtools | optional | Some evidence tests; skipped when absent |
+
+At run time the Visualization tab needs network access for the hosted hg19 reference (unless a local reference is chosen) and, the first time it opens, for the RefSeq gene table. Nothing is downloaded during the build.
 
 ### macOS
 
-Install the dependencies with Homebrew:
+Install the Xcode Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh), then:
 
 ```sh
-brew install cmake htslib pkg-config qt
+brew install cmake htslib pkg-config qt samtools
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix qt)"
 cmake --build build -j
 ctest --test-dir build --output-on-failure
@@ -97,61 +132,84 @@ Build a self-contained DMG (including Qt and Homebrew runtime libraries) with:
 
 The DMG and its SHA-256 checksum are written to `build-package-macos/packages`.
 Set `QT_ROOT`, `IGVCPP_SOURCE_DIR`, or `BAM_SEEK_BUILD_DIRECTORY` to override
-the script defaults. The bundle is ad-hoc signed after its libraries are fixed
-up so it can run locally. Distribution outside a local or managed environment
-still requires Apple Developer ID signing and notarization.
+the script defaults. The DMG is built for the Mac's own architecture (Apple
+silicon with Homebrew under `/opt/homebrew`); build on an Intel Mac for an Intel
+DMG. Check that a DMG is self-contained (every library resolves inside the app
+or to macOS, and the signature verifies) with:
+
+```sh
+./scripts/check-macos-dmg.sh build-package-macos/packages/BAM-Seek-*.dmg
+```
+
+The bundle is ad-hoc signed after its libraries are fixed up so it can run
+locally. Distribution outside a local or managed environment still requires
+Apple Developer ID signing and notarization.
+
+Without the script, the same DMG comes from `cpack --config build/CPackConfig.cmake -C Release -G DragNDrop` after a Release build.
+
+### Linux
+
+Qt 6.5 or newer is required, which Debian 13, Ubuntu 24.10, Fedora 39, and later provide. (Ubuntu 24.04 ships Qt 6.4; use the Qt online installer there and pass its prefix in `CMAKE_PREFIX_PATH`.)
+
+Debian or Ubuntu:
+
+```sh
+sudo apt install build-essential cmake pkg-config libhts-dev zlib1g-dev libgl-dev \
+  qt6-base-dev qt6-svg-dev samtools
+```
+
+Fedora:
+
+```sh
+sudo dnf install gcc-c++ cmake pkgconf-pkg-config htslib-devel zlib-devel \
+  qt6-qtbase-devel qt6-qtsvg-devel samtools
+```
+
+Then build without the desktop installer rules, which target macOS and Windows:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBAM_SEEK_ENABLE_PACKAGING=OFF
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/bam-seek
+```
 
 ### Windows
 
-Use Visual Studio 2022, CMake, vcpkg, and Qt 6 (MSVC 64-bit). Install the native dependencies and configure from a Developer PowerShell:
+Windows builds use [MSYS2](https://www.msys2.org)'s UCRT64 environment, which provides GCC, CMake, Ninja, Qt 6, NSIS, and an HTSlib built with HTTPS support as prebuilt packages. (vcpkg cannot be used: its HTSlib port does not support Windows and is built without HTTPS.)
+
+**Installers, the easy way.** From PowerShell in a clone of this repository:
 
 ```powershell
-vcpkg install htslib:x64-windows zlib:x64-windows
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-  -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
-  -DCMAKE_PREFIX_PATH="C:/Qt/6.x.x/msvc2022_64"
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+./scripts/package-windows.ps1 -InstallPrerequisites                         # .exe and .msi
+./scripts/package-windows.ps1 -InstallPrerequisites -InstallerFormat NSIS   # .exe only
 ```
 
-The executable will be under `build/Release`. To produce a self-contained NSIS
-`.exe` installer, a WiX `.msi`, or both, install the packaging tool(s):
+The first run with `-InstallPrerequisites` installs MSYS2 (with winget) and the MSYS2 packages; for the `.msi` it also installs the .NET 8 SDK (with winget) and the WiX 4 tool. Later runs can drop the switch. If PowerShell refuses to run the script, allow local scripts for this session first: `Set-ExecutionPolicy -Scope Process RemoteSigned`. Pass `-Msys2Root` if MSYS2 is not in `C:\msys64`, and `-BuildDirectory` to build elsewhere. The installers and their SHA-256 checksums are written to `build-package-windows/packages`.
 
-```powershell
-choco install nsis
-dotnet tool install --global wix --version 4.0.4
-wix extension add --global WixToolset.UI.wixext/4.0.4
-```
+Each installer contains `bam-seek.exe`, the Qt, HTSlib, libcurl, OpenSSL, and GCC runtime DLLs, the Qt Windows platform and style plugins, and `ca-bundle.crt`, the certificate bundle HTSlib uses for HTTPS BAMs and the hosted reference (the app points HTSlib at it on startup unless `CURL_CA_BUNDLE` is already set).
 
-Then run one of:
-
-```powershell
-./scripts/package-windows.ps1                         # both .exe and .msi
-./scripts/package-windows.ps1 -InstallerFormat NSIS  # .exe only
-./scripts/package-windows.ps1 -InstallerFormat WIX   # .msi only
-```
-
-Set `QT_ROOT` to the Qt MSVC directory (for example,
-`C:/Qt/6.8.3/msvc2022_64`) and `VCPKG_ROOT` to the vcpkg checkout first. The
-installer(s) and SHA-256 checksums are written to
-`build-package-windows/packages`. The install step collects HTSlib and its
-vcpkg runtime DLLs, while Qt's deployment helper adds the required Qt DLLs,
-platform plugin, image handlers, and TLS backends. CMake 3.30 or newer is
-required for the scripted WiX 4 build; CMake 3.24–3.29 can instead use an
-installed WiX 3 toolset. The generated Windows installers are not Authenticode
-signed, so public distribution may trigger a Microsoft Defender SmartScreen
-warning until a trusted signing certificate is added.
-
-The same packages can be generated without the helper scripts after configuring
-and building:
+**From an MSYS2 UCRT64 shell.** Install the packages once, then build the app, or the installers with the same script the PowerShell wrapper runs:
 
 ```sh
-cpack --config build/CPackConfig.cmake -C Release -G DragNDrop  # macOS
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,qt6-base,qt6-svg,htslib,zlib,ca-certificates,nsis}
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+./build/bam-seek.exe
+
+./scripts/package-windows.sh          # .exe, plus .msi if WiX is on PATH
+./scripts/package-windows.sh NSIS     # .exe only
+./scripts/package-windows.sh WIX      # .msi only
 ```
 
-```powershell
-cpack --config build/CPackConfig.cmake -C Release -G NSIS  # Windows .exe
-cpack --config build/CPackConfig.cmake -C Release -G WIX   # Windows .msi
-```
+For the `.msi`, install the WiX 4 tool from PowerShell (`dotnet tool install --global wix --version 4.0.4`, then `wix extension add --global WixToolset.UI.wixext/4.0.4`) and start the MSYS2 shell with the Windows `PATH` inherited (`MSYS2_PATH_TYPE=inherit`) so `wix` is found. A `build/bam-seek.exe` run from outside the MSYS2 shell needs `C:\msys64\ucrt64\bin` on `PATH`; the installers do not.
 
-If `igv-cpp` is elsewhere, pass `-DIGVCPP_SOURCE_DIR=/path/to/igv-cpp`. For local memory-safety testing, configure with `-DBAM_SEEK_ENABLE_SANITIZERS=ON` on Clang or GCC.
+The generated installers are not Authenticode signed, so public distribution may trigger a Microsoft Defender SmartScreen warning until a trusted signing certificate is added.
+
+### Build options
+
+- `-DIGVCPP_SOURCE_DIR=/path/to/igv-cpp` builds against another igv-cpp checkout instead of the vendored copy (see `third_party/igv-cpp/VENDORED.md`).
+- `-DBAM_SEEK_BUILD_GUI=OFF` builds only the core library and its tests, without Qt.
+- `-DBUILD_TESTING=OFF` skips the tests.
+- `-DBAM_SEEK_ENABLE_SANITIZERS=ON` enables AddressSanitizer and UndefinedBehaviorSanitizer on Clang or GCC.

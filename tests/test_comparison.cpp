@@ -68,7 +68,8 @@ int main() {
         || narrative.find("old-A.bam: JAK2 c.1849G>T (p.V617F, 2/100 consensus reads, 1 molecule)") == std::string::npos
         || narrative.find("Completely new variants —") == std::string::npos
         || narrative.find("NOTCH1 c.7330C>T (0 ALT reads across 1 historical sample; 75 total REF reads)") == std::string::npos
-        || narrative.find("previously reported TET2 c.5162T>G (p.L1721W, 0/120 consensus reads, 0 molecules) mutation") == std::string::npos
+        || narrative.find("does NOT identify the previously reported TET2 c.5162T>G (p.L1721W, 0/120 consensus reads, 0 molecules) mutation.") == std::string::npos
+        || narrative.find("level of noise") != std::string::npos
         || occurrences(narrative, "Current variants with prior sub-threshold evidence —") != 1
         || occurrences(narrative, "Completely new variants —") != 1
         || narrative.find("TP53") != std::string::npos) {
@@ -85,9 +86,20 @@ int main() {
     });
     if (plural_narrative.find("variants reported in the current sample were present previously") == std::string::npos
         || plural_narrative.find("Accordingly, their presence now represents") == std::string::npos
-        || plural_narrative.find("mutations above the level of noise") == std::string::npos
-        || plural_narrative.find("Low-level evidence is present for ASXL1 c.1934dupG, but remains below") == std::string::npos) {
+        || plural_narrative.find("does NOT identify the previously reported TET2 c.5162T>G (p.L1721W, 0/120 consensus reads, 0 molecules) mutation.") == std::string::npos
+        || plural_narrative.find("The previously reported ASXL1 c.1934dupG (p.G646Wfs*12, 1/120 consensus reads, 1 molecule) mutation is seen only below the level of noise of the assay.") == std::string::npos) {
         std::cerr << "Plural comparison grammar failed\n" << plural_narrative << '\n';
+        return EXIT_FAILURE;
+    }
+
+    // ALT reads without a grouped molecule still count as seen, not absent.
+    const auto low_level_narrative = bamseek::comparison_narrative({
+        evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 2, 118, 0),
+        evidence(historical_second, "current.bam", true, bamseek::VariantOrigin::historical, 1, 119, 1),
+    });
+    if (low_level_narrative.find("NOT identify") != std::string::npos
+        || low_level_narrative.find("On detailed investigation in IGV, the previously reported TET2 c.5162T>G (p.L1721W, 2/120 consensus reads, 0 molecules) and ASXL1 c.1934dupG (p.G646Wfs*12, 1/120 consensus reads, 1 molecule) mutations are seen only below the level of noise of the assay.") == std::string::npos) {
+        std::cerr << "Below-noise historical wording failed\n" << low_level_narrative << '\n';
         return EXIT_FAILURE;
     }
 
@@ -101,6 +113,17 @@ int main() {
         || occurrences(multi_sample_narrative, "Completely new variants —") != 1
         || multi_sample_narrative.find("0 ALT reads across 2 historical samples; 155 total REF reads") == std::string::npos) {
         std::cerr << "Category-level multi-sample aggregation failed\n" << multi_sample_narrative << '\n';
+        return EXIT_FAILURE;
+    }
+
+    // A current variant with ALT reads in an older sample but no grouped
+    // molecule was present before; it is not a completely new variant.
+    const auto reads_only_narrative = bamseek::comparison_narrative({
+        evidence(current_b, "old-D.bam", false, bamseek::VariantOrigin::current, 2, 98, 0),
+    });
+    if (reads_only_narrative.find("Completely new variants —") != std::string::npos
+        || reads_only_narrative.find("old-D.bam: NOTCH1 c.7330C>T (p.Q2444*, 2/100 consensus reads, 0 molecules) variant reported in the current sample was present previously") == std::string::npos) {
+        std::cerr << "Read-only prior evidence failed\n" << reads_only_narrative << '\n';
         return EXIT_FAILURE;
     }
 

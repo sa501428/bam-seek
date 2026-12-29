@@ -7,8 +7,10 @@ include(CTest)
 option(BAM_SEEK_BUILD_GUI "Build the Qt desktop application" ON)
 option(BAM_SEEK_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(BAM_SEEK_ENABLE_PACKAGING "Generate install rules and native desktop packages" ON)
-set(IGVCPP_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../igv-cpp" CACHE PATH
-    "Path to the igv-cpp source checkout")
+# igv-cpp is vendored in third_party/igv-cpp (see third_party/igv-cpp/VENDORED.md).
+# Point IGVCPP_SOURCE_DIR at another checkout to build against it instead.
+set(IGVCPP_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/igv-cpp" CACHE PATH
+    "Path to the igv-cpp source tree")
 
 if(NOT TARGET igv::igv)
     if(NOT EXISTS "${IGVCPP_SOURCE_DIR}/CMakeLists.txt")
@@ -26,6 +28,7 @@ add_library(bam_seek_core
     src/disease_panel.cpp
     src/evidence_engine.cpp
     src/external_resources.cpp
+    src/genome_tracks.cpp
     src/query_parser.cpp
 )
 add_library(bamseek::core ALIAS bam_seek_core)
@@ -46,11 +49,15 @@ if(BAM_SEEK_BUILD_GUI)
     qt_add_executable(bam-seek
         src/main.cpp
         src/igv_command_receiver.cpp
-        src/igv_js_server.cpp
         src/main_window.cpp
+        src/track_view.cpp
+        src/variant_cards.cpp
+        src/visualization_panel.cpp
         include/bamseek/igv_command_receiver.hpp
-        include/bamseek/igv_js_server.hpp
         include/bamseek/main_window.hpp
+        include/bamseek/track_view.hpp
+        include/bamseek/variant_cards.hpp
+        include/bamseek/visualization_panel.hpp
     )
     qt_add_resources(bam-seek bam_seek_resources
         PREFIX "/"
@@ -105,15 +112,6 @@ if(BAM_SEEK_BUILD_GUI)
         target_link_libraries(bam_seek_receiver_tests PRIVATE Qt6::Core Qt6::Network)
         add_test(NAME bam_seek_receiver_tests COMMAND bam_seek_receiver_tests)
 
-        add_executable(bam_seek_igv_js_tests
-            tests/test_igv_js_server.cpp
-            src/igv_js_server.cpp
-            include/bamseek/igv_js_server.hpp
-        )
-        target_include_directories(bam_seek_igv_js_tests PRIVATE include)
-        target_link_libraries(bam_seek_igv_js_tests PRIVATE bamseek::core Qt6::Core Qt6::Network)
-        add_test(NAME bam_seek_igv_js_tests COMMAND bam_seek_igv_js_tests)
-
         add_executable(bam_seek_pileup_tests
             tests/test_pileup_view.cpp
             src/pileup_view.cpp
@@ -140,6 +138,10 @@ if(BUILD_TESTING)
     target_link_libraries(bam_seek_disease_panel_tests PRIVATE bamseek::core)
     add_test(NAME bam_seek_disease_panel_tests COMMAND bam_seek_disease_panel_tests)
 
+    add_executable(bam_seek_genome_tracks_tests tests/test_genome_tracks.cpp)
+    target_link_libraries(bam_seek_genome_tracks_tests PRIVATE bamseek::core)
+    add_test(NAME bam_seek_genome_tracks_tests COMMAND bam_seek_genome_tracks_tests)
+
     add_executable(bam_seek_comparison_tests tests/test_comparison.cpp)
     target_link_libraries(bam_seek_comparison_tests PRIVATE bamseek::core)
     add_test(NAME bam_seek_comparison_tests COMMAND bam_seek_comparison_tests)
@@ -150,8 +152,10 @@ if(BUILD_TESTING)
         BAM_SEEK_CLINICAL_MAPPING="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/clinical_mappings.tsv")
     add_test(NAME bam_seek_tests COMMAND bam_seek_tests)
 
+    # The evidence tests convert igv-cpp's test SAM files, which the vendored
+    # copy omits; they run only against a full igv-cpp checkout.
     find_program(SAMTOOLS_EXECUTABLE samtools)
-    if(SAMTOOLS_EXECUTABLE)
+    if(SAMTOOLS_EXECUTABLE AND EXISTS "${IGVCPP_SOURCE_DIR}/tests/data/reads.sam")
         set(BAM_SEEK_TEST_DATA "${CMAKE_CURRENT_BINARY_DIR}/generated")
         add_custom_command(
             OUTPUT "${BAM_SEEK_TEST_DATA}/reads.bam" "${BAM_SEEK_TEST_DATA}/reads.bam.bai"

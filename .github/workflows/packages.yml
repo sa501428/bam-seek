@@ -1,0 +1,105 @@
+# Builds the desktop installers: a macOS DMG, and a Windows .exe (NSIS) and
+# .msi (WiX). Run it from the Actions tab (Run workflow) or push a v* tag;
+# a tag also attaches the installers to a GitHub release.
+name: Desktop packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS DMG (Apple silicon)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install cmake htslib pkg-config qt
+
+      - name: Build DMG
+        run: ./scripts/package-macos.sh
+
+      - name: Check the DMG is self-contained
+        run: ./scripts/check-macos-dmg.sh build-package-macos/packages/*.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bam-seek-macos
+          path: build-package-macos/packages/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows installers (.exe and .msi)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          # Keep the Windows PATH so the WiX tool is visible inside MSYS2.
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-htslib
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-ca-certificates
+            mingw-w64-ucrt-x86_64-nsis
+
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.4
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add --global WixToolset.UI.wixext/4.0.4
+
+      - name: Build installers
+        run: ./scripts/package-windows.sh Both
+
+      - name: Check the install tree
+        run: |
+          set -euo pipefail
+          cmake --install build-package-windows --prefix staging
+          ls staging
+          for required in bam-seek.exe ca-bundle.crt platforms/qwindows.dll; do
+            test -e "staging/$required" || { echo "Missing $required"; exit 1; }
+          done
+          for pattern in 'Qt6Core*.dll' 'libhts*.dll' 'libcurl*.dll' 'libssl*.dll' 'libstdc++*.dll'; do
+            compgen -G "staging/$pattern" >/dev/null || { echo "Missing $pattern"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bam-seek-windows
+          path: build-package-windows/packages/*
+          if-no-files-found: error
+
+  release:
+    name: Attach installers to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: packages/*

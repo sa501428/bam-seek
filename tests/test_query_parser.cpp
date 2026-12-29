@@ -16,6 +16,16 @@ int main() {
     const auto invalid = bamseek::parse_queries("chr1:10 A>A\nchr1:10 A><script>\n");
     if (!invalid.queries.empty() || invalid.errors.size() != 2) return EXIT_FAILURE;
 
+    const auto nocall = bamseek::parse_queries(
+        "chr7:140453136 A>T\n"
+        "IGV\t9\t139390861\tNOTCH1\tstop_gained\tc.7330C>T\tp.Q2444*\tG\tA\tNOCALL\n"
+        "chr1\t100\t.\tC\tG\tnocall\n"
+        "chr2:bad A>T NOCALL\n");
+    if (nocall.queries.size() != 1 || !nocall.errors.empty()) {
+        std::cerr << "NOCALL rows were not ignored\n";
+        return EXIT_FAILURE;
+    }
+
     const auto inline_clinical = bamseek::parse_queries("BRAF c.1799T>A p.V600E chr7:140453136 A>T\n");
     if (!inline_clinical.errors.empty() || inline_clinical.queries.size() != 1) return EXIT_FAILURE;
     const auto& inline_variant = std::get<bamseek::VariantQuery>(inline_clinical.queries.front());
@@ -93,6 +103,25 @@ int main() {
         || smc1a.coding_change != "c.109+582_109+585delACCGinsCCCC" || !smc1a.protein_change.empty()
         || smc1a.reference != "CGGT" || smc1a.alternate != "GGGG") {
         std::cerr << "Intronic report alleles or metadata shifted columns\n";
+        return EXIT_FAILURE;
+    }
+
+    // Report rows copied with their Add buttons, including a delins whose
+    // REF and ALT share no first base.
+    const auto delins_report = bamseek::parse_queries(
+        "Add\n"
+        "\tIGV\t12\t11905427\tETV6\tmissense_variant\tc.77G>C\tp.S26T\tG\tC\t37\n"
+        "Add\n"
+        "\tIGV\t4 \t106164877\tTET2\tframeshift_variant\tc.3745delAinsCCCGAGACC\tp.T1249Pfs*7\tA\tCCCGAGACC\t0.3\n"
+        "chr1\t100\t.\tAC\tC\n");
+    if (delins_report.queries.size() != 3 || !delins_report.errors.empty()) {
+        std::cerr << "Delins and unanchored alleles must be accepted, and Add lines ignored\n";
+        return EXIT_FAILURE;
+    }
+    const auto& delins = std::get<bamseek::VariantQuery>(delins_report.queries[1]);
+    if (delins.contig != "4" || delins.position != 106164876 || delins.reference != "A" || delins.alternate != "CCCGAGACC"
+        || delins.gene != "TET2") {
+        std::cerr << "Delins report row was parsed incorrectly\n";
         return EXIT_FAILURE;
     }
 

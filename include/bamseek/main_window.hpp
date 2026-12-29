@@ -1,13 +1,18 @@
 #pragma once
 
 #include <bamseek/comparison.hpp>
+#include <bamseek/variant_cards.hpp>
 
 #include <QFutureWatcher>
+#include <QHash>
 #include <QMainWindow>
 #include <QString>
 #include <QStringList>
 
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -19,19 +24,22 @@ class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
 class QPlainTextEdit;
+class QProgressBar;
 class QPushButton;
 class QTableWidget;
 class QTabWidget;
+class QTimer;
 class QVBoxLayout;
 
 namespace bamseek {
 
 class IgvCommandReceiver;
-class IgvJsServer;
+class VisualizationPanel;
 
 class MainWindow final : public QMainWindow {
 public:
     MainWindow();
+    ~MainWindow() override;
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -49,19 +57,45 @@ private:
     void refresh_loaded_bams();
     void set_current_bam(QListWidgetItem* changed_item);
     void clear_results();
+    // What a calculation run covers: the entered variants (with phasing), or
+    // the fixed disease-panel hotspots.
+    enum class RunKind { variants, disease_panel };
     void run_queries();
+    void run_disease_panel();
+    void start_run(RunKind kind);
     void show_results();
     void render_results();
-    void render_disease_panel();
+    void render_variant_cards(QVBoxLayout* layout);
+    [[nodiscard]] QStringList display_bam_order(QStringList bams) const;
+    [[nodiscard]] VariantCardData variant_card_data(const VariantQuery& query, VariantOrigin origin, const QStringList& bams,
+                                                    const QString& set_hint = "entered");
+    void fill_card_sample(VariantCardSample& sample, const VariantEvidence& evidence) const;
+    // Live results while a calculation runs: one card per variant whose rows
+    // fill in as each BAM's evidence arrives.
+    void start_live_results(const std::vector<ClassifiedVariant>& variants, const QStringList& bams);
+    void start_live_disease_panel(const QStringList& bams);
+    void drain_live_results();
+    // Disease-panel cards, one per hotspot in each disease group. With live set,
+    // every row starts waiting and the cards are registered in live_cards_.
+    void render_disease_panel(bool live = false);
+    void set_run_controls_enabled(bool enabled);
+    // Stops the running calculation, keeping every result already finished.
+    void stop_run();
     void render_external_resources();
     void refresh_external_resource_rows();
     void select_external_variant(const VariantQuery& query);
     void copy_summary();
     void toggle_theme();
     void apply_theme();
+    void apply_theme_colors();
     void set_receiver_enabled(bool enabled);
     void save_analysis_settings();
     void append_received_command(const QString& description);
+    void schedule_viewer_update();
+    void update_viewer_state();
+    // set_hint is "entered" or "panel:<group index>"; it picks the variant
+    // list shown in the Visualization tab when the allele is in several lists.
+    void show_in_viewer(const VariantQuery& query, const QString& bam_path, const QString& set_hint);
     [[nodiscard]] FilterSettings filters() const;
     [[nodiscard]] bool busy() const;
 
@@ -83,6 +117,11 @@ private:
     QWidget* sample_results_container_{};
     QVBoxLayout* sample_results_layout_{};
     std::vector<QTableWidget*> result_tables_;
+    QPushButton* results_by_variant_button_{};
+    QPushButton* results_by_sample_button_{};
+    QWidget* variant_results_view_{};
+    QWidget* sample_results_view_{};
+    bool results_by_variant_ = true;
     QWidget* phasing_findings_section_{};
     QLabel* phasing_findings_summary_{};
     QTableWidget* phasing_findings_{};
@@ -94,6 +133,10 @@ private:
     QTabWidget* tabs_{};
     QWidget* disease_panel_container_{};
     QVBoxLayout* disease_panel_layout_{};
+    QPushButton* disease_panel_run_button_{};
+    QProgressBar* disease_panel_progress_{};
+    QPushButton* disease_panel_stop_button_{};
+    QLabel* disease_panel_status_{};
     QComboBox* external_variant_selector_{};
     QLabel* external_variant_identifier_{};
     QLabel* external_parse_status_{};
@@ -101,6 +144,10 @@ private:
     QPushButton* external_copy_button_{};
     QPushButton* external_open_button_{};
     QLabel* status_{};
+    QProgressBar* progress_{};
+    QPushButton* stop_button_{};
+    QCheckBox* skip_historical_{};
+    QLineEdit* skip_historical_molecules_{};
     QPushButton* run_button_{};
     QPushButton* copy_summary_button_{};
     QPushButton* theme_button_{};
@@ -113,7 +160,9 @@ private:
     QLineEdit* upstream_port_{};
     QLabel* receiver_status_{};
     IgvCommandReceiver* command_receiver_{};
-    IgvJsServer* igv_js_server_{};
+    VisualizationPanel* visualization_{};
+    QTimer* viewer_update_timer_{};
+    int visualization_tab_index_ = -1;
     bool dark_mode_ = true;
 
     BatchEvidence last_batch_;
@@ -128,6 +177,9 @@ private:
     std::vector<VariantOrigin> result_variant_origins_;
     std::vector<VariantEvidence> disease_panel_results_;
     QStringList disease_panel_result_bam_paths_;
+    QStringList disease_panel_run_bams_;
+    QHash<QString, QString> disease_panel_failures_;  // "variant key\tBAM path" -> why there is no result.
+    RunKind run_kind_ = RunKind::variants;
     std::vector<PhaseEvidence> phase_results_;
     QStringList phase_result_bam_paths_;
     std::vector<DevLocalPhaseEvidence> dev_local_phase_results_;
@@ -138,6 +190,35 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, VariantEvidence>> evidence_cache_;
     bool clear_bam_input_after_load_ = false;
     bool refreshing_bam_list_ = false;
+    QStringList result_run_bams_;
+    QHash<QString, QString> result_skips_;     // "variant key\tBAM path" -> reason the BAM was skipped.
+    QHash<QString, QString> result_failures_;  // "variant key\tBAM path" -> why there is no result.
+
+    // Shared between the calculation worker and the UI, which drains it on a timer.
+    struct LiveUpdate {
+        std::size_t source_index{};
+        QString variant_key;
+        std::optional<VariantEvidence> evidence;
+        QString skipped;  // Set when the BAM was skipped for this variant.
+        bool failed = false;
+        QString error;  // Why there is no result, when failed.
+        bool stopped = false;  // Not looked up because the user stopped the run.
+    };
+    struct LiveRun {
+        std::mutex mutex;
+        std::vector<LiveUpdate> updates;
+        std::atomic<int> completed{0};
+        std::atomic<int> total{0};
+        std::atomic<int> skipped{0};
+        std::atomic<int> phasing_total{0};      // Phase pairs and dev-local groups, per BAM.
+        std::atomic<int> phasing_completed{0};
+        std::atomic<bool> cancelled{false};     // Set by Stop: queued jobs are dropped, long phasing aborts.
+    };
+    std::shared_ptr<LiveRun> live_run_;
+    QTimer* live_timer_{};
+    QStringList live_run_bams_;                // In worker (engine) order.
+    QStringList live_display_bams_;            // Rows of each card.
+    QHash<QString, QList<VariantCard*>> live_cards_;  // By variant key; a panel hotspot can have several.
 
     struct BamLoadBatch {
         QStringList bams;
@@ -162,6 +243,12 @@ private:
         std::size_t calculations{};
         std::size_t phase_calculations{};
         std::size_t dev_local_phase_calculations{};
+        std::size_t skipped{};
+        bool stopped = false;                   // The user stopped the run; only finished work is here.
+        std::size_t stopped_calculations{};     // Jobs that did not run because of the stop.
+        QStringList bams;
+        QHash<QString, QString> skips;
+        QHash<QString, QString> failures;
     };
     QFutureWatcher<MultiBamBatch> watcher_;
 };

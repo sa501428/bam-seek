@@ -4,7 +4,7 @@ set -euo pipefail
 script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source_directory="$(cd "${script_directory}/.." && pwd)"
 build_directory="${BAM_SEEK_BUILD_DIRECTORY:-${source_directory}/build-package-macos}"
-igvcpp_source_directory="${IGVCPP_SOURCE_DIR:-${source_directory}/../igv-cpp}"
+igvcpp_source_directory="${IGVCPP_SOURCE_DIR:-${source_directory}/third_party/igv-cpp}"
 qt_prefix="${QT_ROOT:-}"
 
 if [[ -z "${qt_prefix}" ]]; then

@@ -1,0 +1,45 @@
+# Compatibility target: the bundled latest IGV Java source.
+# Status values: implemented, next, excluded.
+coordinate_system: zero_based_half_open
+transports:
+  local: implemented
+  public_http_https: implemented
+  authenticated_cloud: excluded
+
+families:
+  reference:
+    - {format: FASTA, extensions: [fa, fasta, fna], indexes: [fai, gzi], status: implemented}
+    - {format: 2bit, extensions: [2bit], indexes: [embedded], status: implemented}
+    - {format: chrom.sizes, extensions: [chrom.sizes], indexes: [], status: implemented}
+  alignment:
+    - {format: SAM, extensions: [sam], indexes: [], status: implemented}
+    - {format: BAM, extensions: [bam], indexes: [bai, csi], status: implemented}
+    - {format: CRAM, extensions: [cram], indexes: [crai], status: implemented}
+  variant:
+    - {format: VCF, extensions: [vcf, vcf.gz, vcf.bgz], indexes: [tbi, csi], status: implemented}
+    - {format: gVCF, extensions: [gvcf, g.vcf, g.vcf.gz], indexes: [tbi, csi], status: implemented}
+    - {format: BCF, extensions: [bcf], indexes: [csi], status: implemented}
+  annotation:
+    - {format: BED, extensions: [bed, bed.gz], indexes: [tbi, csi], status: implemented}
+    - {format: UCSC cytoband, extensions: [cytoBand, cytoBandIdeo], indexes: [], status: implemented}
+    - {format: GFF2/GFF3/GVF, extensions: [gff, gff2, gff3, gvf], indexes: [tbi, csi], status: implemented}
+    - {format: GTF, extensions: [gtf], indexes: [tbi, csi], status: implemented}
+    - {format: bigBed, extensions: [bb, bigBed], indexes: [embedded], status: implemented}
+    - {format: narrowPeak/broadPeak/gappedPeak, extensions: [narrowPeak, broadPeak, gappedPeak], indexes: [tbi, csi], status: implemented}
+    - {format: genePred/refFlat, extensions: [genePred, genePredExt, refFlat], indexes: [tbi, csi], status: implemented}
+    - {format: PSL/PSLX, extensions: [psl, pslx], indexes: [], status: implemented}
+    - {format: PAF, extensions: [paf], indexes: [], status: implemented}
+  signal:
+    - {format: Wiggle, extensions: [wig, wiggle], indexes: [], status: implemented}
+    - {format: bedGraph, extensions: [bedGraph, bdg], indexes: [tbi, csi], status: implemented}
+    - {format: bigWig, extensions: [bw, bigWig], indexes: [embedded], status: implemented}
+  interaction:
+    - {format: BEDPE, extensions: [bedpe], indexes: [], status: implemented}
+    - {format: UCSC interact, extensions: [interact], indexes: [], status: implemented}
+
+excluded:
+  - IGV TDF/IBF and EWig
+  - IGV CN/XCN/LOH datasets
+  - legacy Gerald/aligned/BEDZ alignments
+  - IGV session and UI files
+  - cloud-provider-specific resource manifests and authentication

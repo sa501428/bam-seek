@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -11,6 +13,12 @@
 #include <igv/resource.hpp>
 
 namespace bamseek {
+
+// Thrown by a long calculation when the caller asks it to stop.
+class CalculationCancelled : public std::runtime_error {
+public:
+    CalculationCancelled() : std::runtime_error("Calculation stopped") {}
+};
 
 // raw_reads groups alignments into paired fragments by read name; it does not use a UMI.
 enum class MoleculeMode { raw_reads, auto_detect, selected_tag };
@@ -153,6 +161,52 @@ struct PileupData {
     bool truncated = false;
 };
 
+// Per-position allele tallies for the visualization histogram. Every vector
+// holds one entry per base in [start, end). Alignments pass the same flag and
+// mapQ filters as VAF calculation; bases below the baseQ threshold are tallied
+// only in low_quality. A deletion counts at every deleted reference base, and
+// an insertion counts at the reference base it follows.
+struct BaseCountWindow {
+    std::string contig;
+    std::int64_t start{};  // Zero-based, inclusive.
+    std::int64_t end{};    // Zero-based, exclusive.
+    std::vector<int> a;
+    std::vector<int> c;
+    std::vector<int> g;
+    std::vector<int> t;
+    std::vector<int> n;
+    std::vector<int> deletions;
+    std::vector<int> insertions;
+    std::vector<int> low_quality;
+};
+
+inline constexpr std::int64_t maximum_base_count_window = 500;
+
+// One window of the Visualization tab, read in a single pass. alignments are
+// the reads drawn in the pileup: unmapped and QC-fail reads are never shown,
+// duplicates only when Settings includes them, and nothing is downsampled up
+// to maximum_view_alignments. coverage tallies every drawn read at every base
+// quality (the IGV-style coverage track); filtered applies BAM Seek's mapQ,
+// baseQ, and flag filters exactly as VAF calculation does.
+struct AlignmentView {
+    std::string contig;
+    std::int64_t start{};  // Zero-based, inclusive.
+    std::int64_t end{};    // Zero-based, exclusive.
+    std::vector<igv::Alignment> alignments;
+    std::size_t total_alignments{};
+    bool truncated = false;
+    BaseCountWindow coverage;
+    BaseCountWindow filtered;
+};
+
+inline constexpr std::int64_t maximum_alignment_view_window = 120000;
+inline constexpr std::size_t maximum_view_alignments = 400000;
+
+// Matches contig aliases such as 9, chr9, and CHR9; returns nothing when the
+// name is absent or ambiguous.
+[[nodiscard]] std::optional<std::string> resolve_contig_name(
+    const std::vector<igv::SequenceInfo>& sequences, const std::string& requested);
+
 class EvidenceEngine {
 public:
     explicit EvidenceEngine(igv::Resource resource);
@@ -160,9 +214,16 @@ public:
     [[nodiscard]] BatchEvidence evaluate(const std::vector<Query>& queries, const FilterSettings& filters) const;
     [[nodiscard]] PhaseEvidence phase_pair(
         const VariantQuery& first, const VariantQuery& second, const FilterSettings& filters) const;
+    // Throws CalculationCancelled soon after *cancel becomes true.
     [[nodiscard]] std::vector<DevLocalPhaseEvidence> dev_local_phase(
-        const std::vector<VariantQuery>& variants, const FilterSettings& filters) const;
+        const std::vector<VariantQuery>& variants, const FilterSettings& filters,
+        const std::atomic<bool>* cancel = nullptr) const;
     [[nodiscard]] PileupData pileup(const VariantQuery& query, const FilterSettings& filters, std::int64_t padding = 80) const;
+    [[nodiscard]] BaseCountWindow base_counts(
+        const std::string& contig, std::int64_t start, std::int64_t end, const FilterSettings& filters) const;
+    [[nodiscard]] AlignmentView alignment_view(
+        const std::string& contig, std::int64_t start, std::int64_t end, const FilterSettings& filters) const;
+    [[nodiscard]] const std::vector<igv::SequenceInfo>& sequences() const noexcept;
 
 private:
     std::unique_ptr<igv::AlignmentReader> reader_;
