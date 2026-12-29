@@ -4,6 +4,20 @@ BAM Seek is a focused C++/Qt desktop application for calculating variant allele 
 
 The workspace supports persistent light and dark appearances through the small theme toggle at the upper right.
 
+## Install
+
+| Platform | Installer | How to get it |
+|---|---|---|
+| macOS (Apple silicon) | `BAM-Seek-<version>-macOS-arm64.dmg` | Build it with `./scripts/package-macos.sh` (see [macOS](#macos)), or download it from a release or the **Desktop packages** workflow run |
+| Windows 10/11 (x64) | `BAM-Seek-<version>-Windows-x64.exe` (NSIS) or `.msi` (WiX) | Build it with `./scripts/package-windows.ps1 -InstallerFormat NSIS -InstallPrerequisites` (see [Windows](#windows)), or download it from a release or the **Desktop packages** workflow run |
+
+Each installer carries everything it needs (Qt, HTSlib, and their libraries), so nothing else has to be installed. Every package comes with a `.sha256` checksum file.
+
+The **Desktop packages** GitHub Actions workflow (`.github/workflows/packages.yml`) builds the DMG on macOS and both Windows installers on Windows. Start it from the repository's **Actions** tab (**Run workflow**) and download the installers from the run's artifacts, or push a `v*` tag to attach them to a GitHub release. This is the easiest way to produce Windows installers from a Mac.
+
+- **macOS:** open the DMG and drag **BAM Seek** to **Applications**. The app is ad-hoc signed, not notarized, so the first launch of a downloaded copy is blocked by Gatekeeper. Control-click the app, choose **Open**, then confirm; or run `xattr -dr com.apple.quarantine "/Applications/BAM Seek.app"`.
+- **Windows:** run the `.exe` or `.msi`. Both add a Start menu entry (the `.exe` can also add a desktop shortcut) and an uninstaller, and installing a newer version replaces the old one. The installers are not Authenticode signed, so SmartScreen may warn; choose **More info**, then **Run anyway**.
+
 ## Workflow
 
 1. Add, remove, or clear local and HTTPS BAMs in the dedicated **BAM sources** panel. Check at most one prepared BAM to designate it as the **Current** sample; every unchecked BAM is **Historical**. If none is checked, all BAMs are historical.
@@ -88,8 +102,8 @@ Everything BAM Seek needs from igv-cpp is vendored in `third_party/igv-cpp`, so 
 
 | Dependency | Version | Used for |
 |---|---|---|
-| CMake | 3.24+ (3.30+ for the scripted WiX 4 `.msi`) | Build |
-| C++ compiler | C++20 (Xcode 15+, GCC 11+, or Visual Studio 2022) | Build |
+| CMake | 3.24+ (3.30+ for the WiX 4 `.msi`) | Build |
+| C++ compiler | C++20 (Xcode 15+, or GCC 11+; on Windows, MSYS2's UCRT64 GCC) | Build |
 | Qt | 6.5+ with Widgets, Concurrent, Network, and SVG | Desktop app |
 | HTSlib | 1.17+ | BAM/CRAM reading (through igv-cpp) |
 | zlib | any | igv-cpp |
@@ -118,9 +132,20 @@ Build a self-contained DMG (including Qt and Homebrew runtime libraries) with:
 
 The DMG and its SHA-256 checksum are written to `build-package-macos/packages`.
 Set `QT_ROOT`, `IGVCPP_SOURCE_DIR`, or `BAM_SEEK_BUILD_DIRECTORY` to override
-the script defaults. The bundle is ad-hoc signed after its libraries are fixed
-up so it can run locally. Distribution outside a local or managed environment
-still requires Apple Developer ID signing and notarization.
+the script defaults. The DMG is built for the Mac's own architecture (Apple
+silicon with Homebrew under `/opt/homebrew`); build on an Intel Mac for an Intel
+DMG. Check that a DMG is self-contained (every library resolves inside the app
+or to macOS, and the signature verifies) with:
+
+```sh
+./scripts/check-macos-dmg.sh build-package-macos/packages/BAM-Seek-*.dmg
+```
+
+The bundle is ad-hoc signed after its libraries are fixed up so it can run
+locally. Distribution outside a local or managed environment still requires
+Apple Developer ID signing and notarization.
+
+Without the script, the same DMG comes from `cpack --config build/CPackConfig.cmake -C Release -G DragNDrop` after a Release build.
 
 ### Linux
 
@@ -151,57 +176,36 @@ ctest --test-dir build --output-on-failure
 
 ### Windows
 
-Install Visual Studio 2022 (with **Desktop development with C++**), CMake, Git, [vcpkg](https://github.com/microsoft/vcpkg), and Qt 6.5+ for **MSVC 2022 64-bit**. Then, from a Developer PowerShell with `VCPKG_ROOT` set:
+Windows builds use [MSYS2](https://www.msys2.org)'s UCRT64 environment, which provides GCC, CMake, Ninja, Qt 6, NSIS, and an HTSlib built with HTTPS support as prebuilt packages. (vcpkg cannot be used: its HTSlib port does not support Windows and is built without HTTPS.)
+
+**Installers, the easy way.** From PowerShell in a clone of this repository:
 
 ```powershell
-vcpkg install htslib:x64-windows zlib:x64-windows pkgconf:x64-windows
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-  -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
-  -DPKG_CONFIG_EXECUTABLE="$env:VCPKG_ROOT/installed/x64-windows/tools/pkgconf/pkgconf.exe" `
-  -DCMAKE_PREFIX_PATH="C:/Qt/6.x.x/msvc2022_64"
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+./scripts/package-windows.ps1 -InstallPrerequisites                         # .exe and .msi
+./scripts/package-windows.ps1 -InstallPrerequisites -InstallerFormat NSIS   # .exe only
 ```
 
-The executable will be under `build/Release`. To produce a self-contained NSIS
-`.exe` installer, a WiX `.msi`, or both, install the packaging tool(s):
+The first run with `-InstallPrerequisites` installs MSYS2 (with winget) and the MSYS2 packages; for the `.msi` it also installs the .NET 8 SDK (with winget) and the WiX 4 tool. Later runs can drop the switch. If PowerShell refuses to run the script, allow local scripts for this session first: `Set-ExecutionPolicy -Scope Process RemoteSigned`. Pass `-Msys2Root` if MSYS2 is not in `C:\msys64`, and `-BuildDirectory` to build elsewhere. The installers and their SHA-256 checksums are written to `build-package-windows/packages`.
 
-```powershell
-choco install nsis
-dotnet tool install --global wix --version 4.0.4
-wix extension add --global WixToolset.UI.wixext/4.0.4
-```
+Each installer contains `bam-seek.exe`, the Qt, HTSlib, libcurl, OpenSSL, and GCC runtime DLLs, the Qt Windows platform and style plugins, and `ca-bundle.crt`, the certificate bundle HTSlib uses for HTTPS BAMs and the hosted reference (the app points HTSlib at it on startup unless `CURL_CA_BUNDLE` is already set).
 
-Then run one of:
-
-```powershell
-./scripts/package-windows.ps1                         # both .exe and .msi
-./scripts/package-windows.ps1 -InstallerFormat NSIS  # .exe only
-./scripts/package-windows.ps1 -InstallerFormat WIX   # .msi only
-```
-
-Set `QT_ROOT` to the Qt MSVC directory (for example,
-`C:/Qt/6.8.3/msvc2022_64`) and `VCPKG_ROOT` to the vcpkg checkout first. The
-installer(s) and SHA-256 checksums are written to
-`build-package-windows/packages`. The install step collects HTSlib and its
-vcpkg runtime DLLs, while Qt's deployment helper adds the required Qt DLLs,
-platform plugin, image handlers, and TLS backends. CMake 3.30 or newer is required for the scripted WiX 4 build; CMake
-3.24–3.29 can instead use an installed WiX 3 toolset. The generated Windows
-installers are not Authenticode signed, so public distribution may trigger a
-Microsoft Defender SmartScreen warning until a trusted signing certificate is
-added.
-
-The same packages can be generated without the helper scripts after configuring
-and building:
+**From an MSYS2 UCRT64 shell.** Install the packages once, then build the app, or the installers with the same script the PowerShell wrapper runs:
 
 ```sh
-cpack --config build/CPackConfig.cmake -C Release -G DragNDrop  # macOS
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,qt6-base,qt6-svg,htslib,zlib,ca-certificates,nsis}
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+./build/bam-seek.exe
+
+./scripts/package-windows.sh          # .exe, plus .msi if WiX is on PATH
+./scripts/package-windows.sh NSIS     # .exe only
+./scripts/package-windows.sh WIX      # .msi only
 ```
 
-```powershell
-cpack --config build/CPackConfig.cmake -C Release -G NSIS  # Windows .exe
-cpack --config build/CPackConfig.cmake -C Release -G WIX   # Windows .msi
-```
+For the `.msi`, install the WiX 4 tool from PowerShell (`dotnet tool install --global wix --version 4.0.4`, then `wix extension add --global WixToolset.UI.wixext/4.0.4`) and start the MSYS2 shell with the Windows `PATH` inherited (`MSYS2_PATH_TYPE=inherit`) so `wix` is found. A `build/bam-seek.exe` run from outside the MSYS2 shell needs `C:\msys64\ucrt64\bin` on `PATH`; the installers do not.
+
+The generated installers are not Authenticode signed, so public distribution may trigger a Microsoft Defender SmartScreen warning until a trusted signing certificate is added.
 
 ### Build options
 

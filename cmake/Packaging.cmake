@@ -7,20 +7,40 @@ endif()
 # App bundles belong at the root of a DMG. Windows executables and their DLLs
 # also live together at the installer root so the loader can find them.
 if(WIN32)
+    # Windows builds use MSYS2's UCRT64 toolchain (see scripts/package-windows.*),
+    # where Qt, HTSlib, libcurl, OpenSSL and the GCC runtime DLLs all live in
+    # <msys2>/ucrt64/bin next to the compiler. Windows' own DLLs are excluded
+    # whatever the case of the directory name.
+    get_filename_component(bam_seek_toolchain_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
     install(TARGETS bam-seek
         RUNTIME_DEPENDENCIES
             DIRECTORIES
                 "$<TARGET_FILE_DIR:bam-seek>"
                 "$<TARGET_FILE_DIR:Qt6::Core>"
+                "${bam_seek_toolchain_bin}"
             PRE_EXCLUDE_REGEXES
-                "api-ms-.*"
-                "ext-ms-.*"
+                "[Aa][Pp][Ii]-[Mm][Ss]-.*"
+                "[Ee][Xx][Tt]-[Mm][Ss]-.*"
             POST_EXCLUDE_REGEXES
-                ".*[\\\\/]System32[\\\\/].*\\.dll"
-                ".*[\\\\/]SysWOW64[\\\\/].*\\.dll"
+                ".*[\\\\/][Ww][Ii][Nn][Dd][Oo][Ww][Ss][\\\\/].*"
         RUNTIME DESTINATION . COMPONENT Runtime
         LIBRARY DESTINATION . COMPONENT Runtime
     )
+
+    # libcurl's compiled-in certificate path points into the MSYS2 tree, so
+    # ship the bundle; main.cpp points HTSlib at it (CURL_CA_BUNDLE).
+    find_file(BAM_SEEK_CA_BUNDLE
+        NAMES ca-bundle.crt
+        PATHS "${bam_seek_toolchain_bin}/../etc/ssl/certs" "${bam_seek_toolchain_bin}/../ssl/certs"
+        NO_DEFAULT_PATH
+        DOC "CA certificate bundle shipped with the Windows installer for HTTPS BAM and reference access"
+    )
+    if(BAM_SEEK_CA_BUNDLE)
+        install(FILES "${BAM_SEEK_CA_BUNDLE}" DESTINATION . COMPONENT Runtime)
+    else()
+        message(WARNING "ca-bundle.crt was not found; HTTPS BAMs and the hosted reference may fail in the "
+                        "installed app. Install mingw-w64-ucrt-x86_64-ca-certificates or set BAM_SEEK_CA_BUNDLE.")
+    endif()
 else()
     install(TARGETS bam-seek
         BUNDLE DESTINATION . COMPONENT Runtime

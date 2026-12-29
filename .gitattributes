@@ -1,0 +1,3 @@
+# Shell scripts must keep LF endings so MSYS2/Git Bash on Windows can run them.
+*.sh text eol=lf
+*.ps1 text eol=crlf
