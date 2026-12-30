@@ -60,6 +60,25 @@ table_fields <- c(
   "uncallable_alignments", "low_base_quality_alignments", "molecule_tag", "reads_missing_molecule_tag"
 )
 
+# The same variant without the bases REF and ALT share at the end, then the start, keeping one of each.
+trimmed <- function(query) {
+  ref <- strsplit(query$ref, "", fixed = TRUE)[[1L]]
+  alt <- strsplit(query$alt, "", fixed = TRUE)[[1L]]
+  shared_run <- function(a, b) {
+    size <- min(length(a), length(b)) - 1L
+    differs <- which(head(a, size) != head(b, size))
+    if (length(differs)) differs[1L] - 1L else size
+  }
+  tail_size <- shared_run(rev(ref), rev(alt))
+  ref <- head(ref, length(ref) - tail_size)
+  alt <- head(alt, length(alt) - tail_size)
+  head_size <- shared_run(ref, alt)
+  query$position <- query$position + head_size
+  query$ref <- paste(ref[seq_along(ref) > head_size], collapse = "")
+  query$alt <- paste(alt[seq_along(alt) > head_size], collapse = "")
+  query
+}
+
 # Condition for a variant that cannot be evaluated in one BAM; the rest of the report continues.
 unusable_variant <- function(message) {
   stop(structure(class = c("unusable_variant", "error", "condition"), list(message = message, call = NULL)))
@@ -67,7 +86,7 @@ unusable_variant <- function(message) {
 
 samtools_view <- function(samtools, workdir, bam, region = NULL) {
   diagnostics <- tempfile()
-  on.exit(unlink(diagnostics))
+  on.exit(unlink(diagnostics, expand = FALSE))
   if (!is.null(workdir)) {
     previous <- setwd(workdir)
     on.exit(setwd(previous), add = TRUE)
@@ -90,7 +109,7 @@ with_samtools <- function(samtools, bam, action) {
     # name, so BAMs that share a name must not share a directory.
     workdir <- tempfile("bam-seek-")
     if (!dir.create(workdir)) stop("cannot create a temporary directory for the BAM index")
-    on.exit(unlink(workdir, recursive = TRUE))
+    on.exit(unlink(workdir, recursive = TRUE, expand = FALSE))
   }
   action(function(region = NULL) samtools_view(samtools, workdir, bam, region))
 }
@@ -515,6 +534,9 @@ bam_name <- function(bam) basename(if (startsWith(bam, "https://")) sub("[?#].*$
 read_variant_counts <- function(view, query, target, contig_length, options) {
   end <- query$position - 1L + nchar(query$ref)
   if (end > contig_length) unusable_variant("query is outside the contig bounds")
+  # Padding must not change which reads are callable.
+  query <- trimmed(query)
+  end <- query$position - 1L + nchar(query$ref)
   region <- sprintf("{%s}:%.0f-%.0f", target, max(1, query$position - 8), min(contig_length, end + 8))
   reads <- lapply(view(region), parse_alignment)
   count_variant(reads, query, options)
@@ -537,7 +559,8 @@ write_reports <- function(out_prefix, fields, write_counts) {
   narrative_path <- paste0(out_prefix, ".narrative.txt")
   stage <- paste0(out_prefix, ".bam-seek-tmp")
   if (!dir.create(stage, showWarnings = FALSE)) stop(paste("cannot create report staging directory:", stage))
-  on.exit(unlink(stage, recursive = TRUE), add = TRUE)
+  # Without expand = FALSE, a prefix with [, * or ? could match another report's directory.
+  on.exit(unlink(stage, recursive = TRUE, expand = FALSE), add = TRUE)
   for (path in c(counts_path, narrative_path)) {
     link <- Sys.readlink(path)
     if (file.exists(path) || (!is.na(link) && nzchar(link))) stop(paste("report already exists:", path))
@@ -554,7 +577,7 @@ write_reports <- function(out_prefix, fields, write_counts) {
   tryCatch(writeLines(enc2utf8(narrative), output, useBytes = TRUE), finally = close(output))
   if (!file.rename(counts_temp, counts_path)) stop(paste("cannot publish counts:", counts_path))
   if (!file.rename(narrative_temp, narrative_path)) {
-    unlink(counts_path)
+    unlink(counts_path, expand = FALSE)
     stop(paste("cannot publish narrative:", narrative_path))
   }
   cat("Counts: ", counts_path, "\nNarrative: ", narrative_path, "\n", sep = "")

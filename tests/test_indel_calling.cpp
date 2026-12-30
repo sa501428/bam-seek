@@ -128,6 +128,13 @@ int main() {
     check_shifted(engine, "shift_hom", 1005, "TT", "T", 20, 0, 0);
     check_shifted(engine, "shift_nomd", 1005, "TT", "T", 0, 0, 20);  // Unknown deleted base: not REF.
     check_shifted(engine, "not_shift", 1002, "TCATGAA", "T", 0, 20, 0);   // A different deletion; its anchor base is gone.
+    // Padding a variant with a shared base must not change which reads count:
+    // reads start at 953 and have no base at 952.
+    const auto depth = [&engine](const std::int64_t position, const std::string& reference, const std::string& alternate) {
+        const auto batch = engine.evaluate({bamseek::VariantQuery{"padding", "shift_del", position, reference, alternate}}, {});
+        return batch.results.empty() ? -1 : std::get<bamseek::VariantEvidence>(batch.results.front()).counts.depth();
+    };
+    expect(depth(952, "C", "T") == 40 && depth(951, "AC", "AT") == 40, "a padded allele changed the depth");
     if (failures != 0) {
         std::cerr << failures << " indel check(s) failed\n";
         return EXIT_FAILURE;

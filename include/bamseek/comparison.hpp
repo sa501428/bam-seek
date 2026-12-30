@@ -19,6 +19,9 @@ struct ComparativeEvidence {
     bool bam_is_current = false;
     VariantOrigin variant_origin = VariantOrigin::current;
     VariantEvidence evidence;
+    // False when the variant has no result in this BAM (the lookup failed, was
+    // stopped, or was skipped); evidence then holds only the query.
+    bool evaluated = true;
 };
 
 struct ComparativePhaseEvidence {

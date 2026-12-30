@@ -5,7 +5,7 @@ import argparse
 from collections import Counter, defaultdict
 import csv
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import os
 from pathlib import Path
@@ -85,6 +85,16 @@ class Variant:
     @property
     def start(self):
         return self.position - 1
+
+
+def trimmed(variant):
+    """The same variant without the bases REF and ALT share at the end, then the start, keeping one of each."""
+    position, ref, alt = variant.position, variant.ref, variant.alt
+    while min(len(ref), len(alt)) > 1 and ref[-1] == alt[-1]:
+        ref, alt = ref[:-1], alt[:-1]
+    while min(len(ref), len(alt)) > 1 and ref[0] == alt[0]:
+        position, ref, alt = position + 1, ref[1:], alt[1:]
+    return replace(variant, position=position, ref=ref, alt=alt)
 
 
 def samtools_view(samtools, workdir, bam, *args):
@@ -476,6 +486,9 @@ def read_variant_counts(view, variant, target, contig_length, options):
     end = variant.start + len(variant.ref)
     if end > contig_length:
         raise UnusableVariant("query is outside the contig bounds")
+    # Padding must not change which reads are callable.
+    variant = trimmed(variant)
+    end = variant.start + len(variant.ref)
     region = f"{{{target}}}:{max(1, variant.position - 8)}-{min(contig_length, end + 8)}"
     reads = [Alignment(line) for line in view(region)]
     return count_variant(reads, variant, options)

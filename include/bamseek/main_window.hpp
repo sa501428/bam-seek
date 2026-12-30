@@ -234,6 +234,7 @@ private:
     bool clear_bam_input_after_load_ = false;
     bool refreshing_bam_list_ = false;
     QStringList result_run_bams_;
+    std::vector<ClassifiedVariant> result_variants_;  // Every variant of the last run, with or without results.
     QHash<QString, QString> result_skips_;     // "variant key\tBAM path" -> reason the BAM was skipped.
     QHash<QString, QString> result_failures_;  // "variant key\tBAM path" -> why there is no result.
 
@@ -283,6 +284,7 @@ private:
         BatchEvidence batch;
         QStringList result_bams;
         std::vector<VariantOrigin> result_variant_origins;
+        std::vector<ClassifiedVariant> variants;
         std::vector<VariantEvidence> disease_panel_results;
         QStringList disease_panel_result_bams;
         std::vector<PhaseEvidence> phase_results;

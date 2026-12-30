@@ -1046,7 +1046,8 @@ double hypergeometric_probability(const int x, const int row_one, const int colu
 
 }  // namespace
 
-std::string evidence_cache_key(const VariantQuery& query, const FilterSettings& filters) {
+std::string evidence_cache_key(const VariantQuery& submitted, const FilterSettings& filters) {
+    const auto query = trimmed_alleles(submitted);
     std::ostringstream key;
     key << contig_key(query.contig) << ':' << query.position << ':'
         << query.reference.size() << ':' << query.reference << ':'
@@ -1174,12 +1175,14 @@ PhaseEvidence EvidenceEngine::phase_pair(
         evidence.reason = "The variants are on different contigs, so no sequenced molecule can link them.";
         return evidence;
     }
-    evidence.genomic_distance = evidence.first.position > evidence.second.position
-        ? evidence.first.position - evidence.second.position
-        : evidence.second.position - evidence.first.position;
+    const auto first_variant = trimmed_alleles(evidence.first);
+    const auto second_variant = trimmed_alleles(evidence.second);
+    evidence.genomic_distance = first_variant.position > second_variant.position
+        ? first_variant.position - second_variant.position
+        : second_variant.position - first_variant.position;
 
-    const auto first_alignments = reader_->get(evidence.first.query_window());
-    const auto second_alignments = reader_->get(evidence.second.query_window());
+    const auto first_alignments = reader_->get(first_variant.query_window());
+    const auto second_alignments = reader_->get(second_variant.query_window());
     struct CalledAlignment {
         const igv::Alignment* alignment{};
         int locus{};
@@ -1197,8 +1200,8 @@ PhaseEvidence EvidenceEngine::phase_pair(
             callable_alignments.push_back(&alignment);
         }
     };
-    collect_calls(first_alignments, evidence.first, 0);
-    collect_calls(second_alignments, evidence.second, 1);
+    collect_calls(first_alignments, first_variant, 0);
+    collect_calls(second_alignments, second_variant, 1);
 
     const auto selected_tag = choose_tag(callable_alignments, filters);
     struct PhaseCall {
@@ -1532,7 +1535,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     };
     std::vector<AlleleCaller> callers;
     callers.reserve(resolved.size());
-    for (const auto& target : resolved) callers.emplace_back(target, alignments);
+    for (const auto& target : resolved) callers.emplace_back(trimmed_alleles(target), alignments);
     std::vector<MoleculeObservations> molecules;
     molecules.reserve(grouped_alignments.size());
     for (const auto& [identifier, records] : grouped_alignments) {
@@ -2106,7 +2109,9 @@ BatchEvidence EvidenceEngine::evaluate(const std::vector<Query>& queries, const 
                     throw std::runtime_error("query REF allele does not match the configured reference (observed " + observed_reference + ")");
                 }
             }
-            batch.results.emplace_back(evaluate_variant(*reader_, variant, filters));
+            auto evidence = evaluate_variant(*reader_, trimmed_alleles(variant), filters);
+            evidence.query = variant;
+            batch.results.emplace_back(std::move(evidence));
         } catch (const std::exception& error) {
             const auto source = std::visit([](const auto& item) { return item.source_text; }, query);
             batch.errors.push_back(source + ": " + error.what());

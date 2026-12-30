@@ -105,7 +105,7 @@ parse_variant <- function(line, allow_annotation = TRUE) {
 
 contig_key <- function(contig) sub("^m$", "mt", sub("^chr", "", tolower(contig)))
 
-# Drop the bases REF and ALT share at the end, then the start, keeping one of each.
+# The same variant without the bases REF and ALT share at the end, then the start, keeping one of each.
 trimmed <- function(query) {
   ref <- strsplit(query$ref, "", fixed = TRUE)[[1L]]
   alt <- strsplit(query$alt, "", fixed = TRUE)[[1L]]
@@ -118,21 +118,59 @@ trimmed <- function(query) {
   ref <- head(ref, length(ref) - tail_size)
   alt <- head(alt, length(alt) - tail_size)
   head_size <- shared_run(ref, alt)
-  list(contig = contig_key(query$contig), position = query$position + head_size,
-       ref = paste(ref[seq_along(ref) > head_size], collapse = ""),
-       alt = paste(alt[seq_along(alt) > head_size], collapse = ""))
+  query$position <- query$position + head_size
+  query$ref <- paste(ref[seq_along(ref) > head_size], collapse = "")
+  query$alt <- paste(alt[seq_along(alt) > head_size], collapse = "")
+  query
+}
+
+# Whether two trimmed alleles are one indel written at two positions of a repeat. That
+# needs the reference between them to repeat the inserted or deleted sequence. The REF
+# alleles give some of it: a base that breaks the repeat rules it out (returns "no"), a
+# fully known stretch proves it ("proven"), otherwise "possible".
+same_indel <- function(left, right) {
+  if (right$position < left$position) {
+    swap <- left
+    left <- right
+    right <- swap
+  }
+  shift <- right$position - left$position
+  insertion <- nchar(left$alt) > nchar(left$ref)
+  inserted_or_deleted <- function(item) {
+    shorter <- if (insertion) item$ref else item$alt
+    longer <- if (insertion) item$alt else item$ref
+    if (nchar(shorter) != 1L || nchar(longer) < 2L || !startsWith(longer, shorter)) return(NULL)
+    strsplit(longer, "", fixed = TRUE)[[1L]][-1L]
+  }
+  unit <- inserted_or_deleted(left)
+  other_unit <- inserted_or_deleted(right)
+  size <- length(unit)
+  if (is.null(unit) || length(other_unit) != size || shift < 1 || shift > 1000) return("no")
+  repeated <- function(offsets) unit[offsets %% size + 1L]
+  if (any(other_unit != repeated(shift + seq_len(size) - 1L))) return("no")
+  bases <- rep.int(NA_character_, shift + if (insertion) 0L else size)
+  # Offsets count from the first base after the left anchor.
+  left_ref <- strsplit(left$ref, "", fixed = TRUE)[[1L]]
+  right_ref <- strsplit(right$ref, "", fixed = TRUE)[[1L]]
+  offsets <- c(seq_along(left_ref) - 2L, shift + seq_along(right_ref) - 2L)
+  known <- c(left_ref, right_ref)
+  inside <- offsets >= 0 & offsets < length(bases)
+  if (any(known[inside] != repeated(offsets[inside]))) return("no")
+  bases[offsets[inside] + 1L] <- known[inside]
+  if (anyNA(bases)) "possible" else "proven"
 }
 
 same_variant <- function(left, right) {
+  if (contig_key(left$contig) != contig_key(right$contig)) return(FALSE)
   a <- trimmed(left)
   b <- trimmed(right)
-  if (identical(a, b)) return(TRUE)
-  # One indel can be written at several positions in a repeat, so matching coding
-  # notation also joins nearby indels of the same net length.
-  net <- nchar(left$alt) - nchar(left$ref)
-  a$contig == b$contig && net != 0L && net == nchar(right$alt) - nchar(right$ref) &&
-    abs(a$position - b$position) <= 1000 && nzchar(left$gene) && toupper(left$gene) == toupper(right$gene) &&
-    nzchar(left$coding_change) && toupper(left$coding_change) == toupper(right$coding_change)
+  if (a$position == b$position && a$ref == b$ref && a$alt == b$alt) return(TRUE)
+  same <- same_indel(a, b)
+  if (same != "possible") return(same == "proven")
+  # The alleles allow it but cannot prove it: the notation must name one event,
+  # which coding notation does only within one transcript.
+  names <- function(item) toupper(c(item$gene, item$coding_change, sub("[.].*$", "", item$transcript)))
+  all(nzchar(names(a))) && all(names(a) == names(b))
 }
 
 load_variants <- function(current, historical) {
@@ -177,7 +215,7 @@ unusable_variant <- function(message) {
 
 samtools_view <- function(samtools, workdir, bam, region = NULL) {
   diagnostics <- tempfile()
-  on.exit(unlink(diagnostics))
+  on.exit(unlink(diagnostics, expand = FALSE))
   if (!is.null(workdir)) {
     previous <- setwd(workdir)
     on.exit(setwd(previous), add = TRUE)
@@ -200,7 +238,7 @@ with_samtools <- function(samtools, bam, action) {
     # name, so BAMs that share a name must not share a directory.
     workdir <- tempfile("bam-seek-")
     if (!dir.create(workdir)) stop("cannot create a temporary directory for the BAM index")
-    on.exit(unlink(workdir, recursive = TRUE))
+    on.exit(unlink(workdir, recursive = TRUE, expand = FALSE))
   }
   action(function(region = NULL) samtools_view(samtools, workdir, bam, region))
 }
@@ -618,46 +656,86 @@ evidence_item <- function(query, counts) {
   sprintf("%s (%s)", annotated_name(query), paste(details, collapse = ", "))
 }
 
+# OTHER reads support neither allele, so they cannot show that a variant is absent.
+informative <- function(counts) !is.null(counts) && counts$informative_read_depth > 0L
+
 alternate_seen <- function(counts) counts$alt_reads > 0L || counts$alt_molecules > 0L
 
 historical_paragraph <- function(groups) {
-  absent <- detected <- uncovered <- character()
+  absent <- detected <- uncovered <- unsupported <- unevaluated <- character()
   for (group in groups) {
     query <- group$query
     counts <- group$counts
-    if (counts$total_read_depth == 0L) {
+    if (is.null(counts)) {
+      unevaluated <- c(unevaluated, variant_label(query))
+    } else if (counts$total_read_depth == 0L) {
       uncovered <- c(uncovered, variant_label(query))
     } else if (alternate_seen(counts)) {
       detected <- c(detected, evidence_item(query, counts))
+    } else if (!informative(counts)) {
+      unsupported <- c(unsupported, variant_label(query))
     } else {
       absent <- c(absent, evidence_item(query, counts))
     }
   }
 
   mutations <- function(labels) paste(natural_list(labels), if (length(labels) > 1L) "mutations" else "mutation")
+  pronoun <- function(labels) if (length(labels) > 1L) "they" else "it"
   sentences <- character()
+  opening <- function(first, later) {
+    if (length(sentences)) later else paste("On automated investigation in BAM-Seek,", first)
+  }
   if (length(absent)) {
     sentences <- paste0("An automated investigation in BAM-Seek does NOT identify the previously reported ",
                         mutations(absent), ".")
   }
   if (length(detected)) {
-    prefix <- if (length(sentences)) "The" else "On automated investigation in BAM-Seek, the"
     verb <- if (length(detected) > 1L) "are" else "is"
-    sentences <- c(sentences, paste0(prefix, " previously reported ", mutations(detected), " ", verb,
+    sentences <- c(sentences, paste0(opening("the", "The"), " previously reported ", mutations(detected), " ", verb,
                                      " seen only below the level of noise of the assay."))
   }
   if (length(uncovered)) {
-    prefix <- if (length(sentences)) "No" else "On automated investigation in BAM-Seek, no"
-    pronoun <- if (length(uncovered) > 1L) "they" else "it"
-    sentences <- c(sentences, paste0(prefix, " reads in the current sample cover the previously reported ",
-                                     mutations(uncovered), ", so ", pronoun, " could not be assessed."))
+    sentences <- c(sentences, paste0(opening("no", "No"), " reads in the current sample cover the previously reported ",
+                                     mutations(uncovered), ", so ", pronoun(uncovered), " could not be assessed."))
+  }
+  if (length(unsupported)) {
+    sentences <- c(sentences, paste0(opening("the", "The"), " reads in the current sample support neither REF nor ALT ",
+                                     "for the previously reported ", mutations(unsupported), ", so ",
+                                     pronoun(unsupported), " could not be assessed."))
+  }
+  if (length(unevaluated)) {
+    sentences <- c(sentences, paste0(opening("the", "The"), " previously reported ", mutations(unevaluated),
+                                     " could not be evaluated in the current sample."))
   }
   paste0("Historical variants not currently called \u2014 ", paste(sentences, collapse = " "))
 }
 
+sum_counts <- function(samples, field) {
+  sum(vapply(samples, function(sample) if (is.null(sample$counts)) 0 else as.numeric(sample$counts[[field]]), numeric(1L)))
+}
+
+sample_names <- function(samples) vapply(samples, `[[`, character(1L), "name")
+
+partial_item <- function(query, previous) {
+  assessed <- vapply(previous, function(sample) informative(sample$counts), logical(1L))
+  sprintf("%s (0 ALT reads across %d of %d historical samples; %.0f total REF reads; not assessable in %s)",
+          annotated_name(query), sum(assessed), length(previous), sum_counts(previous[assessed], "ref_reads"),
+          natural_list(sample_names(previous[!assessed])))
+}
+
+unsupported_item <- function(query, previous) {
+  details <- character()
+  reads <- sum_counts(previous, "other_reads")
+  if (reads > 0) details <- sprintf("%.0f %s supporting neither allele", reads, if (reads == 1) "read" else "reads")
+  unevaluated <- Filter(function(sample) is.null(sample$counts), previous)
+  if (length(unevaluated)) details <- c(details, paste("not evaluated in", natural_list(sample_names(unevaluated))))
+  sprintf("%s (%s)", annotated_name(query), paste(details, collapse = "; "))
+}
+
 comparison_narrative <- function(variants, observations) {
+  # Counts are NULL where a variant could not be evaluated in a BAM.
   lost <- list()
-  paragraphs <- detected <- absent <- uncovered <- character()
+  paragraphs <- detected <- absent <- partial <- uncovered <- unsupported <- character()
   for (index in seq_along(variants)) {
     query <- variants[[index]]
     samples <- observations[[index]]
@@ -668,7 +746,9 @@ comparison_narrative <- function(variants, observations) {
     if (query$origin != "current") next
     previous <- samples[!current]
     if (!length(previous)) next
-    prior <- Filter(function(sample) alternate_seen(sample$counts), previous)
+    prior <- Filter(function(sample) !is.null(sample$counts) && alternate_seen(sample$counts), previous)
+    assessed <- sum(vapply(previous, function(sample) informative(sample$counts), logical(1L)))
+    no_reads <- function(sample) !is.null(sample$counts) && sample$counts$total_read_depth == 0L
     if (length(prior)) {
       supporting <- vapply(prior, function(sample) paste0(sample$name, ": ", evidence_item(query, sample$counts)),
                            character(1L))
@@ -676,14 +756,16 @@ comparison_narrative <- function(variants, observations) {
         paste0(annotated_name(query), " [", natural_list(supporting), "]")
       }
       detected <- c(detected, label)
-    } else if (any(vapply(previous, function(sample) sample$counts$total_read_depth > 0L, logical(1L)))) {
-      count <- length(previous)
-      reads <- sum(vapply(previous, function(sample) sample$counts$ref_reads, numeric(1L)))
-      samples_label <- if (count == 1L) "sample" else "samples"
-      absent <- c(absent, sprintf("%s (0 ALT reads across %d historical %s; %d total REF reads)",
-                                   annotated_name(query), count, samples_label, reads))
-    } else {
+    } else if (assessed == length(previous)) {
+      samples_label <- if (assessed == 1L) "sample" else "samples"
+      absent <- c(absent, sprintf("%s (0 ALT reads across %d historical %s; %.0f total REF reads)",
+                                   annotated_name(query), assessed, samples_label, sum_counts(previous, "ref_reads")))
+    } else if (assessed > 0L) {
+      partial <- c(partial, partial_item(query, previous))
+    } else if (all(vapply(previous, no_reads, logical(1L)))) {
       uncovered <- c(uncovered, variant_label(query))
+    } else {
+      unsupported <- c(unsupported, unsupported_item(query, previous))
     }
   }
 
@@ -710,16 +792,32 @@ comparison_narrative <- function(variants, observations) {
       "patient shows that the ", natural_list(absent), ending
     ))
   }
-  if (length(uncovered)) {
-    ending <- if (length(uncovered) > 1L) {
+  if (length(partial)) {
+    ending <- if (length(partial) > 1L) {
+      " variants reported in the current sample. Because not every previous sample could be assessed, whether they are new mutations for this patient could not be determined."
+    } else {
+      " variant reported in the current sample. Because not every previous sample could be assessed, whether it is a new mutation for this patient could not be determined."
+    }
+    paragraphs <- c(paragraphs, paste0(
+      "Not seen, but not every previous sample could be assessed \u2014 An automated review in BAM-Seek of sequence reads from ",
+      "previous samples from this patient finds no ALT reads for the ", natural_list(partial), ending
+    ))
+  }
+  unassessable <- function(opening, labels) {
+    if (!length(labels)) return(character())
+    ending <- if (length(labels) > 1L) {
       " variants reported in the current sample, so whether they were present previously could not be assessed."
     } else {
       " variant reported in the current sample, so whether it was present previously could not be assessed."
     }
-    paragraphs <- c(paragraphs, paste0(
-      "Not assessable in previous samples \u2014 No reads in any previous sample from this patient cover the ",
-      natural_list(uncovered), ending
-    ))
+    paste0(opening, natural_list(labels), ending)
+  }
+  sentences <- c(
+    unassessable("No reads in any previous sample from this patient cover the ", uncovered),
+    unassessable("No read in any previous sample from this patient supports REF or ALT for the ", unsupported)
+  )
+  if (length(sentences)) {
+    paragraphs <- c(paragraphs, paste("Not assessable in previous samples \u2014", paste(sentences, collapse = " ")))
   }
   if (!length(paragraphs)) return("No comparison-specific narrative was generated.")
   paste(paragraphs, collapse = "\n\n")
@@ -736,6 +834,9 @@ bam_name <- function(bam) basename(if (startsWith(bam, "https://")) sub("[?#].*$
 read_variant_counts <- function(view, query, target, contig_length, options) {
   end <- query$position - 1L + nchar(query$ref)
   if (end > contig_length) unusable_variant("query is outside the contig bounds")
+  # Padding must not change which reads are callable.
+  query <- trimmed(query)
+  end <- query$position - 1L + nchar(query$ref)
   region <- sprintf("{%s}:%.0f-%.0f", target, max(1, query$position - 8), min(contig_length, end + 8))
   reads <- lapply(view(region), parse_alignment)
   count_variant(reads, query, options)
@@ -748,7 +849,7 @@ variant_row <- function(bam, current, query) {
 }
 
 evaluate_bam <- function(samtools, bam, current, variants, output, options) {
-  # Each result is an observation, or a message when the variant had to be skipped.
+  # Each result is an observation. A skipped variant has a problem and no counts.
   tryCatch(with_samtools(samtools, bam, function(view) {
     contigs <- read_contigs(view, bam)
     lapply(variants, function(query) {
@@ -756,7 +857,10 @@ evaluate_bam <- function(samtools, bam, current, variants, output, options) {
         target <- resolve_contig(query$contig, names(contigs))
         read_variant_counts(view, query, target, contigs[[target]], options)
       }, unusable_variant = conditionMessage)
-      if (is.character(counts)) return(paste0(bam_name(bam), ": ", variant_label(query), ": ", counts))
+      if (is.character(counts)) {
+        return(list(name = bam_name(bam), current = current,
+                    problem = paste0(bam_name(bam), ": ", variant_label(query), ": ", counts)))
+      }
       row <- c(variant_row(bam, current, query), counts)
       write_tsv_row(unlist(row[table_fields]), output)
       list(name = bam_name(bam), current = current, counts = counts)
@@ -775,7 +879,8 @@ write_reports <- function(out_prefix, fields, write_counts) {
   narrative_path <- paste0(out_prefix, ".narrative.txt")
   stage <- paste0(out_prefix, ".bam-seek-tmp")
   if (!dir.create(stage, showWarnings = FALSE)) stop(paste("cannot create report staging directory:", stage))
-  on.exit(unlink(stage, recursive = TRUE), add = TRUE)
+  # Without expand = FALSE, a prefix with [, * or ? could match another report's directory.
+  on.exit(unlink(stage, recursive = TRUE, expand = FALSE), add = TRUE)
   for (path in c(counts_path, narrative_path)) {
     link <- Sys.readlink(path)
     if (file.exists(path) || (!is.na(link) && nzchar(link))) stop(paste("report already exists:", path))
@@ -792,7 +897,7 @@ write_reports <- function(out_prefix, fields, write_counts) {
   tryCatch(writeLines(enc2utf8(narrative), output, useBytes = TRUE), finally = close(output))
   if (!file.rename(counts_temp, counts_path)) stop(paste("cannot publish counts:", counts_path))
   if (!file.rename(narrative_temp, narrative_path)) {
-    unlink(counts_path)
+    unlink(counts_path, expand = FALSE)
     stop(paste("cannot publish narrative:", narrative_path))
   }
   cat("Counts: ", counts_path, "\nNarrative: ", narrative_path, "\n", sep = "")
@@ -808,9 +913,10 @@ run_report <- function(options) {
     samples <- lapply(seq_along(bams), function(index) {
       evaluate_bam(samtools, bams[index], !is.null(options$current_bam) && index == 1L, variants, output, options)
     })
-    skipped <<- c(skipped, unlist(lapply(samples, Filter, f = is.character)))
-    observations <- lapply(seq_along(variants), function(index) Filter(is.list, lapply(samples, `[[`, index)))
-    if (!any(lengths(observations))) stop(paste(c("no variant could be evaluated", skipped), collapse = "\n"))
+    results <- do.call(c, samples)
+    skipped <<- c(skipped, unlist(lapply(results, `[[`, "problem")))
+    observations <- lapply(seq_along(variants), function(index) lapply(samples, `[[`, index))
+    if (all(vapply(results, function(result) is.null(result$counts), logical(1L)))) stop(paste(c("no variant could be evaluated", skipped), collapse = "\n"))
     narrative <- comparison_narrative(variants, observations)
     if (length(skipped)) {
       narrative <- paste0(narrative, "\n\n", paste(c("Not evaluated \u2014 these inputs were skipped:",

@@ -24,6 +24,11 @@ struct VariantQuery {
     [[nodiscard]] igv::GenomicInterval query_window(std::int64_t padding = 8) const;
 };
 
+// The same variant without the bases REF and ALT share at the end, then at the
+// start, keeping at least one base of each: 100 AC>AT becomes 101 C>T. Evidence
+// is counted on this form, so padding does not change which reads are callable.
+[[nodiscard]] VariantQuery trimmed_alleles(VariantQuery query);
+
 struct ClinicalVariantMapping {
     std::string gene;
     std::string transcript;

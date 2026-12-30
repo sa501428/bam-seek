@@ -4,7 +4,7 @@ Use the variant-report scripts for your own variant lists. Use the disease-panel
 
 ## Setup
 
-Put `samtools` 1.10 or later on your `PATH` and use Python 3.10+ or Rscript. Each script is self-contained, so you can copy just the `.py` or `.R` file for the workflow you want. The Python scripts use the standard library, and the R scripts use base R. Neither workflow requires a BAM Seek build.
+Put `samtools` 1.10 or later on your `PATH` and use Python 3.10+ or R 4.0+ (`Rscript`). Each script is self-contained, so you can copy just the `.py` or `.R` file for the workflow you want. The Python scripts use the standard library, and the R scripts use base R. Neither workflow requires a BAM Seek build.
 
 Use coordinate-sorted BAMs with neighboring BAI or CSI indexes. Indexed HTTPS BAMs also work when supported by your `samtools` installation; their indexes are downloaded to a temporary directory for each BAM and removed afterwards. Use one genome build throughout a run and enter variants on that build. **The fixed disease panel requires GRCh37/hg19 BAMs.**
 
@@ -96,7 +96,7 @@ Expect **15 data rows** from five distinct variants × three BAMs. JAK2 has orig
 
 ### Repeated and unusable variants
 
-Two lines are the same variant when chromosome (with or without `chr`), position, REF, and ALT match after removing shared padding bases. Indels of the same net length within 1 kb also match when their gene and coding notation match, because a repeat lets one indel be written at several positions. Variants that share only a protein label, such as `p.?`, stay separate.
+Two lines are the same variant when chromosome (with or without `chr`), position, REF, and ALT match after removing shared padding bases. Reads are counted on that trimmed form, so the order of equivalent lines does not change the counts. A repeat lets one indel be written at several positions: two spellings match when their REF alleles show that they give the same sequence. When the REF alleles allow this but leave bases between them unknown, the gene, coding notation, and transcript (ignoring its version) must also match, within 1 kb. Variants that share only a protein label such as `p.?`, or only their coding notation, stay separate.
 
 A line that cannot be parsed, such as a multiallelic VCF record or a clinical name without a genomic allele, is skipped. So is a variant whose contig is missing from a BAM or whose position is outside it; that BAM–variant pair has no TSV row. Each skipped input is printed as a warning and listed under **Not evaluated** at the end of the narrative, so check that section before relying on a report. The run fails if nothing can be evaluated, or if a BAM cannot be read.
 
@@ -104,7 +104,7 @@ A line that cannot be parsed, such as a multiallelic VCF record or a clinical na
 
 The TSV includes REF, ALT, and OTHER read and molecule counts, total and informative depths, REF and ALT strand counts, and alignment-filter counts. VAFs are fractions from 0 to 1, with `NA` for zero informative depth. The `bam` column identifies the supplied path or URL.
 
-The narrative groups current-only variants by prior ALT evidence, zero observed prior ALT reads, or lack of prior callable reads. If a current BAM is supplied, it also summarizes evidence for historical-only variants in that BAM.
+The narrative groups current-only variants by prior ALT evidence, zero observed prior ALT reads, or lack of prior callable reads. It calls a variant completely new only when every historical BAM has REF reads and no ALT reads for it. When some BAMs have no reads, only OTHER reads, or could not be evaluated, it names them and draws no conclusion about whether the variant is new. If a current BAM is supplied, it also summarizes evidence for historical-only variants in that BAM.
 
 For example, show the columns for alternate read and molecule counts alongside the BAM and locus.
 

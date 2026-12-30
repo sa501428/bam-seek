@@ -5,7 +5,7 @@ import argparse
 from collections import Counter, defaultdict
 import csv
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import os
 from pathlib import Path
@@ -121,25 +121,60 @@ def contig_key(contig):
 
 
 def trimmed(variant):
-    # Drop the bases REF and ALT share at the end, then the start, keeping one of each.
+    """The same variant without the bases REF and ALT share at the end, then the start, keeping one of each."""
     position, ref, alt = variant.position, variant.ref, variant.alt
     while min(len(ref), len(alt)) > 1 and ref[-1] == alt[-1]:
         ref, alt = ref[:-1], alt[:-1]
     while min(len(ref), len(alt)) > 1 and ref[0] == alt[0]:
         position, ref, alt = position + 1, ref[1:], alt[1:]
-    return contig_key(variant.contig), position, ref, alt
+    return replace(variant, position=position, ref=ref, alt=alt)
+
+
+def same_indel(left, right):
+    """Whether two trimmed alleles are one indel written at two positions of a repeat.
+
+    That needs the reference between them to repeat the inserted or deleted sequence.
+    The REF alleles give some of it: a base that breaks the repeat rules it out
+    (returns "no"), a fully known stretch proves it ("proven"), otherwise "possible".
+    """
+    if right.position < left.position:
+        left, right = right, left
+    shift = right.position - left.position
+    insertion = len(left.alt) > len(left.ref)
+    units = []
+    for item in (left, right):
+        shorter, longer = (item.ref, item.alt) if insertion else (item.alt, item.ref)
+        if len(shorter) != 1 or len(longer) < 2 or longer[0] != shorter:
+            return "no"
+        units.append(longer[1:])
+    unit, other_unit = units
+    size = len(unit)
+    if not 1 <= shift <= 1000 or other_unit != "".join(unit[(shift + i) % size] for i in range(size)):
+        return "no"
+    known = {}
+    for item in (left, right):
+        for pos, base in enumerate(item.ref, item.position):
+            if known.setdefault(pos, base) != base:
+                return "no"
+    bases = [known.get(left.position + 1 + i) for i in range(shift + (0 if insertion else size))]
+    if any(base is not None and base != unit[i % size] for i, base in enumerate(bases)):
+        return "no"
+    return "possible" if None in bases else "proven"
 
 
 def same_variant(left, right):
+    if contig_key(left.contig) != contig_key(right.contig):
+        return False
     a, b = trimmed(left), trimmed(right)
-    if a == b:
+    if (a.position, a.ref, a.alt) == (b.position, b.ref, b.alt):
         return True
-    # One indel can be written at several positions in a repeat, so matching coding
-    # notation also joins nearby indels of the same net length.
-    net = len(left.alt) - len(left.ref)
-    return bool(a[0] == b[0] and net and net == len(right.alt) - len(right.ref) and abs(a[1] - b[1]) <= 1000
-                and left.gene and left.gene.upper() == right.gene.upper()
-                and left.coding_change and left.coding_change.upper() == right.coding_change.upper())
+    same = same_indel(a, b)
+    if same != "possible":
+        return same == "proven"
+    # The alleles allow it but cannot prove it: the notation must name one event,
+    # which coding notation does only within one transcript.
+    names = [(item.gene.upper(), item.coding_change.upper(), item.transcript.upper().split(".")[0]) for item in (a, b)]
+    return all(names[0]) and names[0] == names[1]
 
 
 def load_variants(current, historical, skipped):
@@ -554,41 +589,78 @@ def evidence_item(variant, counts):
     return f"{annotated_name(variant)} ({', '.join(details)})"
 
 
+def informative(counts):
+    # OTHER reads support neither allele, so they cannot show that a variant is absent.
+    return counts is not None and counts["informative_read_depth"] > 0
+
+
 def alternate_seen(counts):
     return counts["alt_reads"] > 0 or counts["alt_molecules"] > 0
 
 
 def historical_paragraph(groups):
-    absent, detected, uncovered = [], [], []
+    absent, detected, uncovered, unsupported, unevaluated = [], [], [], [], []
     for variant, counts in groups:
-        if not counts["total_read_depth"]:
+        if counts is None:
+            unevaluated.append(variant_label(variant))
+        elif not counts["total_read_depth"]:
             uncovered.append(variant_label(variant))
         elif alternate_seen(counts):
             detected.append(evidence_item(variant, counts))
+        elif not informative(counts):
+            unsupported.append(variant_label(variant))
         else:
             absent.append(evidence_item(variant, counts))
 
     def mutations(labels):
         return natural_list(labels) + (" mutations" if len(labels) > 1 else " mutation")
 
+    def pronoun(labels):
+        return "they" if len(labels) > 1 else "it"
+
+    def opening(word):
+        return word.capitalize() if sentences else f"On automated investigation in BAM-Seek, {word}"
+
     sentences = []
     if absent:
         sentences.append("An automated investigation in BAM-Seek does NOT identify the previously reported "
                          + mutations(absent) + ".")
     if detected:
-        prefix = "The" if sentences else "On automated investigation in BAM-Seek, the"
         verb = "are" if len(detected) > 1 else "is"
-        sentences.append(f"{prefix} previously reported {mutations(detected)} {verb} seen only below the level of noise of the assay.")
+        sentences.append(f"{opening('the')} previously reported {mutations(detected)} {verb} seen only below the level of noise of the assay.")
     if uncovered:
-        prefix = "No" if sentences else "On automated investigation in BAM-Seek, no"
-        pronoun = "they" if len(uncovered) > 1 else "it"
-        sentences.append(f"{prefix} reads in the current sample cover the previously reported {mutations(uncovered)}, "
-                         f"so {pronoun} could not be assessed.")
+        sentences.append(f"{opening('no')} reads in the current sample cover the previously reported {mutations(uncovered)}, "
+                         f"so {pronoun(uncovered)} could not be assessed.")
+    if unsupported:
+        sentences.append(f"{opening('the')} reads in the current sample support neither REF nor ALT for the previously reported "
+                         f"{mutations(unsupported)}, so {pronoun(unsupported)} could not be assessed.")
+    if unevaluated:
+        sentences.append(f"{opening('the')} previously reported {mutations(unevaluated)} could not be evaluated in the current sample.")
     return "Historical variants not currently called — " + " ".join(sentences)
 
 
+def partial_item(variant, previous):
+    assessed = [counts for _, counts in previous if informative(counts)]
+    others = [name for name, counts in previous if not informative(counts)]
+    reads = sum(counts["ref_reads"] for counts in assessed)
+    return (f"{annotated_name(variant)} (0 ALT reads across {len(assessed)} of {len(previous)} historical samples; "
+            f"{reads} total REF reads; not assessable in {natural_list(others)})")
+
+
+def unsupported_item(variant, previous):
+    details = []
+    reads = sum(counts["other_reads"] for _, counts in previous if counts is not None)
+    if reads:
+        details.append(f"{reads} read{'' if reads == 1 else 's'} supporting neither allele")
+    unevaluated = [name for name, counts in previous if counts is None]
+    if unevaluated:
+        details.append(f"not evaluated in {natural_list(unevaluated)}")
+    return f"{annotated_name(variant)} ({'; '.join(details)})"
+
+
 def comparison_narrative(variants, observations):
-    paragraphs, lost, detected, absent, uncovered = [], [], [], [], []
+    # Counts are None where a variant could not be evaluated in a BAM.
+    paragraphs, lost, detected, absent, partial, uncovered, unsupported = [], [], [], [], [], [], []
     for variant, samples in zip(variants, observations):
         if variant.origin == "historical":
             lost.extend((variant, counts) for _, current, counts in samples if current)
@@ -597,18 +669,23 @@ def comparison_narrative(variants, observations):
         previous = [(name, counts) for name, current, counts in samples if not current]
         if not previous:
             continue
-        supporting = [f"{name}: {evidence_item(variant, counts)}" for name, counts in previous if alternate_seen(counts)]
+        supporting = [f"{name}: {evidence_item(variant, counts)}" for name, counts in previous
+                      if counts is not None and alternate_seen(counts)]
+        assessed = sum(informative(counts) for _, counts in previous)
         if supporting:
             detected.append(supporting[0] if len(supporting) == 1
                             else f"{annotated_name(variant)} [{natural_list(supporting)}]")
-        elif any(counts["total_read_depth"] for _, counts in previous):
-            count = len(previous)
+        elif assessed == len(previous):
             reads = sum(counts["ref_reads"] for _, counts in previous)
-            samples_label = "sample" if count == 1 else "samples"
-            absent.append(f"{annotated_name(variant)} (0 ALT reads across {count} historical {samples_label}; "
+            samples_label = "sample" if assessed == 1 else "samples"
+            absent.append(f"{annotated_name(variant)} (0 ALT reads across {assessed} historical {samples_label}; "
                           f"{reads} total REF reads)")
-        else:
+        elif assessed:
+            partial.append(partial_item(variant, previous))
+        elif all(counts is not None and not counts["total_read_depth"] for _, counts in previous):
             uncovered.append(variant_label(variant))
+        else:
+            unsupported.append(unsupported_item(variant, previous))
 
     if lost:
         paragraphs.append(historical_paragraph(lost))
@@ -628,14 +705,26 @@ def comparison_narrative(variants, observations):
         )
         paragraphs.append("Completely new variants — An automated review in BAM-Seek of sequence reads from all previous samples from this "
                           "patient shows that the " + natural_list(absent) + ending)
-    if uncovered:
+    if partial:
         ending = (
-            " variants reported in the current sample, so whether they were present previously could not be assessed."
-            if len(uncovered) > 1 else
-            " variant reported in the current sample, so whether it was present previously could not be assessed."
+            " variants reported in the current sample. Because not every previous sample could be assessed, whether they are new mutations for this patient could not be determined."
+            if len(partial) > 1 else
+            " variant reported in the current sample. Because not every previous sample could be assessed, whether it is a new mutation for this patient could not be determined."
         )
-        paragraphs.append("Not assessable in previous samples — No reads in any previous sample from this patient cover the "
-                          + natural_list(uncovered) + ending)
+        paragraphs.append("Not seen, but not every previous sample could be assessed — An automated review in BAM-Seek of sequence reads from "
+                          "previous samples from this patient finds no ALT reads for the " + natural_list(partial) + ending)
+    sentences = []
+    for opening, labels in (("No reads in any previous sample from this patient cover the ", uncovered),
+                            ("No read in any previous sample from this patient supports REF or ALT for the ", unsupported)):
+        if labels:
+            ending = (
+                " variants reported in the current sample, so whether they were present previously could not be assessed."
+                if len(labels) > 1 else
+                " variant reported in the current sample, so whether it was present previously could not be assessed."
+            )
+            sentences.append(opening + natural_list(labels) + ending)
+    if sentences:
+        paragraphs.append("Not assessable in previous samples — " + " ".join(sentences))
     return "\n\n".join(paragraphs) or "No comparison-specific narrative was generated."
 
 
@@ -647,6 +736,9 @@ def read_variant_counts(view, variant, target, contig_length, options):
     end = variant.start + len(variant.ref)
     if end > contig_length:
         raise UnusableVariant("query is outside the contig bounds")
+    # Padding must not change which reads are callable.
+    variant = trimmed(variant)
+    end = variant.start + len(variant.ref)
     region = f"{{{target}}}:{max(1, variant.position - 8)}-{min(contig_length, end + 8)}"
     reads = [Alignment(line) for line in view(region)]
     return count_variant(reads, variant, options)
@@ -668,6 +760,7 @@ def evaluate_bam(samtools, bam, is_current, variants, observations, skipped, wri
                     counts = read_variant_counts(view, variant, target, contigs[target], options)
                 except UnusableVariant as error:
                     skipped.append(f"{bam_name(bam)}: {variant_label(variant)}: {error}")
+                    samples.append((bam_name(bam), is_current, None))
                     continue
                 samples.append((bam_name(bam), is_current, counts))
                 row = variant_row(bam, is_current, variant)
@@ -719,7 +812,7 @@ def run_report(options):
             evaluate_bam(samtools, options.current_bam, True, variants, observations, skipped, writer, options)
         for bam in options.historical_bam:
             evaluate_bam(samtools, bam, False, variants, observations, skipped, writer, options)
-        if not any(observations):
+        if all(counts is None for samples in observations for _, _, counts in samples):
             raise ValueError("\n".join(["no variant could be evaluated", *skipped]))
         narrative = comparison_narrative(variants, observations)
         if skipped:

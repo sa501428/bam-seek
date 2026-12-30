@@ -86,6 +86,23 @@ int main() {
         std::cerr << "Variant identity failed\n";
         return EXIT_FAILURE;
     }
+    // Same notation, but the REF bases break the repeat, or the sequences differ.
+    const auto deletion = [](const char* transcript, const std::int64_t position, const char* reference, const char* alternate) {
+        return bamseek::VariantQuery{"x", "chr1", position, reference, alternate, "G", transcript, "c.5del", {}, {}};
+    };
+    const auto base = deletion("NM_1.2", 100, "TT", "T");
+    if (bamseek::same_annotated_variant(base, deletion("NM_1.2", 300, "CG", "C"))
+        || bamseek::same_annotated_variant(base, deletion("NM_1.2", 105, "CT", "C"))
+        // The bases between are unknown: one transcript is needed to join them.
+        || bamseek::same_annotated_variant(base, deletion("NM_2.1", 105, "TT", "T"))
+        || bamseek::same_annotated_variant(base, deletion("", 105, "TT", "T"))
+        || !bamseek::same_annotated_variant(base, deletion("NM_1.3", 105, "TT", "T"))
+        // Insertions: AGC after 100 and CAG after 102 only match across a repeat.
+        || !bamseek::same_annotated_variant(deletion("NM_1", 100, "T", "TCAG"), deletion("NM_1", 103, "G", "GCAG"))
+        || bamseek::same_annotated_variant(deletion("NM_1", 100, "T", "TCAG"), deletion("NM_1", 102, "A", "ACAG"))) {
+        std::cerr << "Variant identity failed\n";
+        return EXIT_FAILURE;
+    }
 
     const auto current_b = variant("NOTCH1", "c.7330C>T", "p.Q2444*", "chr9", 139390860);
     const std::vector<bamseek::ComparativeEvidence> results{
@@ -204,6 +221,27 @@ int main() {
             std::cerr << "Read/molecule count rule failed: " << problem << '\n' << *text << '\n';
             return EXIT_FAILURE;
         }
+    }
+
+    // OTHER reads and missing lookups cannot show that a variant is absent.
+    auto other_only = evidence(current_b, "old-G.bam", false, bamseek::VariantOrigin::current, 0, 0, 0);
+    other_only.evidence.counts.other_reads = 20;
+    auto missing = evidence(current_b, "old-H.bam", false, bamseek::VariantOrigin::current, 0, 0, 0);
+    missing.evaluated = false;
+    auto lost_other = evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 0, 0);
+    lost_other.evidence.counts.other_reads = 20;
+    auto lost_missing = evidence(historical_second, "current.bam", true, bamseek::VariantOrigin::historical, 0, 0, 0);
+    lost_missing.evaluated = false;
+    const auto unsupported = bamseek::comparison_narrative({other_only, missing, lost_other, lost_missing});
+    const auto partial = bamseek::comparison_narrative({
+        evidence(current_b, "old-A.bam", false, bamseek::VariantOrigin::current, 0, 500, 0), other_only, missing,
+        evidence(current_b, "old-I.bam", false, bamseek::VariantOrigin::current, 0, 800, 0)});
+    if (unsupported != "Historical variants not currently called — On automated investigation in BAM-Seek, the reads in the current sample support neither REF nor ALT for the previously reported TET2 c.5162T>G (p.L1721W) mutation, so it could not be assessed. The previously reported ASXL1 c.1934dupG (p.G646Wfs*12) mutation could not be evaluated in the current sample.\n\n"
+            "Not assessable in previous samples — No read in any previous sample from this patient supports REF or ALT for the NOTCH1 c.7330C>T (20 reads supporting neither allele; not evaluated in old-H.bam) variant reported in the current sample, so whether it was present previously could not be assessed."
+        || partial.find("NOTCH1 c.7330C>T (0 ALT reads across 2 of 4 historical samples; 1300 total REF reads; not assessable in old-G.bam and old-H.bam) variant reported in the current sample. Because not every previous sample could be assessed, whether it is a new mutation for this patient could not be determined.") == std::string::npos
+        || partial.find("Completely new") != std::string::npos) {
+        std::cerr << "Incomplete evidence wording failed\n" << unsupported << "\n\n" << partial << '\n';
+        return EXIT_FAILURE;
     }
 
     bamseek::PhaseEvidence cis_phase;
