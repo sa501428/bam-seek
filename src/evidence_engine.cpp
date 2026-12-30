@@ -1343,8 +1343,14 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     const int minimum_marker_base_quality = std::max(30, filters.minimum_base_quality);
     const int minimum_marker_mapping_quality = std::max(30, filters.minimum_mapping_quality);
 
-    std::vector<VariantQuery> resolved = variants;
-    for (auto& variant : resolved) {
+    // Keep the first submitted spelling for display, but use one trimmed
+    // coordinate system for recruitment, marker exclusion and allele calls.
+    const auto target_key = [](const VariantQuery& query) {
+        return std::tie(query.contig, query.position, query.reference, query.alternate);
+    };
+    std::map<std::tuple<std::string, std::int64_t, std::string, std::string>, VariantQuery> submitted;
+    std::vector<VariantQuery> resolved;
+    for (auto variant : variants) {
         validate_variant_shape(variant);
         const auto contig = resolve_contig(reader_->sequences(), variant.contig);
         if (!contig) throw std::invalid_argument("Dev local phasing contig is not present in the alignment header: " + variant.contig);
@@ -1356,15 +1362,14 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
             || variant.position + static_cast<std::int64_t>(variant.reference.size()) > sequence->length) {
             throw std::invalid_argument("Dev local phasing variant is outside the contig bounds.");
         }
+        auto target = trimmed_alleles(variant);
+        if (submitted.try_emplace(target_key(target), std::move(variant)).second) {
+            resolved.push_back(std::move(target));
+        }
     }
-    std::sort(resolved.begin(), resolved.end(), [](const auto& left, const auto& right) {
-        return std::tie(left.contig, left.position, left.reference, left.alternate)
-            < std::tie(right.contig, right.position, right.reference, right.alternate);
+    std::sort(resolved.begin(), resolved.end(), [&](const auto& left, const auto& right) {
+        return target_key(left) < target_key(right);
     });
-    resolved.erase(std::unique(resolved.begin(), resolved.end(), [](const auto& left, const auto& right) {
-        return left.contig == right.contig && left.position == right.position
-            && left.reference == right.reference && left.alternate == right.alternate;
-    }), resolved.end());
     if (resolved.size() < 2) return {};
 
     std::vector<igv::Alignment> alignments;
@@ -1535,7 +1540,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     };
     std::vector<AlleleCaller> callers;
     callers.reserve(resolved.size());
-    for (const auto& target : resolved) callers.emplace_back(trimmed_alleles(target), alignments);
+    for (const auto& target : resolved) callers.emplace_back(target, alignments);
     std::vector<MoleculeObservations> molecules;
     molecules.reserve(grouped_alignments.size());
     for (const auto& [identifier, records] : grouped_alignments) {
@@ -1805,8 +1810,8 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     for (std::size_t first = 0; first < resolved.size(); ++first) {
         for (std::size_t second = first + 1; second < resolved.size(); ++second) {
             DevLocalPhaseEvidence evidence;
-            evidence.first = resolved[first];
-            evidence.second = resolved[second];
+            evidence.first = submitted.at(target_key(resolved[first]));
+            evidence.second = submitted.at(target_key(resolved[second]));
             evidence.gene = resolved[first].gene.empty() ? resolved[second].gene : resolved[first].gene;
             evidence.discovered_snps = static_cast<int>(markers.size());
             evidence.common_snps = static_cast<int>(common_markers.size());

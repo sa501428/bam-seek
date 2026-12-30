@@ -28,6 +28,7 @@ TABLE_FIELDS = (
 )
 TRANSCRIPT = re.compile(r"^(?:ENST|ENSMUST|[NX][MR]_|LRG_)", re.I)
 CIGAR = re.compile(r"([0-9]+)([MIDNSHP=X])")
+MAXIMUM_SHIFT = 1000
 
 
 class UnusableVariant(ValueError):
@@ -149,7 +150,7 @@ def same_indel(left, right):
         units.append(longer[1:])
     unit, other_unit = units
     size = len(unit)
-    if not 1 <= shift <= 1000 or other_unit != "".join(unit[(shift + i) % size] for i in range(size)):
+    if not 1 <= shift <= MAXIMUM_SHIFT or other_unit != "".join(unit[(shift + i) % size] for i in range(size)):
         return "no"
     known = {}
     for item in (left, right):
@@ -162,19 +163,77 @@ def same_indel(left, right):
     return "possible" if None in bases else "proven"
 
 
-def same_variant(left, right):
-    if contig_key(left.contig) != contig_key(right.contig):
-        return False
-    a, b = trimmed(left), trimmed(right)
+def sequence_match(a, b):
+    if contig_key(a.contig) != contig_key(b.contig):
+        return "no"
     if (a.position, a.ref, a.alt) == (b.position, b.ref, b.alt):
-        return True
-    same = same_indel(a, b)
-    if same != "possible":
-        return same == "proven"
-    # The alleles allow it but cannot prove it: the notation must name one event,
-    # which coding notation does only within one transcript.
+        return "proven"
+    if len(a.ref) == len(a.alt) or len(b.ref) == len(b.alt):
+        return "no"
+    return same_indel(a, b)
+
+
+def matching_annotation(a, b):
     names = [(item.gene.upper(), item.coding_change.upper(), item.transcript.upper().split(".")[0]) for item in (a, b)]
     return all(names[0]) and names[0] == names[1]
+
+
+def classify_variants(variants):
+    # Prefer the leftmost trimmed allele, then the least padded spelling.
+    alleles = [trimmed(item) for item in variants]
+    first = sorted(range(len(variants)), key=lambda i: (
+        alleles[i].position, len(variants[i].ref), variants[i].position,
+        variants[i].contig, variants[i].ref, variants[i].alt))
+    queries = [variants[i] for i in first]
+    alleles = [alleles[i] for i in first]
+
+    # Retain every spelling. A middle one may prove two shifts even when
+    # the endpoints alone cannot establish that the repeat is continuous.
+    group = list(range(len(queries)))
+    for i, a in enumerate(alleles):
+        for j in range(i + 1, len(queries)):
+            if alleles[j].position - a.position > MAXIMUM_SHIFT:
+                break
+            if group[i] != group[j] and sequence_match(a, alleles[j]) == "proven":
+                keep, remove = sorted((group[i], group[j]))
+                group = [keep if entry == remove else entry for entry in group]
+
+    def merge_metadata(target, source):
+        for field in METADATA:
+            if not getattr(target, field):
+                setattr(target, field, getattr(source, field))
+
+    # The annotation known for each group, held by its leftmost spelling.
+    known = [replace(query) for query in queries]
+    for i, representative in enumerate(group):
+        if i != representative:
+            merge_metadata(known[representative], known[i])
+
+    # Only compare representatives across gaps in the known sequence.
+    representatives = []
+    for i in range(len(queries)):
+        if group[i] != i:
+            continue
+        for j in representatives:
+            if (alleles[i].position - alleles[j].position <= MAXIMUM_SHIFT
+                    and matching_annotation(known[j], known[i])
+                    and sequence_match(alleles[j], alleles[i]) == "possible"):
+                merge_metadata(known[j], known[i])
+                group = [j if entry == i else entry for entry in group]
+                break
+        else:
+            representatives.append(i)
+
+    # Show each group as the current list wrote it, so that a historical
+    # spelling never replaces a current position or label.
+    shown, order = {}, {}
+    for i in sorted(range(len(queries)), key=lambda i: queries[i].origin != "current"):
+        target = shown.setdefault(group[i], replace(queries[i]))
+        merge_metadata(target, queries[i])
+        if target.origin != queries[i].origin:
+            target.origin = "both"
+        order[group[i]] = min(order.get(group[i], first[i]), first[i])
+    return [shown[i] for i in sorted(shown, key=order.__getitem__)]
 
 
 def load_variants(current, historical, skipped):
@@ -192,19 +251,11 @@ def load_variants(current, historical, skipped):
                 except ValueError as error:
                     skipped.append(f"{path}:{number}: {error}")
                     continue
-                previous = next((item for item in variants if same_variant(item, query)), None)
-                if previous is None:
-                    query.origin = origin
-                    variants.append(query)
-                else:
-                    for field in METADATA:
-                        if not getattr(previous, field):
-                            setattr(previous, field, getattr(query, field))
-                    if previous.origin != origin:
-                        previous.origin = "both"
+                query.origin = origin
+                variants.append(query)
     if not variants:
         raise ValueError("\n".join(["no usable variants found in the input lists", *skipped]))
-    return variants
+    return classify_variants(variants)
 
 
 def samtools_view(samtools, workdir, bam, *args):
@@ -660,7 +711,8 @@ def unsupported_item(variant, previous):
 
 def comparison_narrative(variants, observations):
     # Counts are None where a variant could not be evaluated in a BAM.
-    paragraphs, lost, detected, absent, partial, uncovered, unsupported = [], [], [], [], [], [], []
+    paragraphs, lost, detected, absent, partial = [], [], [], [], []
+    uncovered, unsupported, unevaluated = [], [], []
     for variant, samples in zip(variants, observations):
         if variant.origin == "historical":
             lost.extend((variant, counts) for _, current, counts in samples if current)
@@ -682,6 +734,8 @@ def comparison_narrative(variants, observations):
                           f"{reads} total REF reads)")
         elif assessed:
             partial.append(partial_item(variant, previous))
+        elif all(counts is None for _, counts in previous):
+            unevaluated.append(unsupported_item(variant, previous))
         elif all(counts is not None and not counts["total_read_depth"] for _, counts in previous):
             uncovered.append(variant_label(variant))
         else:
@@ -715,7 +769,8 @@ def comparison_narrative(variants, observations):
                           "previous samples from this patient finds no ALT reads for the " + natural_list(partial) + ending)
     sentences = []
     for opening, labels in (("No reads in any previous sample from this patient cover the ", uncovered),
-                            ("No read in any previous sample from this patient supports REF or ALT for the ", unsupported)):
+                            ("No read in the evaluated previous samples supports REF or ALT for the ", unsupported),
+                            ("No previous sample could be evaluated for the ", unevaluated)):
         if labels:
             ending = (
                 " variants reported in the current sample, so whether they were present previously could not be assessed."

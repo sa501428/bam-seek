@@ -135,6 +135,14 @@ int main() {
         return batch.results.empty() ? -1 : std::get<bamseek::VariantEvidence>(batch.results.front()).counts.depth();
     };
     expect(depth(952, "C", "T") == 40 && depth(951, "AC", "AT") == 40, "a padded allele changed the depth");
+    const auto local = engine.dev_local_phase({
+        {"padded", "shift_del", 951, "AC", "AT"},
+        {"same target", "shift_del", 952, "C", "T"},
+        {"second target", "shift_del", 975, "A", "T"}}, {});
+    expect(local.size() == 1 && local.front().genomic_distance == 23,
+           "local phasing did not deduplicate and measure trimmed targets");
+    expect(!local.empty() && local.front().first.position == 951 && local.front().first.reference == "AC",
+           "local phasing lost the submitted spelling");
     if (failures != 0) {
         std::cerr << failures << " indel check(s) failed\n";
         return EXIT_FAILURE;

@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <numeric>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 
 namespace bamseek {
@@ -35,6 +37,7 @@ VariantQuery normalized(const VariantQuery& query) {
 }
 
 enum class SameIndel { no, possible, proven };
+constexpr std::int64_t maximum_shift = 1000;
 
 // Whether two trimmed alleles on one contig are the same insertion or deletion
 // written at two positions of a repeat. That needs the reference between them
@@ -42,7 +45,6 @@ enum class SameIndel { no, possible, proven };
 // a base that breaks the repeat rules it out, and only a fully known stretch
 // proves it.
 SameIndel same_indel(VariantQuery left, VariantQuery right) {
-    constexpr std::int64_t maximum_shift = 1000;
     if (right.position < left.position) std::swap(left, right);
     const auto shift = right.position - left.position;
     const auto anchored = [](const VariantQuery& query, const bool insertion) {
@@ -88,16 +90,17 @@ void merge_metadata(VariantQuery& target, const VariantQuery& source) {
     if (target.variant_type.empty()) target.variant_type = source.variant_type;
 }
 
-void add_classified(std::vector<ClassifiedVariant>& classified, const VariantQuery& query, const VariantOrigin origin) {
-    const auto existing = std::find_if(classified.begin(), classified.end(), [&](const auto& candidate) {
-        return same_annotated_variant(candidate.query, query);
-    });
-    if (existing == classified.end()) {
-        classified.push_back({query, origin});
-        return;
-    }
-    merge_metadata(existing->query, query);
-    if (existing->origin != origin) existing->origin = VariantOrigin::both;
+SameIndel sequence_match(const VariantQuery& a, const VariantQuery& b) {
+    if (a.contig != b.contig) return SameIndel::no;
+    if (a.position == b.position && a.reference == b.reference && a.alternate == b.alternate) return SameIndel::proven;
+    if (a.reference.size() == a.alternate.size() || b.reference.size() == b.alternate.size()) return SameIndel::no;
+    return same_indel(a, b);
+}
+
+bool matching_annotation(const VariantQuery& left, const VariantQuery& right) {
+    // Coding notation identifies an event only within one transcript.
+    return same_nonempty(left.gene, right.gene) && same_nonempty(left.coding_change, right.coding_change)
+        && same_nonempty(without_version(left.transcript), without_version(right.transcript));
 }
 
 std::string natural_list(const std::vector<std::string>& values) {
@@ -284,7 +287,8 @@ std::string partial_paragraph(const std::vector<RetrospectiveVariant>& variants)
 }
 
 std::string unassessable_paragraph(
-    const std::vector<RetrospectiveVariant>& uncovered, const std::vector<RetrospectiveVariant>& unsupported) {
+    const std::vector<RetrospectiveVariant>& uncovered, const std::vector<RetrospectiveVariant>& unsupported,
+    const std::vector<RetrospectiveVariant>& unevaluated) {
     const auto ending = [](const std::size_t count) {
         return count > 1
             ? " variants reported in the current sample, so whether they were present previously could not be assessed."
@@ -299,7 +303,13 @@ std::string unassessable_paragraph(
     labels.clear();
     for (const auto& variant : unsupported) labels.push_back(unsupported_variant_item(variant));
     if (!labels.empty()) {
-        paragraph += " No read in any previous sample from this patient supports REF or ALT for the " + natural_list(labels)
+        paragraph += " No read in the evaluated previous samples supports REF or ALT for the " + natural_list(labels)
+            + ending(labels.size());
+    }
+    labels.clear();
+    for (const auto& variant : unevaluated) labels.push_back(unsupported_variant_item(variant));
+    if (!labels.empty()) {
+        paragraph += " No previous sample could be evaluated for the " + natural_list(labels)
             + ending(labels.size());
     }
     return paragraph;
@@ -358,27 +368,89 @@ std::string lost_paragraph(const std::vector<const ComparativeEvidence*>& varian
 }  // namespace
 
 bool same_annotated_variant(const VariantQuery& left, const VariantQuery& right) {
-    const auto a = normalized(left);
-    const auto b = normalized(right);
-    if (a.contig != b.contig) return false;
-    if (a.position == b.position && a.reference == b.reference && a.alternate == b.alternate) return true;
-    switch (same_indel(a, b)) {
-        case SameIndel::no: return false;
-        case SameIndel::proven: return true;
-        case SameIndel::possible: break;
-    }
-    // The alleles allow it but cannot prove it: the notation must name one event,
-    // which coding notation does only within one transcript.
-    return same_nonempty(left.gene, right.gene) && same_nonempty(left.coding_change, right.coding_change)
-        && same_nonempty(without_version(left.transcript), without_version(right.transcript));
+    const auto match = sequence_match(normalized(left), normalized(right));
+    return match == SameIndel::proven || (match == SameIndel::possible && matching_annotation(left, right));
 }
 
 std::vector<ClassifiedVariant> classify_variants(
     const std::vector<VariantQuery>& current, const std::vector<VariantQuery>& historical) {
+    struct Entry {
+        ClassifiedVariant variant;
+        VariantQuery allele;
+        std::size_t first;
+    };
+    std::vector<Entry> inputs;
+    inputs.reserve(current.size() + historical.size());
+    for (const auto& q : current) inputs.push_back({{q, VariantOrigin::current}, normalized(q), inputs.size()});
+    for (const auto& q : historical) inputs.push_back({{q, VariantOrigin::historical}, normalized(q), inputs.size()});
+    const auto rank = [](const Entry& entry) {
+        const auto& q = entry.variant.query;
+        return std::tuple(entry.allele.position, q.reference.size(), q.position, std::string_view(q.contig),
+                          std::string_view(q.reference), std::string_view(q.alternate));
+    };
+    std::stable_sort(inputs.begin(), inputs.end(), [&](const auto& a, const auto& b) { return rank(a) < rank(b); });
+
+    // A middle spelling can prove two shifts even when the endpoints alone
+    // cannot. Keep every spelling until all sequence-proven links are joined.
+    std::vector<std::size_t> group(inputs.size());
+    std::iota(group.begin(), group.end(), 0);
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto& a = inputs[i].allele;
+        for (std::size_t j = i + 1; j < inputs.size(); ++j) {
+            const auto& b = inputs[j].allele;
+            if (b.position - a.position > maximum_shift) break;
+            if (group[i] == group[j] || sequence_match(a, b) != SameIndel::proven) continue;
+            const auto from = std::max(group[i], group[j]);
+            const auto to = std::min(group[i], group[j]);
+            std::replace(group.begin(), group.end(), from, to);
+        }
+    }
+
+    // The annotation known for each group, held by its leftmost spelling.
+    std::vector<VariantQuery> known;
+    known.reserve(inputs.size());
+    for (const auto& input : inputs) known.push_back(input.variant.query);
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        if (group[i] != i) merge_metadata(known[group[i]], known[i]);
+    }
+    // Apply the weaker annotation rule only to representatives, so uncertain
+    // shifts cannot chain beyond the permitted distance.
+    std::vector<std::size_t> representatives;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        if (group[i] != i) continue;
+        const auto& allele = inputs[i].allele;
+        const auto match = std::find_if(representatives.begin(), representatives.end(), [&](const std::size_t other) {
+            return allele.position - inputs[other].allele.position <= maximum_shift
+                && matching_annotation(known[other], known[i])
+                && sequence_match(inputs[other].allele, allele) == SameIndel::possible;
+        });
+        if (match == representatives.end()) {
+            representatives.push_back(i);
+            continue;
+        }
+        merge_metadata(known[*match], known[i]);
+        std::replace(group.begin(), group.end(), i, *match);
+    }
+
+    // Show each group as the current list wrote it, so that a historical
+    // spelling never replaces a current position or label.
+    std::map<std::size_t, Entry> shown;
+    for (const auto origin : {VariantOrigin::current, VariantOrigin::historical}) {
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            if (inputs[i].variant.origin != origin) continue;
+            const auto [found, added] = shown.try_emplace(group[i], inputs[i]);
+            if (added) continue;
+            auto& entry = found->second;
+            merge_metadata(entry.variant.query, inputs[i].variant.query);
+            if (entry.variant.origin != origin) entry.variant.origin = VariantOrigin::both;
+            entry.first = std::min(entry.first, inputs[i].first);
+        }
+    }
+    std::vector<Entry> ordered;
+    for (auto& [id, entry] : shown) ordered.push_back(std::move(entry));
+    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::vector<ClassifiedVariant> classified;
-    classified.reserve(current.size() + historical.size());
-    for (const auto& query : current) add_classified(classified, query, VariantOrigin::current);
-    for (const auto& query : historical) add_classified(classified, query, VariantOrigin::historical);
+    for (auto& entry : ordered) classified.push_back(std::move(entry.variant));
     return classified;
 }
 
@@ -401,25 +473,32 @@ std::string comparison_narrative(const std::vector<ComparativeEvidence>& evidenc
     std::vector<RetrospectiveVariant> partial;
     std::vector<RetrospectiveVariant> uncovered;
     std::vector<RetrospectiveVariant> unsupported;
+    std::vector<RetrospectiveVariant> unevaluated;
     for (auto& group : current_only) {
         const auto& samples = group.observations;
         const auto assessed = std::count_if(samples.begin(), samples.end(), [](const auto* item) { return informative(*item); });
         const bool has_prior_evidence = std::any_of(samples.begin(), samples.end(), [](const auto* item) {
             return item->evaluated && alternate_seen(item->evidence);
         });
+        const auto evaluated = std::count_if(samples.begin(), samples.end(), [](const auto* item) {
+            return item->evaluated;
+        });
         const bool no_reads = std::all_of(samples.begin(), samples.end(), [](const auto* item) {
-            return item->evaluated && item->evidence.counts.depth() == 0;
+            return item->evidence.counts.depth() == 0;
         });
         auto& category = has_prior_evidence ? detected
             : assessed == static_cast<std::ptrdiff_t>(samples.size()) ? absent
             : assessed > 0 ? partial
-            : no_reads ? uncovered : unsupported;
+            : evaluated == 0 ? unevaluated
+            : evaluated == static_cast<std::ptrdiff_t>(samples.size()) && no_reads ? uncovered : unsupported;
         category.push_back(std::move(group));
     }
     if (!detected.empty()) paragraphs.push_back(detected_paragraph(detected));
     if (!absent.empty()) paragraphs.push_back(absent_paragraph(absent));
     if (!partial.empty()) paragraphs.push_back(partial_paragraph(partial));
-    if (!uncovered.empty() || !unsupported.empty()) paragraphs.push_back(unassessable_paragraph(uncovered, unsupported));
+    if (!uncovered.empty() || !unsupported.empty() || !unevaluated.empty()) {
+        paragraphs.push_back(unassessable_paragraph(uncovered, unsupported, unevaluated));
+    }
 
     std::ostringstream joined;
     for (std::size_t index = 0; index < paragraphs.size(); ++index) {

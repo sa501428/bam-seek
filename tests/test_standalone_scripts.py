@@ -78,6 +78,25 @@ def main():
         _, rows, _, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "padded.txt")
         assert [row["ref_reads"] for row in rows] == ["1"], rows
 
+    # Each adjacent pair proves one shift. The two endpoints alone do not.
+    start, middle, end = "chr9 100 A AA", "GENE c.2dup 9:101 A>AA", "chr9 102 A AA"
+    # The leftmost current spelling is shown.
+    for a, b, c, position in ((start, end, middle, "100"), (middle, start, end, "100"), (end, middle, start, "101")):
+        Path("current.txt").write_text(f"{a}\n{b}\n")
+        Path("historical.txt").write_text(f"{c}\n")
+        status, rows, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "current.txt",
+                                         "--historical-variants", "historical.txt")
+        assert status == 0 and len(rows) == 1, rows
+        assert (rows[0]["position"], rows[0]["variant_origin"], rows[0]["gene"]) == (position, "both", "GENE"), rows
+        assert "No comparison-specific narrative was generated." in narrative, narrative
+
+    Path("current.txt").write_text("GENE NM_2.1:c.30dup chr9:101 A>AA\n")
+    Path("historical.txt").write_text("GENE NM_1.1:c.12dup chr9:100 A>AA\n")
+    _, rows, _, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "current.txt",
+                        "--historical-variants", "historical.txt")
+    assert [(row["position"], row["transcript"], row["coding_change"], row["variant_origin"]) for row in rows] == [
+        ("101", "NM_2.1", "c.30dup", "both")], rows
+
     # Same coding notation is not enough to merge indels whose bases differ or whose transcripts conflict.
     Path("indels.txt").write_text("G NM_1:c.5del 9:110 AA>A\nG NM_1:c.5del 9:115 AA>A\nG NM_2:c.5del 9:120 AA>A\n"
                                   "G NM_1:c.5del 9:300 CG>C\nG c.5del 9:125 AA>A\n"
@@ -91,6 +110,10 @@ def main():
     _, _, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--bam", "other.bam", "--variants", "one.txt")
     assert "Completely new" not in narrative and "across 1 of 2 historical samples" in narrative, narrative
     assert "not assessable in other.bam" in narrative and "chr9:5000 A>G (not evaluated in other.bam)" in narrative, narrative
+    _, _, narrative, _ = run("bam_seek_report", "--current-bam", "small.bam", "--bam", "other.bam",
+                             "--variants", "one.txt")
+    assert "No previous sample could be evaluated" in narrative and "not evaluated in other.bam" in narrative, narrative
+    assert "No read" not in narrative and "Completely new" not in narrative, narrative
     Path("unresolved.txt").write_text("shift_nomd 1006 TT T\n")
     _, _, narrative, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "unresolved.txt")
     assert "20 reads supporting neither allele" in narrative and "Completely new" not in narrative, narrative

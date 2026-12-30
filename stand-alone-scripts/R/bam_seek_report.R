@@ -9,6 +9,7 @@ if (.Platform$OS.type == "unix" && !l10n_info()[["UTF-8"]]) {
 }
 
 metadata_fields <- c("gene", "transcript", "coding_change", "protein_change", "variant_type")
+maximum_shift <- 1000
 table_fields <- c(
   "bam", "bam_role", "variant_origin", "contig", "position", "ref", "alt", metadata_fields,
   "ref_reads", "alt_reads", "other_reads", "total_read_depth", "informative_read_depth", "read_vaf",
@@ -145,7 +146,7 @@ same_indel <- function(left, right) {
   unit <- inserted_or_deleted(left)
   other_unit <- inserted_or_deleted(right)
   size <- length(unit)
-  if (is.null(unit) || length(other_unit) != size || shift < 1 || shift > 1000) return("no")
+  if (is.null(unit) || length(other_unit) != size || shift < 1 || shift > maximum_shift) return("no")
   repeated <- function(offsets) unit[offsets %% size + 1L]
   if (any(other_unit != repeated(shift + seq_len(size) - 1L))) return("no")
   bases <- rep.int(NA_character_, shift + if (insertion) 0L else size)
@@ -160,17 +161,80 @@ same_indel <- function(left, right) {
   if (anyNA(bases)) "possible" else "proven"
 }
 
-same_variant <- function(left, right) {
-  if (contig_key(left$contig) != contig_key(right$contig)) return(FALSE)
-  a <- trimmed(left)
-  b <- trimmed(right)
-  if (a$position == b$position && a$ref == b$ref && a$alt == b$alt) return(TRUE)
-  same <- same_indel(a, b)
-  if (same != "possible") return(same == "proven")
-  # The alleles allow it but cannot prove it: the notation must name one event,
-  # which coding notation does only within one transcript.
+sequence_match <- function(a, b) {
+  if (contig_key(a$contig) != contig_key(b$contig)) return("no")
+  if (a$position == b$position && a$ref == b$ref && a$alt == b$alt) return("proven")
+  if (nchar(a$ref) == nchar(a$alt) || nchar(b$ref) == nchar(b$alt)) return("no")
+  same_indel(a, b)
+}
+
+matching_annotation <- function(a, b) {
   names <- function(item) toupper(c(item$gene, item$coding_change, sub("[.].*$", "", item$transcript)))
   all(nzchar(names(a))) && all(names(a) == names(b))
+}
+
+classify_variants <- function(variants) {
+  # Prefer the leftmost trimmed allele, then the least padded spelling.
+  alleles <- lapply(variants, trimmed)
+  field <- function(name) vapply(variants, `[[`, character(1L), name)
+  first <- order(vapply(alleles, `[[`, numeric(1L), "position"), nchar(field("ref")),
+                 vapply(variants, `[[`, numeric(1L), "position"), field("contig"), field("ref"), field("alt"),
+                 method = "radix")
+  queries <- variants[first]
+  alleles <- alleles[first]
+
+  # Retain every spelling. A middle one may prove two shifts even when
+  # the endpoints alone cannot establish that the repeat is continuous.
+  group <- seq_along(queries)
+  for (i in seq_len(length(queries) - 1L)) {
+    for (j in seq.int(i + 1L, length(queries))) {
+      if (alleles[[j]]$position - alleles[[i]]$position > maximum_shift) break
+      if (group[i] != group[j] && sequence_match(alleles[[i]], alleles[[j]]) == "proven") {
+        group[group == max(group[i], group[j])] <- min(group[i], group[j])
+      }
+    }
+  }
+
+  merge_metadata <- function(target, source) {
+    for (name in metadata_fields) {
+      if (!nzchar(target[[name]])) target[[name]] <- source[[name]]
+    }
+    target
+  }
+  # The annotation known for each group, held by its leftmost spelling.
+  known <- queries
+  for (i in which(group != seq_along(group))) {
+    known[[group[i]]] <- merge_metadata(known[[group[i]]], known[[i]])
+  }
+
+  # Only compare representatives across gaps in the known sequence.
+  representatives <- integer()
+  for (i in which(group == seq_along(group))) {
+    matched <- FALSE
+    for (j in representatives) {
+      if (alleles[[i]]$position - alleles[[j]]$position <= maximum_shift &&
+          matching_annotation(known[[j]], known[[i]]) &&
+          sequence_match(alleles[[j]], alleles[[i]]) == "possible") {
+        known[[j]] <- merge_metadata(known[[j]], known[[i]])
+        group[group == i] <- j
+        matched <- TRUE
+        break
+      }
+    }
+    if (!matched) representatives <- c(representatives, i)
+  }
+
+  # Show each group as the current list wrote it, so that a historical
+  # spelling never replaces a current position or label.
+  origins <- vapply(queries, `[[`, character(1L), "origin")
+  members <- split(seq_along(queries), factor(group, levels = representatives))
+  shown <- lapply(members, function(rows) {
+    rows <- rows[order(origins[rows] != "current", rows)]
+    target <- Reduce(merge_metadata, queries[rows])
+    if (length(unique(origins[rows])) > 1L) target$origin <- "both"
+    target
+  })
+  unname(shown[order(vapply(members, function(rows) min(first[rows]), numeric(1L)))])
 }
 
 load_variants <- function(current, historical) {
@@ -190,22 +254,12 @@ load_variants <- function(current, historical) {
         skipped <- c(skipped, sprintf("%s:%d: %s", path, number, query))
         next
       }
-      index <- which(vapply(variants, same_variant, logical(1L), right = query))[1L]
-      if (is.na(index)) {
-        query$origin <- origin
-        variants[[length(variants) + 1L]] <- query
-      } else {
-        previous <- variants[[index]]
-        for (field in metadata_fields) {
-          if (!nzchar(previous[[field]])) previous[[field]] <- query[[field]]
-        }
-        if (previous$origin != origin) previous$origin <- "both"
-        variants[[index]] <- previous
-      }
+      query$origin <- origin
+      variants[[length(variants) + 1L]] <- query
     }
   }
   if (!length(variants)) stop(paste(c("no usable variants found in the input lists", skipped), collapse = "\n"))
-  list(variants = variants, skipped = skipped)
+  list(variants = classify_variants(variants), skipped = skipped)
 }
 
 # Condition for a variant that cannot be evaluated in one BAM; the rest of the report continues.
@@ -735,7 +789,7 @@ unsupported_item <- function(query, previous) {
 comparison_narrative <- function(variants, observations) {
   # Counts are NULL where a variant could not be evaluated in a BAM.
   lost <- list()
-  paragraphs <- detected <- absent <- partial <- uncovered <- unsupported <- character()
+  paragraphs <- detected <- absent <- partial <- uncovered <- unsupported <- unevaluated <- character()
   for (index in seq_along(variants)) {
     query <- variants[[index]]
     samples <- observations[[index]]
@@ -762,6 +816,8 @@ comparison_narrative <- function(variants, observations) {
                                    annotated_name(query), assessed, samples_label, sum_counts(previous, "ref_reads")))
     } else if (assessed > 0L) {
       partial <- c(partial, partial_item(query, previous))
+    } else if (all(vapply(previous, function(sample) is.null(sample$counts), logical(1L)))) {
+      unevaluated <- c(unevaluated, unsupported_item(query, previous))
     } else if (all(vapply(previous, no_reads, logical(1L)))) {
       uncovered <- c(uncovered, variant_label(query))
     } else {
@@ -814,7 +870,8 @@ comparison_narrative <- function(variants, observations) {
   }
   sentences <- c(
     unassessable("No reads in any previous sample from this patient cover the ", uncovered),
-    unassessable("No read in any previous sample from this patient supports REF or ALT for the ", unsupported)
+    unassessable("No read in the evaluated previous samples supports REF or ALT for the ", unsupported),
+    unassessable("No previous sample could be evaluated for the ", unevaluated)
   )
   if (length(sentences)) {
     paragraphs <- c(paragraphs, paste("Not assessable in previous samples \u2014", paste(sentences, collapse = " ")))

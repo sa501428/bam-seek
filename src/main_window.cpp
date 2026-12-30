@@ -1780,7 +1780,7 @@ void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
     refreshing_bam_list_ = false;
     apply_theme_colors();
     schedule_viewer_update();
-    const bool has_results = !last_batch_.results.empty() || !disease_panel_results_.empty()
+    const bool has_results = !result_variants_.empty() || !last_batch_.results.empty() || !disease_panel_results_.empty()
         || !phase_results_.empty() || !dev_local_phase_results_.empty();
     if (has_results) {
         render_results();
@@ -2457,6 +2457,10 @@ void MainWindow::show_results() {
     } else {
         result_run_bams_ = combined.bams;
         result_variants_ = std::move(combined.variants);
+        // Failed or stopped lookups still belong to the submitted variant set.
+        QSet<QString> entered_keys;
+        for (const auto& item : result_variants_) entered_keys.insert(VisualizationPanel::variant_key(item.query));
+        no_call_keys_.intersect(entered_keys);
         result_skips_ = combined.skips;
         result_failures_ = combined.failures;
         last_batch_ = std::move(combined.batch);
@@ -3210,14 +3214,6 @@ void MainWindow::render_results() {
     sample_results_layout_->addWidget(sample_results_view_);
     variant_results_view_->setVisible(results_by_variant_);
     sample_results_view_->setVisible(!results_by_variant_);
-    // NOCALL marks outlive a run only for variants that are still entered.
-    QSet<QString> entered_keys;
-    for (const auto& result : last_batch_.results) {
-        if (const auto* evidence = std::get_if<VariantEvidence>(&result)) {
-            entered_keys.insert(VisualizationPanel::variant_key(evidence->query));
-        }
-    }
-    no_call_keys_.intersect(entered_keys);
     no_call_views_.clear();
 
     const auto order = result_display_order();

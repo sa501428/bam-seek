@@ -86,6 +86,34 @@ int main() {
         std::cerr << "Variant identity failed\n";
         return EXIT_FAILURE;
     }
+    // The middle anchor supplies the missing base, even when submitted last.
+    const bamseek::VariantQuery start{"start", "chr1", 100, "A", "AA"};
+    const bamseek::VariantQuery middle{"middle", "1", 101, "A", "AA", "GENE"};
+    const bamseek::VariantQuery end{"end", "chr1", 102, "A", "AA"};
+    // The leftmost current spelling is shown.
+    for (const auto& [joined, position] : {std::pair{bamseek::classify_variants({start, end}, {middle}), 100},
+                                           std::pair{bamseek::classify_variants({middle, start}, {end}), 100},
+                                           std::pair{bamseek::classify_variants({end, middle}, {start}), 101}}) {
+        if (joined.size() != 1 || joined.front().origin != bamseek::VariantOrigin::both
+            || joined.front().query.position != position || joined.front().query.gene != "GENE") {
+            std::cerr << "Repeat-shifted variants depended on input order\n";
+            return EXIT_FAILURE;
+        }
+    }
+    // Historical spellings never replace a current position or label, only fill blanks.
+    const auto labelled = bamseek::classify_variants(
+        {{"now", "chr1", 101, "A", "AA", "GENE", "NM_2.1", "c.30dup", {}, {}}},
+        {{"then", "chr1", 100, "A", "AA", "GENE", "NM_1.1", "c.12dup", "p.Lys4fs", {}}});
+    if (labelled.size() != 1 || labelled.front().origin != bamseek::VariantOrigin::both
+        || labelled.front().query.position != 101 || labelled.front().query.transcript != "NM_2.1"
+        || labelled.front().query.coding_change != "c.30dup" || labelled.front().query.protein_change != "p.Lys4fs") {
+        std::cerr << "A historical spelling replaced the current one\n";
+        return EXIT_FAILURE;
+    }
+    if (bamseek::classify_variants({start}, {end}).size() != 2) {
+        std::cerr << "Joined shifts across an unknown base without matching annotation\n";
+        return EXIT_FAILURE;
+    }
     // Same notation, but the REF bases break the repeat, or the sequences differ.
     const auto deletion = [](const char* transcript, const std::int64_t position, const char* reference, const char* alternate) {
         return bamseek::VariantQuery{"x", "chr1", position, reference, alternate, "G", transcript, "c.5del", {}, {}};
@@ -228,6 +256,14 @@ int main() {
     other_only.evidence.counts.other_reads = 20;
     auto missing = evidence(current_b, "old-H.bam", false, bamseek::VariantOrigin::current, 0, 0, 0);
     missing.evaluated = false;
+    auto another_missing = missing;
+    another_missing.bam_name = "old-I.bam";
+    const auto unavailable = bamseek::comparison_narrative({missing, another_missing});
+    if (unavailable.find("No previous sample could be evaluated for the NOTCH1 c.7330C>T (not evaluated in old-H.bam and old-I.bam)") == std::string::npos
+        || unavailable.find("No read") != std::string::npos || unavailable.find("Completely new") != std::string::npos) {
+        std::cerr << "Missing lookups were treated as read evidence\n" << unavailable << '\n';
+        return EXIT_FAILURE;
+    }
     auto lost_other = evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 0, 0);
     lost_other.evidence.counts.other_reads = 20;
     auto lost_missing = evidence(historical_second, "current.bam", true, bamseek::VariantOrigin::historical, 0, 0, 0);
@@ -237,7 +273,7 @@ int main() {
         evidence(current_b, "old-A.bam", false, bamseek::VariantOrigin::current, 0, 500, 0), other_only, missing,
         evidence(current_b, "old-I.bam", false, bamseek::VariantOrigin::current, 0, 800, 0)});
     if (unsupported != "Historical variants not currently called — On automated investigation in BAM-Seek, the reads in the current sample support neither REF nor ALT for the previously reported TET2 c.5162T>G (p.L1721W) mutation, so it could not be assessed. The previously reported ASXL1 c.1934dupG (p.G646Wfs*12) mutation could not be evaluated in the current sample.\n\n"
-            "Not assessable in previous samples — No read in any previous sample from this patient supports REF or ALT for the NOTCH1 c.7330C>T (20 reads supporting neither allele; not evaluated in old-H.bam) variant reported in the current sample, so whether it was present previously could not be assessed."
+            "Not assessable in previous samples — No read in the evaluated previous samples supports REF or ALT for the NOTCH1 c.7330C>T (20 reads supporting neither allele; not evaluated in old-H.bam) variant reported in the current sample, so whether it was present previously could not be assessed."
         || partial.find("NOTCH1 c.7330C>T (0 ALT reads across 2 of 4 historical samples; 1300 total REF reads; not assessable in old-G.bam and old-H.bam) variant reported in the current sample. Because not every previous sample could be assessed, whether it is a new mutation for this patient could not be determined.") == std::string::npos
         || partial.find("Completely new") != std::string::npos) {
         std::cerr << "Incomplete evidence wording failed\n" << unsupported << "\n\n" << partial << '\n';
