@@ -53,6 +53,15 @@ const QColor coverage_color(175, 175, 175);
 const QColor insertion_color(138, 94, 161);
 const QColor gene_color(0, 0, 178);
 
+bool same_contig(const std::string& loaded, const QString& requested) {
+    const auto key = [](QString name) {
+        name = name.toUpper();
+        if (name.startsWith("CHR")) name.remove(0, 3);
+        return name == "M" ? QString("MT") : name;
+    };
+    return key(QString::fromStdString(loaded)) == key(requested);
+}
+
 QColor base_color(const char base) {
     switch (std::toupper(static_cast<unsigned char>(base))) {
         case 'A': return {0, 150, 0};
@@ -261,7 +270,9 @@ void TrackView::set_bams(const QStringList& names, const QList<bool>& current) {
 
 void TrackView::set_bam_view(const int bam, std::shared_ptr<const AlignmentView> view) {
     if (bam < 0 || bam >= static_cast<int>(bams_.size())) return;
+    if (view && !same_contig(view->contig, locus_.contig)) view.reset();
     auto& track = bams_[static_cast<std::size_t>(bam)];
+    if (view && track.view == view) return;
     track.view = std::move(view);
     track.message.clear();
     pack(track);
@@ -315,6 +326,12 @@ void TrackView::set_locus(const Locus& locus) {
     if (contig_changed) {
         contig_length_.reset();
         reference_.clear();
+        for (auto& bam : bams_) {
+            bam.view.reset();
+            bam.rows.clear();
+            bam.message.clear();
+            bam.scroll = 0;
+        }
     }
     clamp_locus();
     update();
@@ -746,7 +763,7 @@ void TrackView::paint_sequence(QPainter& painter, const ViewFrame& frame, const 
 void TrackView::paint_coverage(QPainter& painter, const ViewFrame& frame, const Bam& bam, const Band band) const {
     painter.setPen(muted_text);
     painter.drawText(QRect(6, band.top, name_width - 10, band.height), Qt::AlignLeft | Qt::AlignVCenter, "Coverage");
-    if (!alignments_visible() || !bam.view || bam.view->contig.empty()) return;
+    if (!alignments_visible() || !bam.view || !same_contig(bam.view->contig, locus_.contig)) return;
     const auto& counts = bam.view->coverage;
     const auto first = std::max<std::int64_t>(counts.start, static_cast<std::int64_t>(std::floor(frame.locus.start)));
     const auto last = std::min<std::int64_t>(counts.end, static_cast<std::int64_t>(std::ceil(frame.locus.end)));
@@ -813,8 +830,8 @@ void TrackView::paint_reads(QPainter& painter, const ViewFrame& frame, const Bam
     QString status;
     if (!bam.message.isEmpty()) status = bam.message;
     else if (!alignments_visible()) status = QString("Zoom in to %1 kb or less to see reads.").arg(visibility_window_bases / 1000.0);
-    else if (!bam.view) status = "Loading reads…";
-    if (bam.view && alignments_visible()) {
+    else if (!bam.view || !same_contig(bam.view->contig, locus_.contig)) status = "Loading reads…";
+    if (bam.view && same_contig(bam.view->contig, locus_.contig) && alignments_visible()) {
         const QString summary = QString("%1 reads%2").arg(thousands(static_cast<std::int64_t>(bam.view->total_alignments)))
             .arg(bam.view->truncated ? QString(" · showing first %1").arg(thousands(static_cast<std::int64_t>(bam.view->alignments.size()))) : QString());
         painter.drawText(QRect(6, band.top + 2, name_width - 10, 30), Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, summary);
@@ -1148,7 +1165,7 @@ QString TrackView::popup_text(const QPoint& point) const {
     for (std::size_t i = 0; i < bams_.size(); ++i) {
         const auto& bam = bams_[i];
         const auto& g = geometry[i];
-        if (!bam.view || !alignments_visible()) continue;
+        if (!bam.view || !same_contig(bam.view->contig, locus_.contig) || !alignments_visible()) continue;
         if (point.y() >= g.coverage.top && point.y() < g.coverage.top + g.coverage.height) {
             const auto& counts = bam.view->coverage;
             if (position < counts.start || position >= counts.end) return {};
@@ -1232,11 +1249,13 @@ BaseHistogram::BaseHistogram(QWidget* parent) : QWidget(parent) {
 }
 
 void BaseHistogram::set_frame(const ViewFrame& frame) {
+    if (frame.locus.contig != frame_.locus.contig) view_.reset();
     frame_ = frame;
     update();
 }
 
 void BaseHistogram::set_counts(std::shared_ptr<const AlignmentView> view, const TrackView* reference) {
+    if (view && !same_contig(view->contig, frame_.locus.contig)) view.reset();
     if (!view || !view_ || view->contig != view_->contig) highlighted_.reset();
     view_ = std::move(view);
     reference_ = reference;

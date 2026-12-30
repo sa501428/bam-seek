@@ -438,7 +438,7 @@ AlleleCall call_allele(const igv::Alignment& alignment, const VariantQuery& quer
 }
 
 bool include_alignment(const igv::Alignment& alignment, const FilterSettings& filters) {
-    if ((alignment.flags & flag_unmapped) != 0) return false;
+    if ((alignment.flags & (flag_unmapped | flag_qc_fail)) != 0) return false;
     if (!filters.include_duplicates && (alignment.flags & flag_duplicate) != 0) return false;
     if (!filters.include_secondary && (alignment.flags & flag_secondary) != 0) return false;
     if (!filters.include_supplementary && (alignment.flags & flag_supplementary) != 0) return false;

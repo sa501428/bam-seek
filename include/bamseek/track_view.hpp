@@ -109,6 +109,7 @@ protected:
     void leaveEvent(QEvent* event) override;
 
 private:
+    friend struct GuiRegressionTests;
     struct Bam {
         QString name;
         bool current = false;
@@ -196,6 +197,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;
 
 private:
+    friend struct GuiRegressionTests;
     [[nodiscard]] std::optional<std::int64_t> position_at(int x) const;
     [[nodiscard]] double y_for(double percent) const;
     [[nodiscard]] int split_y() const;

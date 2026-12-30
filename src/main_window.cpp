@@ -3282,11 +3282,13 @@ void MainWindow::render_results() {
         active_table->insertRow(row);
         const auto& count = evidence->counts;
         const QList<QString> values{variant_origin_label(origin), display_query(evidence->query),
-            evidence_present(*evidence) ? "Present" : "Not detected",
-            QString::number(count.alternate_reads), QString::number(count.reference_reads), percent(count.allele_fraction()),
+            evidence_present(*evidence) ? "Present"
+                : count.informative_read_depth() > 0 ? "Not detected" : "No informative evidence",
+            QString::number(count.alternate_reads), QString::number(count.reference_reads),
+            count.informative_read_depth() > 0 ? percent(count.allele_fraction()) : "N/A",
             evidence->molecule_counts_available ? QString::number(count.alternate_molecules) : "N/A",
             evidence->molecule_counts_available ? QString::number(count.reference_molecules) : "N/A",
-            evidence->molecule_counts_available ? percent(count.molecule_allele_fraction()) : "N/A",
+            evidence->molecule_counts_available && count.molecule_depth() > 0 ? percent(count.molecule_allele_fraction()) : "N/A",
             QString::number(count.other_reads),
             evidence->molecule_counts_available ? QString::number(count.other_molecules) : "N/A",
             QString("%1 / %2").arg(count.alternate_forward_reads).arg(count.alternate_reverse_reads)};

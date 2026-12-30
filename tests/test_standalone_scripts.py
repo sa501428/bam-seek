@@ -83,6 +83,28 @@ def main():
     read = b"r1\t0\tchr9\t101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\n"
     write_bam("small.bam", header + read)
 
+    # Failed vendor/platform QC is always excluded, including when all optional
+    # alignment categories are enabled. Reports and panel scans must agree.
+    qc_header = b"@SQ\tSN:chr9\tLN:141213431\n"
+    qc_reads = []
+    for index in range(4):
+        sequence = bytearray(b"A" * 50)
+        sequence[20] = ord("T" if index >= 2 else "G")
+        qc_reads.append(f"qc{index}\t{512 if index >= 2 else 0}\tchr9\t5073750\t60\t50M\t*\t0\t0\t".encode()
+                        + sequence + b"\t" + b"I" * 50 + b"\n")
+    write_bam("qc.bam", qc_header + b"".join(qc_reads))
+    Path("qc.txt").write_text("chr9 5073770 G T\nchr9 5073770 A C\nchr9 5000000 G T\n")
+    for flags in ((), ("--include-duplicates", "--include-secondary", "--include-supplementary")):
+        status, rows, _, _ = run("bam_seek_report", "--bam", "qc.bam", "--variants", "qc.txt", *flags)
+        assert status == 0 and len(rows) == 3, rows
+        assert [rows[0][key] for key in ("ref_reads", "alt_reads", "ref_molecules", "alt_molecules",
+                                        "filtered_alignments", "read_vaf")] == ["2", "0", "2", "0", "2", "0"], rows
+        assert all(rows[i][key] == "NA" for i in (1, 2) for key in ("read_vaf", "molecule_vaf")), rows
+        status, rows, _, _ = run("bam_seek_disease_panel", "--bam", "qc.bam", *flags)
+        jak2 = next(row for row in rows if row["gene"] == "JAK2")
+        assert status == 0 and [jak2[key] for key in ("ref_reads", "alt_reads", "filtered_alignments", "status")] == [
+            "2", "0", "2", "no_alt_reads"], jak2
+
     # Unusable inputs are reported and skipped; a shared protein label does not merge variants.
     Path("mixed.txt").write_text("chr9 105 . A G,T\nTP53 c.1+1G>A p.? 9:110 A>G\nTP53 c.9+1G>A p.? 9:120 A>G\n"
                                  "chr9 110 A G\nchrX 5 A G\nchr9 7000000 A G\n")

@@ -247,3 +247,5 @@ The alignment flag and mapping quality filters apply before the scripts build th
 | `--molecule-tag` | Group fragments by read name | `--molecule-tag auto` checks MI, RX, and UB. `--molecule-tag MI` selects MI explicitly. |
 
 For example, append `--min-mapq 30 --min-baseq 25 --molecule-tag MI` to require those quality thresholds and use MI for molecule grouping. Reads without the selected tag fall back to read-name grouping and are counted in `reads_missing_molecule_tag`. Run any script with `--help` to see its options.
+
+Unmapped reads and reads marked as failed vendor/platform QC are always excluded, even when `--include-duplicates`, `--include-secondary`, or `--include-supplementary` is enabled.

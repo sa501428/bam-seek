@@ -11,6 +11,7 @@
 #include <QWidget>
 
 #include <memory>
+#include <cstdint>
 #include <vector>
 
 class QComboBox;
@@ -82,6 +83,7 @@ public:
     [[nodiscard]] static QString variant_key(const VariantQuery& query);
 
 private:
+    friend struct GuiRegressionTests;
     struct LoadedRange {
         QString contig;
         std::int64_t start{};
@@ -136,7 +138,9 @@ private:
 
     std::vector<LoadedRange> loaded_;
     std::vector<LoadedRange> pending_;
-    std::vector<int> serials_;
+    // Never reuse a request ID after BAMs are removed or reordered.
+    std::uint64_t next_request_id_ = 0;
+    std::vector<std::uint64_t> serials_;
     std::vector<std::shared_ptr<const AlignmentView>> views_;
     LoadedRange reference_loaded_;
     LoadedRange reference_pending_;

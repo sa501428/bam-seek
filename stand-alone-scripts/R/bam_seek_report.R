@@ -620,7 +620,7 @@ count_variant <- function(reads, query, options) {
                           c("read_vaf", "molecule_vaf", "molecule_tag"))
   counts <- setNames(integer(length(count_fields)), count_fields)
   counts["overlapping_alignments"] <- length(reads)
-  excluded <- sum(c(4L, if (!options$include_duplicates) 1024L, if (!options$include_secondary) 256L,
+  excluded <- sum(c(4L, 512L, if (!options$include_duplicates) 1024L, if (!options$include_secondary) 256L,
                     if (!options$include_supplementary) 2048L))
   retained <- vapply(reads, function(read) {
     bitwAnd(read$flag, excluded) == 0L && read$mapq >= options$min_mapq

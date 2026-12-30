@@ -565,7 +565,7 @@ def call_read(read, variant, haplotypes):
 
 def count_variant(reads, variant, options):
     counts = Counter(overlapping_alignments=len(reads))
-    excluded_flags = 4
+    excluded_flags = 4 | 512  # Unmapped and failed vendor/platform QC are always excluded.
     for flag, include in ((1024, options.include_duplicates), (256, options.include_secondary),
                           (2048, options.include_supplementary)):
         if not include:

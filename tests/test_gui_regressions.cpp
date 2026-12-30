@@ -1,0 +1,220 @@
+#include <bamseek/main_window.hpp>
+#include <bamseek/track_view.hpp>
+#include <bamseek/variant_cards.hpp>
+#include <bamseek/visualization_panel.hpp>
+
+#include <QApplication>
+#include <QEvent>
+#include <QLabel>
+#include <QSemaphore>
+#include <QSettings>
+#include <QTableWidget>
+#include <QTemporaryDir>
+#include <QTreeWidget>
+
+#include <cstdlib>
+#include <iostream>
+
+namespace bamseek {
+
+// Friend access keeps scheduling deterministic and lets these tests inspect
+// the actual widgets, without network access or changes to the public API.
+struct GuiRegressionTests {
+    static inline int failures = 0;
+    static void expect(const bool condition, const char* message) {
+        if (!condition) {
+            std::cerr << "FAIL: " << message << '\n';
+            ++failures;
+        }
+    }
+
+    static void posted_results() { QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall); }
+
+    static void prepare(VisualizationPanel& panel) {
+        panel.active_ = true;
+        panel.tracks_->set_locus({"chr1", 100, 150});
+        // All tests use local BAMs; no hosted reference or gene requests.
+        panel.reference_loaded_ = {"chr1", 0, 1000, {}, panel.reference_uri()};
+    }
+
+    static void replaced_bam() {
+        QSemaphore first_entered, release_first, second_entered, release_second;
+        VisualizationPanel panel;
+        panel.pool_.start([&] { first_entered.release(); release_first.acquire(); });
+        first_entered.acquire();
+        prepare(panel);
+        panel.set_bams({{BAM_SEEK_QC_BAM, {}, "A", false}});
+        // Stop the worker after A has posted its result but before B can load.
+        panel.pool_.start([&] { second_entered.release(); release_second.acquire(); });
+        panel.set_bams({});
+        panel.set_bams({{BAM_SEEK_VIEWER_B_BAM, {}, "B", false}});
+        release_first.release();
+        second_entered.acquire();
+        posted_results();
+        expect(!panel.views_[0] && !panel.tracks_->bams_[0].view,
+               "A's delayed result appeared under B's label");
+        expect(panel.pending_[0].contig == "chr1", "A's delayed result cleared B's pending request");
+        release_second.release();
+        panel.pool_.waitForDone();
+        posted_results();
+        const auto view = panel.views_[0];
+        expect(view && view->alignments.size() == 1 && view->alignments.front().name == "B_ONLY",
+               "B's own result was not installed after rejecting A");
+        expect(panel.pending_[0].contig.isEmpty() && panel.loaded_[0].contig == "chr1",
+               "B's completed range was not recorded correctly");
+    }
+
+    static void chromosome_navigation() {
+        EvidenceEngine engine({.uri = BAM_SEEK_QC_BAM});
+        const auto view = std::make_shared<AlignmentView>(engine.alignment_view("chr1", 100, 150, {}));
+        TrackView tracks;
+        tracks.resize(1000, 700);
+        tracks.set_bams({"sample"}, {false});
+        tracks.set_locus({"chr1", 100, 150});
+        tracks.set_bam_view(0, view);
+        const auto coverage_point = [&] {
+            return QPoint(static_cast<int>(tracks.frame().x(109.5)), tracks.bam_geometry().front().coverage.top + 1);
+        };
+        expect(tracks.popup_text(coverage_point()).contains("Total count: 2"), "chr1 coverage did not load");
+        tracks.set_locus({"chr2", 100, 150});
+        expect(!tracks.bams_[0].view && tracks.popup_text(coverage_point()).isEmpty(),
+               "chr1 coverage survived navigation to chr2");
+        tracks.set_bam_view(0, view);  // An old callback arriving before the debounce timer.
+        expect(!tracks.bams_[0].view, "a late chr1 view was accepted at chr2");
+        tracks.set_locus({"1", 100, 150});
+        tracks.set_bam_view(0, view);
+        expect(tracks.popup_text(coverage_point()).contains("Total count: 2"), "contig aliases no longer display reads");
+
+        BaseHistogram histogram;
+        histogram.set_frame({{"chr1", 100, 150}, 200, 800});
+        histogram.set_counts(view, &tracks);
+        expect(!histogram.describe(109).isEmpty(), "chr1 histogram did not load");
+        histogram.set_frame({{"chr2", 100, 150}, 200, 800});
+        expect(histogram.describe(109).isEmpty(), "chr1 histogram was relabeled chr2");
+        histogram.set_counts(view, &tracks);
+        expect(histogram.describe(109).isEmpty(), "a late chr1 histogram was accepted at chr2");
+
+        VisualizationPanel panel;
+        prepare(panel);
+        panel.set_bams({{BAM_SEEK_QC_BAM, {}, "A", false}});
+        panel.pool_.waitForDone();  // Leave the chr1 completion queued on the UI thread.
+        panel.navigate({"chr2", 100, 150});
+        posted_results();
+        expect(!panel.tracks_->bams_[0].view, "a completion before the next request drew the previous contig");
+        panel.navigate({"chr1", 100, 150});
+        panel.request_data();
+        expect(panel.tracks_->bams_[0].view && panel.tracks_->bams_[0].view->contig == "chr1",
+               "returning to a cached contig left the tracks empty");
+    }
+
+    static void card_vafs() {
+        VariantCardSample sample;
+        sample.state = SampleState::evaluated;
+        sample.other_reads = 20;
+        sample.molecules_available = true;
+        sample.other_molecules = 20;
+        VariantCardData data;
+        data.samples.push_back(sample);
+        VariantCard card(data, false, nullptr);
+        const auto& row = card.rows_[0];
+        expect(row.read_vaf->text() == "N/A" && row.molecule_vaf->text() == "N/A",
+               "OTHER-only evidence showed a measured 0% VAF");
+        expect(!row.read_bar->fraction_ && !row.molecule_bar->fraction_, "undefined VAF bars were populated");
+
+        sample.other_reads = sample.other_molecules = 0;
+        sample.reference_reads = 10;
+        sample.reference_molecules = 5;
+        card.set_sample(0, sample);
+        expect(row.read_vaf->text() == "0.0%" && row.molecule_vaf->text() == "0.0%",
+               "true zero measurements were hidden");
+        expect(row.read_bar->fraction_ == 0.0 && row.molecule_bar->fraction_ == 0.0,
+               "true zero bars were treated as missing");
+
+        sample.reference_reads = sample.alternate_reads = 1;
+        sample.read_vaf = 0.5;
+        sample.reference_molecules = 0;
+        sample.other_molecules = 1;
+        card.set_sample(0, sample);
+        expect(row.read_vaf->text() == "50.0%" && row.molecule_vaf->text() == "N/A"
+                   && !row.molecule_bar->fraction_, "ambiguous molecules showed a measured 0% VAF");
+        sample.reference_reads = sample.alternate_reads = sample.other_molecules = 0;
+        card.set_sample(0, sample);
+        expect(!row.note->isHidden() && row.read_vaf->isHidden(), "no-coverage card retained a VAF measurement");
+    }
+
+    static void table_vafs() {
+        MainWindow window;
+        for (int i = 0; i < 4; ++i) {
+            VariantEvidence e;
+            e.query = {"test", "chr1", i, "A", "G"};
+            e.molecule_counts_available = true;
+            if (i == 1) e.counts.other_reads = e.counts.other_molecules = 20;
+            if (i == 2) {
+                e.counts.reference_reads = 10;
+                e.counts.reference_molecules = 5;
+            }
+            if (i == 3) {
+                e.counts.reference_reads = e.counts.alternate_reads = 1;
+                e.counts.other_molecules = 1;
+            }
+            window.last_batch_.results.emplace_back(e);
+            window.result_bam_paths_.append("test.bam");
+            window.result_variant_origins_.push_back(VariantOrigin::current);
+        }
+        window.render_results();
+        const auto* table = window.result_tables_.front();
+        expect(table->rowCount() == 4, "sample table lost evidence rows");
+        for (int row : {0, 1}) {
+            expect(table->item(row, 2)->text() == "No informative evidence"
+                       && table->item(row, 5)->text() == "N/A" && table->item(row, 8)->text() == "N/A",
+                   "unassessable table row showed Not detected or a 0% VAF");
+        }
+        expect(table->item(2, 2)->text() == "Not detected" && table->item(2, 5)->text().startsWith("0.0"),
+               "REF-supported zero evidence was not preserved in the table");
+        expect(table->item(3, 2)->text() == "Present" && table->item(3, 8)->text() == "N/A",
+               "ambiguous molecules showed a measured molecule VAF in the table");
+    }
+
+    static void viewer_vafs() {
+        VisualizationPanel panel;
+        panel.set_bams({{"test.bam", {}, "sample", false}});
+        ViewerVariant variant;
+        variant.query = {"test", "chr1", 109, "A", "G"};
+        ViewerEvidence e;
+        e.other = 20;
+        e.molecules_available = true;
+        variant.evidence.insert("test.bam", e);
+        panel.set_variant_sets({{"entered", "Entered", {}, 0, {variant}}}, true);
+        expect(panel.variants_->topLevelItem(0)->child(0)->text(2) == "N/A", "viewer list showed undefined VAF as 0%");
+        panel.active_key_ = VisualizationPanel::variant_key(variant.query);
+        panel.update_evidence_strip();
+        expect(panel.evidence_strip_->text().contains("read VAF N/A")
+                   && panel.evidence_strip_->text().contains("molecules 0/0 · N/A"),
+               "viewer evidence strip showed undefined VAF as 0%");
+        variant.evidence["test.bam"].reference = variant.evidence["test.bam"].depth = 10;
+        panel.set_variant_sets({{"entered", "Entered", {}, 0, {variant}}}, true);
+        expect(panel.variants_->topLevelItem(0)->child(0)->text(2) == "0.0%", "viewer list hid a genuine zero VAF");
+    }
+};
+
+}  // namespace bamseek
+
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
+    QTemporaryDir settings;
+    if (!settings.isValid()) return EXIT_FAILURE;
+    QCoreApplication::setOrganizationName("BAM Seek regression tests");
+    QCoreApplication::setApplicationName("GUI regression tests");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settings.path());
+    QSettings().setValue("receiver/enabled", false);
+    bamseek::GuiRegressionTests::replaced_bam();
+    bamseek::GuiRegressionTests::chromosome_navigation();
+    bamseek::GuiRegressionTests::card_vafs();
+    bamseek::GuiRegressionTests::table_vafs();
+    bamseek::GuiRegressionTests::viewer_vafs();
+    if (bamseek::GuiRegressionTests::failures != 0) return EXIT_FAILURE;
+    std::cout << "GUI regression tests passed\n";
+    return EXIT_SUCCESS;
+}

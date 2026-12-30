@@ -43,6 +43,8 @@ For report-style rows, `IGV` may be at the start of the row, combined with the c
 
 Only reads passing the alignment flag and mapping quality filters contribute bases or `MD` tags to the local reference. Aligned bases must meet the higher of Q10 and the selected base quality cutoff to contribute. For insertion REF support, the read must align across the junction and both flanking bases must pass the base quality cutoff. A read ending at the anchor alone cannot establish REF support.
 
+Unmapped reads and reads marked as failed vendor/platform QC are always excluded from evidence calculations, phasing, and visualization counts, including when optional alignment categories are enabled.
+
 Repeated variants are evaluated once. Two inputs are the same variant when chromosome (with or without `chr`), position, REF, and ALT match after removing shared padding bases, whatever their annotation. Evidence is counted on that trimmed form. Local phasing also uses the trimmed coordinates for distances and marker selection while displaying the submitted alleles.
 
 In a repeat, multiple spellings of an indel can establish that the intervening sequence is continuous. For example, `A>AA` at positions 100, 101, and 102 on the same chromosome forms one group in any input order. BAM Seek shows the group as the current list wrote it, with its position and labels; historical entries only fill blank labels. Among several current spellings, or when only the historical list has the variant, it uses the leftmost trimmed position and prefers the least padded spelling there. When the REF alleles leave intervening bases unknown, the gene, coding notation, and transcript (ignoring its version) must also match within 1 kb. A shared protein label or coding notation alone does not merge variants. A variant entered in both boxes is labeled **Both** in the results and excluded from the comparison narrative.
@@ -59,6 +61,8 @@ Each BAM and variant receives a separate result row containing:
 - molecule VAF: `ALT molecules / (REF molecules + ALT molecules)`
 - OTHER/N reads and ambiguous paired fragments, which are reported but excluded from the VAF denominators
 - a copy-ready comparison narrative that reports ALT evidence and distinguishes zero observed ALT reads from incomplete or missing evidence. It reports zero ALT reads across all historical samples only when every sample has REF support. It makes no claim about assay noise, calling thresholds, VAF changes or when a variant arose.
+
+A read or molecule VAF is shown as **N/A** when its REF+ALT denominator is zero. This includes OTHER-only reads and entirely ambiguous molecules. Samples without informative reads are labeled **No informative evidence** in the sample table; a 0% measurement requires informative REF support.
 
 Every variant row groups **Copy identifier**, **Open IGV**, and **External resources** actions. **Open IGV** switches to the **Visualization** tab, selects that variant, and focuses that row's BAM; the disease panel's **Open IGV** buttons do the same with the panel's variant list.
 

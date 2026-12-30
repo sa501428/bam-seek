@@ -48,6 +48,7 @@ protected:
     void dropEvent(QDropEvent* event) override;
 
 private:
+    friend struct GuiRegressionTests;
     void choose_bams();
     void load_bams();
     void start_bam_preparation(const QStringList& pending, bool clear_manual_input);

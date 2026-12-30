@@ -269,25 +269,29 @@ void VariantCard::set_sample(const int index, VariantCardSample sample) {
 
     const int read_depth = value.alternate_reads + value.reference_reads;
     row.reads->setText(thousands(value.alternate_reads) + " / " + thousands(read_depth));
-    row.read_vaf->setText(percent(value.read_vaf));
+    const auto read_vaf = read_depth > 0 ? percent(value.read_vaf) : QString("N/A");
+    row.read_vaf->setText(read_vaf);
     auto font = row.read_vaf->font();
     font.setBold(value.present);
     row.read_vaf->setFont(font);
-    row.read_bar->set_value(value.read_vaf);
+    row.read_bar->set_value(read_depth > 0 ? std::optional(value.read_vaf) : std::nullopt);
     row.read_bar->setToolTip(QString("Read VAF %1: %2 ALT of %3 REF+ALT reads (%4 OTHER/N excluded).\n"
                                      "Bar scale: the first 40% spans 0–10% VAF (tick at 10%); the rest spans 10–100%.")
-        .arg(percent(value.read_vaf)).arg(value.alternate_reads).arg(read_depth).arg(value.other_reads));
+        .arg(read_vaf).arg(value.alternate_reads).arg(read_depth).arg(value.other_reads)
+        + (read_depth == 0 ? "\nNo informative REF or ALT reads." : ""));
     if (value.molecules_available) {
         const int molecule_depth = value.alternate_molecules + value.reference_molecules;
         row.molecules->setText(thousands(value.alternate_molecules) + " / " + thousands(molecule_depth));
-        row.molecule_vaf->setText(percent(value.molecule_vaf));
+        const auto molecule_vaf = molecule_depth > 0 ? percent(value.molecule_vaf) : QString("N/A");
+        row.molecule_vaf->setText(molecule_vaf);
         auto molecule_font = row.molecule_vaf->font();
         molecule_font.setBold(value.alternate_molecules > 0);
         row.molecule_vaf->setFont(molecule_font);
-        row.molecule_bar->set_value(value.molecule_vaf);
+        row.molecule_bar->set_value(molecule_depth > 0 ? std::optional(value.molecule_vaf) : std::nullopt);
         row.molecule_bar->setToolTip(QString("Molecule VAF %1: %2 ALT of %3 REF+ALT molecules (%4 ambiguous excluded).\n"
                                              "Bar scale: the first 40% spans 0–10% VAF (tick at 10%); the rest spans 10–100%.")
-            .arg(percent(value.molecule_vaf)).arg(value.alternate_molecules).arg(molecule_depth).arg(value.other_molecules));
+            .arg(molecule_vaf).arg(value.alternate_molecules).arg(molecule_depth).arg(value.other_molecules)
+            + (molecule_depth == 0 ? "\nNo informative REF or ALT molecules." : ""));
     } else {
         row.molecules->setText("N/A");
         row.molecule_vaf->setText("N/A");
