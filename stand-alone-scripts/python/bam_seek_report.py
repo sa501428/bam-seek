@@ -1,0 +1,779 @@
+#!/usr/bin/env python3
+"""Count variant evidence in indexed BAMs using samtools and the Python standard library."""
+
+import argparse
+from collections import Counter, defaultdict
+import csv
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+
+METADATA = ("gene", "transcript", "coding_change", "protein_change", "variant_type")
+TABLE_FIELDS = (
+    "bam", "bam_role", "variant_origin", "contig", "position", "ref", "alt", *METADATA,
+    "ref_reads", "alt_reads", "other_reads", "total_read_depth", "informative_read_depth",
+    "read_vaf", "ref_forward_reads", "ref_reverse_reads", "alt_forward_reads", "alt_reverse_reads",
+    "ref_molecules", "alt_molecules", "other_molecules", "total_molecule_depth",
+    "informative_molecule_depth", "molecule_vaf", "overlapping_alignments", "filtered_alignments",
+    "uncallable_alignments", "low_base_quality_alignments", "molecule_tag", "reads_missing_molecule_tag",
+)
+TRANSCRIPT = re.compile(r"^(?:ENST|ENSMUST|[NX][MR]_|LRG_)", re.I)
+CIGAR = re.compile(r"([0-9]+)([MIDNSHP=X])")
+
+
+class UnusableVariant(ValueError):
+    """A variant that cannot be evaluated in one BAM; the rest of the report continues."""
+
+
+@dataclass
+class Variant:
+    contig: str
+    position: int  # One-based, as in the input and output.
+    ref: str
+    alt: str
+    gene: str = ""
+    transcript: str = ""
+    coding_change: str = ""
+    protein_change: str = ""
+    variant_type: str = ""
+    origin: str = ""
+
+    @property
+    def start(self):
+        return self.position - 1
+
+
+def parse_variant(line, allow_annotation=True):
+    words = line.split()
+    if not words:
+        raise ValueError("expected a genomic coordinate and explicit REF and ALT alleles")
+    columns = [field.strip() for field in line.split("\t")] if "\t" in line else words
+    if columns[0].upper().startswith("IGV "):
+        columns = ["IGV", columns[0][4:].strip(), *columns[1:]]
+    igv = columns[0].upper() == "IGV"
+    report = columns[int(igv):]
+
+    def variant(contig, position, ref, alt, **metadata):
+        position = position.replace(",", "")
+        if not re.fullmatch(r"[0-9]+", position) or not 0 < int(position) < 2**63 - 20000:
+            raise ValueError("expected a positive one-based position")
+        ref, alt = ref.upper(), alt.upper()
+        if ref == alt or any(not re.fullmatch(r"[ACGTN]{1,10000}", allele) for allele in (ref, alt)):
+            raise ValueError("REF and ALT must be different A/C/G/T/N alleles")
+        return Variant(contig, int(position), ref, alt, **metadata)
+
+    if allow_annotation:
+        coding = next((i for i in range(3, len(report)) if report[i].lower().startswith("c.")), None)
+        if igv or (coding is not None and re.fullmatch(r"[0-9,]+", report[1])):
+            if coding is None or coding < 4:
+                raise ValueError("expected IGV report columns with c. notation, REF, and ALT")
+            contig, position, gene = report[:3]
+            types = report[3:coding]
+            transcript = types.pop(0) if TRANSCRIPT.match(types[0]) else ""
+            alleles = report[coding + 1:]
+            protein = alleles.pop(0) if alleles and (not alleles[0] or alleles[0].lower().startswith("p.")) else ""
+            if not types or len(alleles) < 2:
+                raise ValueError("expected variant type, REF, and ALT in report row")
+            return variant(contig, position, *alleles[:2], gene=gene, transcript=transcript,
+                           coding_change=report[coding], protein_change=protein, variant_type=" ".join(types))
+
+        if len(words) > 1:
+            gene = words[0]
+            index = 1
+            transcript = ""
+            if ":c." in words[index]:
+                transcript, coding = words[index].split(":", 1)
+            else:
+                if len(words) > 2 and words[2].startswith("c."):
+                    transcript = words[index]
+                    index += 1
+                coding = words[index]
+            if coding.startswith("c."):
+                remaining = words[index + 1:]
+                protein = remaining.pop(0) if remaining and remaining[0].startswith("p.") else ""
+                result = parse_variant(" ".join(remaining), False)
+                result.gene, result.transcript = gene, transcript
+                result.coding_change, result.protein_change = coding, protein
+                return result
+
+    match = re.fullmatch(r"([^\s:]+):(?:g\.)?([0-9,]+)\s*([A-Za-z]+)\s*>\s*([A-Za-z]+)", line)
+    if match:
+        return variant(*match.groups())
+    if len(words) == 4:
+        return variant(*words)
+    if len(words) >= 5:
+        return variant(*words[:2], *words[3:5])
+    raise ValueError("expected a genomic coordinate and explicit REF and ALT alleles")
+
+
+def contig_key(contig):
+    contig = contig.lower().removeprefix("chr")
+    return "mt" if contig == "m" else contig
+
+
+def trimmed(variant):
+    # Drop the bases REF and ALT share at the end, then the start, keeping one of each.
+    position, ref, alt = variant.position, variant.ref, variant.alt
+    while min(len(ref), len(alt)) > 1 and ref[-1] == alt[-1]:
+        ref, alt = ref[:-1], alt[:-1]
+    while min(len(ref), len(alt)) > 1 and ref[0] == alt[0]:
+        position, ref, alt = position + 1, ref[1:], alt[1:]
+    return contig_key(variant.contig), position, ref, alt
+
+
+def same_variant(left, right):
+    a, b = trimmed(left), trimmed(right)
+    if a == b:
+        return True
+    # One indel can be written at several positions in a repeat, so matching coding
+    # notation also joins nearby indels of the same net length.
+    net = len(left.alt) - len(left.ref)
+    return bool(a[0] == b[0] and net and net == len(right.alt) - len(right.ref) and abs(a[1] - b[1]) <= 1000
+                and left.gene and left.gene.upper() == right.gene.upper()
+                and left.coding_change and left.coding_change.upper() == right.coding_change.upper())
+
+
+def load_variants(current, historical, skipped):
+    variants = []
+    for origin, path in (("current", current), ("historical", historical)):
+        if not path:
+            continue
+        with open(path, encoding="utf-8-sig") as source:
+            for number, raw_line in enumerate(source, 1):
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "NOCALL" in line.upper() or line.upper() in ("IGV", "ADD"):
+                    continue
+                try:
+                    query = parse_variant(line)
+                except ValueError as error:
+                    skipped.append(f"{path}:{number}: {error}")
+                    continue
+                previous = next((item for item in variants if same_variant(item, query)), None)
+                if previous is None:
+                    query.origin = origin
+                    variants.append(query)
+                else:
+                    for field in METADATA:
+                        if not getattr(previous, field):
+                            setattr(previous, field, getattr(query, field))
+                    if previous.origin != origin:
+                        previous.origin = "both"
+    if not variants:
+        raise ValueError("\n".join(["no usable variants found in the input lists", *skipped]))
+    return variants
+
+
+def samtools_view(samtools, workdir, bam, *args):
+    # Separate option parsing from file names, including paths beginning with a hyphen.
+    command = [samtools, "view"]
+    if not args:
+        command.append("-H")
+    # Headers may hold comments in other encodings; none of that text is reported.
+    result = subprocess.run([*command, "--", bam, *args], capture_output=True, encoding="utf-8",
+                            errors="surrogateescape", cwd=workdir)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"samtools view exited with status {result.returncode}")
+    return result.stdout.removesuffix("\n").split("\n") if result.stdout else []
+
+
+@contextmanager
+def open_samtools(samtools, bam):
+    """Yield view(*args), which returns the lines of samtools view for this BAM."""
+    if not bam.startswith("https://"):
+        yield partial(samtools_view, samtools, None, bam)
+        return
+    # samtools saves a remote index in its working directory and reuses it by file
+    # name, so BAMs that share a name must not share a directory.
+    with tempfile.TemporaryDirectory(prefix="bam-seek-") as workdir:
+        yield partial(samtools_view, samtools, workdir, bam)
+
+
+def read_contigs(view, bam):
+    if "://" in bam and not bam.startswith("https://"):
+        raise ValueError("BAM URLs must use HTTPS")
+    contigs = {}
+    for line in view():
+        if line.startswith("@SQ\t"):
+            tags = dict(field.split(":", 1) for field in line.split("\t")[1:])
+            contigs[tags["SN"]] = int(tags["LN"])
+    return contigs
+
+
+def resolve_contig(name, contigs, *, required=True):
+    if name in contigs:
+        return name
+    aliases = [contig for contig in contigs if contig_key(contig) == contig_key(name)]
+    if len(aliases) != 1:
+        if required:
+            raise UnusableVariant(f"contig is not present or is ambiguous in the alignment header: {name}")
+        return None
+    return aliases[0]
+
+
+class Alignment:
+    def __init__(self, line):
+        fields = line.split("\t")
+        self.name, flag, self.contig, pos, mapq, cigar, mate, mate_pos, length, seq, qual = fields[:11]
+        self.flag, self.start, self.mapq = int(flag), int(pos) - 1, int(mapq)
+        self.mate_start = int(mate_pos) - 1 if mate in ("=", self.contig) and int(mate_pos) > 0 else self.start
+        self.template_length = abs(int(length))
+        self.sequence = "" if seq == "*" else seq.upper()
+        self.qualities = [0] * len(self.sequence) if qual == "*" else [ord(base) - 33 for base in qual]
+        self.tags = {field[:2]: field[5:] for field in fields[11:]}
+        self.bases, self.insertions, self.deletions = {}, {}, []
+        self.insertion_events = []
+        self.indels = []  # Operation, reference position, length, read position.
+        ref_pos, read_pos = self.start, 0
+        self.leading_clip = 0
+        operations = [(int(length), op) for length, op in CIGAR.findall(cigar)]
+        first = next((item for item in operations if item[1] != "H"), (0, ""))
+        if first[1] == "S":
+            self.leading_clip = first[0]
+        for length, op in operations:
+            if op in "DN" or op == "I" and ref_pos > self.start:
+                self.indels.append((op, ref_pos, length, read_pos))
+            if op in "M=X":
+                for offset in range(min(length, len(self.sequence) - read_pos)):
+                    self.bases[ref_pos + offset] = read_pos + offset
+            elif op == "I":
+                self.insertion_events.append((ref_pos, length))
+                if read_pos < len(self.sequence) and ref_pos > self.start:
+                    self.insertions[ref_pos - 1] = (
+                        self.sequence[read_pos:read_pos + length], min(self.qualities[read_pos:read_pos + length])
+                    )
+            elif op in "DN":
+                self.deletions.append((ref_pos, ref_pos + length, op))
+            if op in "M=XDN":
+                ref_pos += length
+            if op in "M=XIS":
+                read_pos += length
+        self.end = max(self.start + 1, ref_pos)
+
+    def segment(self, start, length):
+        indices = [self.bases.get(pos) for pos in range(start, start + length)]
+        if None in indices:
+            return None, None
+        return "".join(self.sequence[i] for i in indices), min(self.qualities[i] for i in indices)
+
+    def deleted_bases(self):
+        # The reference bases under each D operation, from the MD tag.
+        deletions = [(start, length) for op, start, length, _ in self.indels if op == "D"]
+        runs = re.findall(r"\^([A-Za-z]*)", self.tags.get("MD", ""))
+        if [len(run) for run in runs] != [length for _, length in deletions]:
+            return {}
+        return {start + i: base for (start, _), run in zip(deletions, runs) for i, base in enumerate(run.upper())}
+
+    def tag_key(self, tag):
+        value = self.tags.get(tag)
+        if not value:
+            return None
+        if tag in ("RX", "UB"):
+            value = f"{value}|{self.contig}:{min(self.start, self.mate_start)}|{self.template_length}"
+            if tag == "UB":
+                value = f"{self.tags.get('CB') or 'no-CB'}|{value}"
+        return value
+
+
+def call_complex(read, variant):
+    left, right = variant.start - 1, variant.start + len(variant.ref)
+    left_index, right_index = read.bases.get(left), read.bases.get(right)
+    if left_index is None or right_index is None or right_index <= left_index:
+        return None, 0
+    net = len(variant.alt) - len(variant.ref)
+
+    def shifted(before, after):
+        return left - 10 < before <= left or right < after <= right + 10
+
+    outside = any(length == net and shifted(position, position) for position, length in read.insertion_events)
+    outside |= any(op == "D" and start - end == net and shifted(end, start)
+                   for start, end, op in read.deletions)
+    sequence = read.sequence[left_index + 1:right_index]
+    quality = min(read.qualities[left_index:right_index + 1])
+    allele = "other"
+    if not outside:
+        if sequence == variant.alt:
+            allele = "alt"
+        elif sequence == variant.ref:
+            allele = "ref"
+    return allele, quality
+
+
+def call_cigar(read, variant):
+    start, ref, alt = variant.start, variant.ref, variant.alt
+    if len(ref) != len(alt) and not (ref.startswith(alt) or alt.startswith(ref)):
+        return call_complex(read, variant)
+    anchor = start + len(ref) - 1
+    if start not in read.bases and not any(a <= start < b for a, b, _ in read.deletions):
+        return None, 0
+    first_quality = read.qualities[read.bases[start]] if start in read.bases else 0
+    sequence, quality = read.segment(start, len(ref))
+    inserted = min((qual for pos, (_, qual) in read.insertions.items() if start <= pos <= anchor), default=None)
+
+    if len(ref) == len(alt):
+        if sequence is None:
+            return "other", first_quality
+        if inserted is not None:
+            return "other", min(quality, inserted)
+        return ("alt" if sequence == alt else "ref" if sequence == ref else "other"), quality
+
+    if len(alt) > len(ref):
+        insertion = read.insertions.get(anchor)
+        boundary = any(a <= anchor + 1 < b for a, b, _ in read.deletions)
+        if sequence == ref:
+            if insertion and insertion[0] == alt[len(ref):]:
+                return "alt", min(quality, insertion[1])
+            if insertion is None and not boundary:
+                return "ref", quality
+        quality = quality if sequence == ref else first_quality
+        return "other", min(quality, insertion[1]) if insertion else quality
+
+    prefix, prefix_quality = read.segment(start, len(alt))
+    deletion = (start + len(alt), anchor + 1, "D") in read.deletions
+    if prefix == alt and deletion and inserted is None:
+        return "alt", prefix_quality
+    if sequence == ref and inserted is None:
+        return "ref", quality
+    quality = quality if sequence == ref else prefix_quality if prefix == alt else first_quality
+    return "other", min(quality, inserted) if inserted is not None else quality
+
+
+def shifted_indel_call(read, variant, haplotypes):
+    # A repeat lets the same indel be written at several positions. Compare the read's
+    # bases from its own placement to the submitted one with the ALT haplotype.
+    window_start, anchor, change, _, alternate = haplotypes
+    shared = min(len(variant.ref), len(variant.alt))
+    expected = variant.start + shared
+    unresolved = None
+    for chosen, (op, pos, length, read_index) in enumerate(read.indels):
+        if op != ("I" if change > 0 else "D") or length != abs(change) or pos == expected:
+            continue
+        low, high = min(variant.start, pos), max(expected, pos) + max(0, -change)
+        if any(other != chosen and start <= high and start + (0 if kind == "I" else size) >= low
+               for other, (kind, start, size, _) in enumerate(read.indels)):
+            continue
+        junction = read_index + expected - pos
+        first = min(read_index, junction - shared)
+        last = max(read_index, junction) + max(0, change)
+        offset = anchor + 1 - junction
+        if first < 0 or last > len(read.sequence) or first + offset < 0 or last + offset > len(alternate):
+            continue
+        pairs = list(zip(read.sequence[first:last], alternate[first + offset:last + offset]))
+        if any(base != "N" and base != actual for actual, base in pairs):
+            continue
+        quality = min(read.qualities[first:last])
+        if all(base != "N" for _, base in pairs):
+            return "alt", quality
+        # Unknown reference bases: the read has some indel here, so it is not REF.
+        unresolved = unresolved or ("other", quality)
+    return unresolved
+
+
+def indel_haplotypes(variant, reads):
+    # Build the local reference from aligned bases, then apply the submitted alleles.
+    ref, alt = variant.ref, variant.alt
+    change = len(alt) - len(ref)
+    if not change or not (ref.startswith(alt) or alt.startswith(ref)):
+        return None
+    start = max(0, variant.start - 400)
+    end = variant.start + len(ref) + 400
+    votes = defaultdict(Counter)
+    deleted = {}
+    for read in reads:
+        if read.flag & 4:
+            continue
+        for pos, index in read.bases.items():
+            if start <= pos < end and read.qualities[index] >= 10 and read.sequence[index] in "ACGT":
+                votes[pos][read.sequence[index]] += 1
+        for pos, base in read.deleted_bases().items():
+            if start <= pos < end and base in "ACGT":
+                deleted.setdefault(pos, base)
+    # Deleted bases fill positions where every read carries the deletion.
+    consensus = [deleted.get(pos, "N") for pos in range(start, end)]
+    for pos, counts in votes.items():
+        consensus[pos - start] = max("ACGT", key=lambda base: counts[base])
+    index = variant.start - start
+    consensus[index:index + len(ref)] = ref
+    reference = "".join(consensus)
+    alternate = reference[:index] + alt + reference[index + len(ref):]
+    return start, index + min(len(ref), len(alt)) - 1, change, reference, alternate
+
+
+def fit_indel(read, haplotypes):
+    start, anchor, change, reference, alternate = haplotypes
+    expected = read.start - read.leading_clip - start
+    first = max(0, anchor - 25 - expected)
+    last = min(len(read.sequence), anchor + abs(change) + 26 - expected)
+    if last - first < 2:
+        return None, 0
+
+    def best_fit(haplotype, shifts):
+        best, placement = float("inf"), 0
+        # A read aligned past the indel may need to move by its length in ALT.
+        for jitter in range(-3, 4):
+            for shift in shifts:
+                offset = expected + jitter + shift
+                mismatches = compared = 0
+                for index in range(first, last):
+                    if mismatches >= best:
+                        break
+                    pos = offset + index
+                    if 0 <= pos < len(haplotype) and haplotype[pos] != "N":
+                        compared += 1
+                        mismatches += read.sequence[index] != haplotype[pos]
+                if compared * 2 >= last - first and mismatches < best:
+                    best, placement = mismatches, offset
+        return best, placement
+
+    ref_mismatch, ref_offset = best_fit(reference, (0,))
+    alt_mismatch, alt_offset = best_fit(alternate, (0, change))
+
+    def quality(offset, width):
+        values = [read.qualities[i] for i in range(first, last) if anchor <= offset + i < anchor + width]
+        return min(values or read.qualities[first:last])
+
+    if min(ref_mismatch, alt_mismatch) > max(3, (last - first) // 10):
+        return "poor", 0
+    if alt_mismatch + 2 <= ref_mismatch:
+        return "alt", quality(alt_offset, change + 1 if change > 0 else 2)
+    if ref_mismatch < alt_mismatch:
+        return "ref", quality(ref_offset, 2)
+    return None, 0
+
+
+def call_read(read, variant, haplotypes):
+    allele, quality = call_cigar(read, variant)
+    if haplotypes is None or allele == "alt":
+        return allele, quality
+    shifted = shifted_indel_call(read, variant, haplotypes)
+    if shifted and (shifted[0] == "alt" or allele == "ref"):
+        return shifted
+    if abs(haplotypes[2]) < 3:
+        return allele, quality
+    if allele == "other":
+        start, end = variant.start, variant.start + len(variant.ref)
+        if any(start <= pos < end for pos in read.insertions) or any(
+            op == "D" and left <= end and right > start for left, right, op in read.deletions
+        ):
+            return allele, quality
+    fitted, fit_quality = fit_indel(read, haplotypes)
+    if fitted == "poor" or fitted == allele == "ref":
+        return allele, quality
+    return fitted, fit_quality
+
+
+def count_variant(reads, variant, options):
+    counts = Counter(overlapping_alignments=len(reads))
+    haplotypes = indel_haplotypes(variant, reads)
+    excluded_flags = 4
+    for flag, include in ((1024, options.include_duplicates), (256, options.include_secondary),
+                          (2048, options.include_supplementary)):
+        if not include:
+            excluded_flags |= flag
+    callable_reads = []
+    for read in reads:
+        if read.flag & excluded_flags or read.mapq < options.min_mapq:
+            counts["filtered_alignments"] += 1
+            continue
+        allele, quality = call_read(read, variant, haplotypes)
+        if allele is None:
+            counts["uncallable_alignments"] += 1
+        elif quality < options.min_baseq:
+            counts["low_base_quality_alignments"] += 1
+        else:
+            callable_reads.append((read, allele))
+            counts[f"{allele}_reads"] += 1
+            if allele != "other":
+                strand = "reverse" if read.flag & 16 else "forward"
+                counts[f"{allele}_{strand}_reads"] += 1
+
+    tag = options.molecule_tag
+    if tag == "read-name":
+        tag = ""
+    elif tag == "auto":
+        tag = next((candidate for candidate in ("MI", "RX", "UB") if callable_reads and
+                    sum(bool(read.tags.get(candidate)) for read, _ in callable_reads) * 10 >= len(callable_reads) * 9), "")
+    molecules = defaultdict(Counter)
+    for read, allele in callable_reads:
+        key = read.tag_key(tag) if tag else None
+        if key is None:
+            if tag:
+                counts["reads_missing_molecule_tag"] += 1
+            key = f"pair|{read.name}" if read.name else (
+                f"alignment|{read.contig}:{read.start}-{read.end}|{read.flag}"
+            )
+        molecules[key][allele] += 1
+    for votes in molecules.values():
+        ref, alt, other = (votes[allele] for allele in ("ref", "alt", "other"))
+        call = "ref" if ref > max(alt, other) else "alt" if alt > max(ref, other) else "other"
+        counts[f"{call}_molecules"] += 1
+    counts["molecule_tag"] = tag or "paired fragments by read name"
+    if counts["reads_missing_molecule_tag"]:
+        counts["molecule_tag"] += " + pair fallback"
+    for unit, vaf in (("read", "read_vaf"), ("molecule", "molecule_vaf")):
+        informative = counts[f"ref_{unit}s"] + counts[f"alt_{unit}s"]
+        counts[f"informative_{unit}_depth"] = informative
+        counts[f"total_{unit}_depth"] = informative + counts[f"other_{unit}s"]
+        counts[vaf] = format(counts[f"alt_{unit}s"] / informative, ".15g") if informative else "NA"
+    return counts
+
+
+def natural_list(items):
+    if len(items) < 3:
+        return " and ".join(items)
+    return ", ".join(items[:-1]) + ", and " + items[-1]
+
+
+def annotated_name(variant):
+    name = " ".join(part for part in (variant.gene, variant.coding_change or variant.protein_change) if part)
+    return name or f"{variant.contig}:{variant.position} {variant.ref}>{variant.alt}"
+
+
+def variant_label(variant):
+    name = annotated_name(variant)
+    return f"{name} ({variant.protein_change})" if variant.coding_change and variant.protein_change else name
+
+
+def evidence_item(variant, counts):
+    details = []
+    if variant.coding_change and variant.protein_change:
+        details.append(variant.protein_change)
+    alt = counts["alt_reads"]
+    details.append(f"{alt}/{counts['informative_read_depth']} consensus reads")
+    if alt:
+        molecules = counts["alt_molecules"]
+        details.append(f"{molecules} " + ("molecule" if molecules == 1 else "molecules"))
+    return f"{annotated_name(variant)} ({', '.join(details)})"
+
+
+def alternate_seen(counts):
+    return counts["alt_reads"] > 0 or counts["alt_molecules"] > 0
+
+
+def historical_paragraph(groups):
+    absent, detected, uncovered = [], [], []
+    for variant, counts in groups:
+        if not counts["total_read_depth"]:
+            uncovered.append(variant_label(variant))
+        elif alternate_seen(counts):
+            detected.append(evidence_item(variant, counts))
+        else:
+            absent.append(evidence_item(variant, counts))
+
+    def mutations(labels):
+        return natural_list(labels) + (" mutations" if len(labels) > 1 else " mutation")
+
+    sentences = []
+    if absent:
+        sentences.append("An automated investigation in BAM-Seek does NOT identify the previously reported "
+                         + mutations(absent) + ".")
+    if detected:
+        prefix = "The" if sentences else "On automated investigation in BAM-Seek, the"
+        verb = "are" if len(detected) > 1 else "is"
+        sentences.append(f"{prefix} previously reported {mutations(detected)} {verb} seen only below the level of noise of the assay.")
+    if uncovered:
+        prefix = "No" if sentences else "On automated investigation in BAM-Seek, no"
+        pronoun = "they" if len(uncovered) > 1 else "it"
+        sentences.append(f"{prefix} reads in the current sample cover the previously reported {mutations(uncovered)}, "
+                         f"so {pronoun} could not be assessed.")
+    return "Historical variants not currently called — " + " ".join(sentences)
+
+
+def comparison_narrative(variants, observations):
+    paragraphs, lost, detected, absent, uncovered = [], [], [], [], []
+    for variant, samples in zip(variants, observations):
+        if variant.origin == "historical":
+            lost.extend((variant, counts) for _, current, counts in samples if current)
+        if variant.origin != "current":
+            continue
+        previous = [(name, counts) for name, current, counts in samples if not current]
+        if not previous:
+            continue
+        supporting = [f"{name}: {evidence_item(variant, counts)}" for name, counts in previous if alternate_seen(counts)]
+        if supporting:
+            detected.append(supporting[0] if len(supporting) == 1
+                            else f"{annotated_name(variant)} [{natural_list(supporting)}]")
+        elif any(counts["total_read_depth"] for _, counts in previous):
+            count = len(previous)
+            reads = sum(counts["ref_reads"] for _, counts in previous)
+            samples_label = "sample" if count == 1 else "samples"
+            absent.append(f"{annotated_name(variant)} (0 ALT reads across {count} historical {samples_label}; "
+                          f"{reads} total REF reads)")
+        else:
+            uncovered.append(variant_label(variant))
+
+    if lost:
+        paragraphs.append(historical_paragraph(lost))
+    if detected:
+        ending = (
+            " variants reported in the current sample were present previously, but at VAFs below the validated threshold for calling variants and, therefore, were not reported at those times. Accordingly, their presence now represents an increase in relative abundance, but not de novo new mutations for this patient."
+            if len(detected) > 1 else
+            " variant reported in the current sample was present previously, but at a VAF below the validated threshold for calling a variant and, therefore, was not reported at that time. Accordingly, its presence now represents an increase in relative abundance, but not a de novo new mutation for this patient."
+        )
+        paragraphs.append("Current variants with prior sub-threshold evidence — An automated review in BAM-Seek of sequence reads from "
+                          "previous samples from this patient shows that the " + natural_list(detected) + ending)
+    if absent:
+        ending = (
+            " variants reported in the current sample were not present and, therefore, their presence in the current sample represents new mutations for this patient."
+            if len(absent) > 1 else
+            " variant reported in the current sample was not present and, therefore, its presence in the current sample represents a new mutation for this patient."
+        )
+        paragraphs.append("Completely new variants — An automated review in BAM-Seek of sequence reads from all previous samples from this "
+                          "patient shows that the " + natural_list(absent) + ending)
+    if uncovered:
+        ending = (
+            " variants reported in the current sample, so whether they were present previously could not be assessed."
+            if len(uncovered) > 1 else
+            " variant reported in the current sample, so whether it was present previously could not be assessed."
+        )
+        paragraphs.append("Not assessable in previous samples — No reads in any previous sample from this patient cover the "
+                          + natural_list(uncovered) + ending)
+    return "\n\n".join(paragraphs) or "No comparison-specific narrative was generated."
+
+
+def bam_name(bam):
+    return Path(urlsplit(bam).path if bam.startswith("https://") else bam).name
+
+
+def read_variant_counts(view, variant, target, contig_length, options):
+    end = variant.start + len(variant.ref)
+    if end > contig_length:
+        raise UnusableVariant("query is outside the contig bounds")
+    region = f"{{{target}}}:{max(1, variant.position - 8)}-{min(contig_length, end + 8)}"
+    reads = [Alignment(line) for line in view(region)]
+    return count_variant(reads, variant, options)
+
+
+def variant_row(bam, is_current, variant):
+    row = {"bam": bam, "bam_role": "current" if is_current else "historical", "variant_origin": variant.origin}
+    row.update({field: getattr(variant, field) for field in ("contig", "position", "ref", "alt", *METADATA)})
+    return row
+
+
+def evaluate_bam(samtools, bam, is_current, variants, observations, skipped, writer, options):
+    try:
+        with open_samtools(samtools, bam) as view:
+            contigs = read_contigs(view, bam)
+            for variant, samples in zip(variants, observations):
+                try:
+                    target = resolve_contig(variant.contig, contigs)
+                    counts = read_variant_counts(view, variant, target, contigs[target], options)
+                except UnusableVariant as error:
+                    skipped.append(f"{bam_name(bam)}: {variant_label(variant)}: {error}")
+                    continue
+                samples.append((bam_name(bam), is_current, counts))
+                row = variant_row(bam, is_current, variant)
+                writer.writerow([row[field] if field in row else counts[field] for field in TABLE_FIELDS])
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{bam_name(bam)}: {error}") from error
+
+
+def find_samtools():
+    samtools = shutil.which("samtools")
+    if samtools is None:
+        raise ValueError("samtools is required on PATH")
+    return os.path.abspath(samtools)
+
+
+def write_reports(out_prefix, fields, write_counts):
+    counts_path = Path(out_prefix + ".tsv")
+    narrative_path = Path(out_prefix + ".narrative.txt")
+    stage = Path(out_prefix + ".bam-seek-tmp")
+    stage.mkdir()
+    try:
+        for path in (counts_path, narrative_path):
+            if path.exists() or path.is_symlink():
+                raise ValueError(f"report already exists: {path}")
+        with (stage / "counts").open("w", encoding="utf-8", newline="") as output:
+            writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+            writer.writerow(fields)
+            narrative = write_counts(writer)
+        (stage / "narrative").write_text(narrative + "\n", encoding="utf-8", newline="\n")
+        (stage / "counts").rename(counts_path)
+        try:
+            (stage / "narrative").rename(narrative_path)
+        except OSError:
+            counts_path.unlink()
+            raise
+    finally:
+        shutil.rmtree(stage)
+    print(f"Counts: {counts_path}\nNarrative: {narrative_path}")
+
+
+def run_report(options):
+    samtools = find_samtools()
+    skipped = []
+    variants = load_variants(options.current_variants, options.historical_variants, skipped)
+    observations = [[] for _ in variants]
+
+    def write_counts(writer):
+        if options.current_bam:
+            evaluate_bam(samtools, options.current_bam, True, variants, observations, skipped, writer, options)
+        for bam in options.historical_bam:
+            evaluate_bam(samtools, bam, False, variants, observations, skipped, writer, options)
+        if not any(observations):
+            raise ValueError("\n".join(["no variant could be evaluated", *skipped]))
+        narrative = comparison_narrative(variants, observations)
+        if skipped:
+            narrative += "\n\n" + "\n".join(["Not evaluated — these inputs were skipped:",
+                                             *(f"- {problem}" for problem in skipped)])
+        return narrative
+
+    write_reports(options.out_prefix, TABLE_FIELDS, write_counts)
+    for problem in skipped:
+        print(f"bam_seek_report.py: skipped: {problem}", file=sys.stderr)
+
+
+class StoreOnce(argparse.Action):
+    def __call__(self, parser, namespace, value, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"{option_string} may only be specified once")
+        setattr(namespace, self.dest, value)
+
+
+def parse_options(description, *, variant_inputs=True):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--current-bam", action=StoreOnce, metavar="BAM")
+    parser.add_argument("--historical-bam", "--bam", action="append", default=[], metavar="BAM")
+    if variant_inputs:
+        parser.add_argument("--current-variants", "--variants", action=StoreOnce, metavar="FILE")
+        parser.add_argument("--historical-variants", action=StoreOnce, metavar="FILE")
+    parser.add_argument("--out-prefix", action=StoreOnce, required=True, metavar="PATH")
+    parser.add_argument("--min-mapq", type=int, default=20, metavar="INT")
+    parser.add_argument("--min-baseq", type=int, default=20, metavar="INT")
+    for flag in ("duplicates", "secondary", "supplementary"):
+        parser.add_argument(f"--include-{flag}", action="store_true")
+    parser.add_argument("--molecule-tag", default="read-name", metavar="MODE",
+                        help="read-name (default), auto, or a two-character BAM tag")
+    options = parser.parse_args()
+    if not options.current_bam and not options.historical_bam:
+        parser.error("provide at least one BAM")
+    if variant_inputs and not options.current_variants and not options.historical_variants:
+        parser.error("provide at least one variant list")
+    if not options.out_prefix:
+        parser.error("--out-prefix requires a nonempty path")
+    if not all(0 <= quality <= 255 for quality in (options.min_mapq, options.min_baseq)):
+        parser.error("quality thresholds must be between 0 and 255")
+    if options.molecule_tag not in ("auto", "read-name") and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9]", options.molecule_tag):
+        parser.error("a selected BAM tag must contain exactly two valid tag characters")
+    return parser, options
+
+
+def main():
+    parser, options = parse_options(__doc__)
+    try:
+        run_report(options)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"bam_seek_report.py: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

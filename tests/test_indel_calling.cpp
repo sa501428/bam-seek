@@ -4,7 +4,8 @@
 // tests/generate_indel_sam.py) holds 25% ALT reads for a 49 bp tandem
 // duplication, a 49 bp novel insertion, a 49 bp deletion, and a 49 bp deletion
 // of one copy of a tandem repeat, with 1% base errors. Each read name records
-// its true allele.
+// its true allele. The shift_* contigs hold indels that the CIGAR places
+// elsewhere in a repeat than the query does.
 
 #include <bamseek/evidence.hpp>
 
@@ -54,6 +55,20 @@ void check_indel(bamseek::EvidenceEngine& engine, const std::string& contig, con
            contig + ": only " + std::to_string(counts.alternate_reads) + " ALT reads");
     expect(vaf > 0.18 && vaf < 0.35, contig + ": VAF " + std::to_string(vaf) + " is far from the true 25%");
     expect(counts.alternate_molecules > 0, contig + ": no ALT molecules");
+}
+
+void check_shifted(bamseek::EvidenceEngine& engine, const std::string& contig, const std::int64_t position,
+                   const std::string& reference, const std::string& alternate,
+                   const int alt, const int ref, const int other) {
+    const auto batch = engine.evaluate({bamseek::VariantQuery{contig, contig, position, reference, alternate}}, {});
+    if (batch.results.size() != 1) {
+        expect(false, contig + ": no evidence returned");
+        return;
+    }
+    const auto& counts = std::get<bamseek::VariantEvidence>(batch.results.front()).counts;
+    expect(counts.alternate_reads == alt && counts.reference_reads == ref && counts.other_reads == other,
+           contig + ": ALT " + std::to_string(counts.alternate_reads) + " REF " + std::to_string(counts.reference_reads)
+               + " OTHER " + std::to_string(counts.other_reads));
 }
 
 // Phasing must see the same indel reads as the VAF. The partner is a
@@ -107,6 +122,12 @@ int main() {
     // Just past the deleted bases, where left-clipped deletion reads begin.
     check_indel_phasing(engine, "del", deleted, deleted.substr(0, 1), 1052, "A");
     check_indel_phasing(engine, "delrep", repeat, repeat.substr(0, 1), 1052, "C");
+    check_shifted(engine, "shift_del", 1002, "AAATGAA", "A", 20, 20, 0);
+    check_shifted(engine, "shift_del", 1001, "GAAATGA", "G", 20, 20, 0);  // As the CIGAR has it.
+    check_shifted(engine, "shift_ins", 1006, "G", "GCAG", 20, 20, 0);
+    check_shifted(engine, "shift_hom", 1005, "TT", "T", 20, 0, 0);
+    check_shifted(engine, "shift_nomd", 1005, "TT", "T", 0, 0, 20);  // Unknown deleted base: not REF.
+    check_shifted(engine, "not_shift", 1002, "TCATGAA", "T", 0, 20, 0);   // A different deletion; its anchor base is gone.
     if (failures != 0) {
         std::cerr << failures << " indel check(s) failed\n";
         return EXIT_FAILURE;

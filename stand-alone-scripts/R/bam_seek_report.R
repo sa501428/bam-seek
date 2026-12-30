@@ -1,0 +1,907 @@
+#!/usr/bin/env Rscript
+
+# Count variant evidence in indexed BAMs using samtools and base R.
+# Batch jobs often run in the C locale, where R cannot write non-ASCII text.
+if (.Platform$OS.type == "unix" && !l10n_info()[["UTF-8"]]) {
+  for (locale in c("C.UTF-8", "en_US.UTF-8", "UTF-8")) {
+    if (nzchar(suppressWarnings(Sys.setlocale("LC_CTYPE", locale)))) break
+  }
+}
+
+metadata_fields <- c("gene", "transcript", "coding_change", "protein_change", "variant_type")
+table_fields <- c(
+  "bam", "bam_role", "variant_origin", "contig", "position", "ref", "alt", metadata_fields,
+  "ref_reads", "alt_reads", "other_reads", "total_read_depth", "informative_read_depth", "read_vaf",
+  "ref_forward_reads", "ref_reverse_reads", "alt_forward_reads", "alt_reverse_reads",
+  "ref_molecules", "alt_molecules", "other_molecules", "total_molecule_depth",
+  "informative_molecule_depth", "molecule_vaf", "overlapping_alignments", "filtered_alignments",
+  "uncallable_alignments", "low_base_quality_alignments", "molecule_tag", "reads_missing_molecule_tag"
+)
+
+parse_variant <- function(line, allow_annotation = TRUE) {
+  if (!nzchar(line)) stop("expected a genomic coordinate and explicit REF and ALT alleles")
+  words <- strsplit(line, "[[:space:]]+")[[1L]]
+  columns <- if (grepl("\t", line, fixed = TRUE)) trimws(strsplit(line, "\t", fixed = TRUE)[[1L]]) else words
+  if (startsWith(toupper(columns[1L]), "IGV ")) {
+    columns <- c("IGV", trimws(substring(columns[1L], 5L)), columns[-1L])
+  }
+  igv <- toupper(columns[1L]) == "IGV"
+  report <- if (igv) columns[-1L] else columns
+
+  variant <- function(contig, position, ref, alt, gene = "", transcript = "", coding_change = "",
+                      protein_change = "", variant_type = "") {
+    position <- gsub(",", "", position, fixed = TRUE)
+    if (!grepl("^[0-9]+$", position) || as.numeric(position) <= 0 || as.numeric(position) >= 2^63 - 20000) {
+      stop("expected a positive one-based position")
+    }
+    ref <- toupper(ref)
+    alt <- toupper(alt)
+    if (ref == alt || any(!grepl("^[ACGTN]{1,10000}$", c(ref, alt), perl = TRUE))) {
+      stop("REF and ALT must be different A/C/G/T/N alleles")
+    }
+    list(contig = contig, position = as.numeric(position), ref = ref, alt = alt, gene = gene,
+         transcript = transcript, coding_change = coding_change, protein_change = protein_change,
+         variant_type = variant_type)
+  }
+
+  if (allow_annotation) {
+    coding <- which(seq_along(report) >= 4L & startsWith(tolower(report), "c."))[1L]
+    if (igv || (!is.na(coding) && grepl("^[0-9,]+$", report[2L]))) {
+      if (is.na(coding) || coding < 5L) stop("expected IGV report columns with c. notation, REF, and ALT")
+      types <- report[seq.int(4L, coding - 1L)]
+      transcript <- ""
+      if (grepl("^(ENST|ENSMUST|[NX][MR]_|LRG_)", types[1L], ignore.case = TRUE)) {
+        transcript <- types[1L]
+        types <- types[-1L]
+      }
+      alleles <- report[seq_along(report) > coding]
+      protein <- ""
+      if (length(alleles) && (!nzchar(alleles[1L]) || startsWith(tolower(alleles[1L]), "p."))) {
+        protein <- alleles[1L]
+        alleles <- alleles[-1L]
+      }
+      if (!length(types) || length(alleles) < 2L) stop("expected variant type, REF, and ALT in report row")
+      return(variant(report[1L], report[2L], alleles[1L], alleles[2L], report[3L], transcript,
+                     report[coding], protein, paste(types, collapse = " ")))
+    }
+
+    if (length(words) > 1L) {
+      index <- 2L
+      transcript <- ""
+      if (grepl(":c.", words[index], fixed = TRUE)) {
+        transcript <- sub(":c\\..*$", "", words[index])
+        coding_change <- sub("^.*:c\\.", "c.", words[index])
+      } else {
+        if (length(words) > 2L && startsWith(words[3L], "c.")) {
+          transcript <- words[index]
+          index <- index + 1L
+        }
+        coding_change <- words[index]
+      }
+      if (startsWith(coding_change, "c.")) {
+        remaining <- words[seq_along(words) > index]
+        protein <- ""
+        if (length(remaining) && startsWith(remaining[1L], "p.")) {
+          protein <- remaining[1L]
+          remaining <- remaining[-1L]
+        }
+        result <- parse_variant(paste(remaining, collapse = " "), FALSE)
+        result$gene <- words[1L]
+        result$transcript <- transcript
+        result$coding_change <- coding_change
+        result$protein_change <- protein
+        return(result)
+      }
+    }
+  }
+
+  pattern <- "^([^[:space:]:]+):(?:g\\.)?([0-9,]+)\\s*([A-Za-z]+)\\s*>\\s*([A-Za-z]+)$"
+  match <- regmatches(line, regexec(pattern, line, perl = TRUE))[[1L]]
+  if (length(match)) return(do.call(variant, as.list(match[-1L])))
+  if (length(words) == 4L) return(do.call(variant, as.list(words)))
+  if (length(words) >= 5L) return(do.call(variant, as.list(words[c(1L, 2L, 4L, 5L)])))
+  stop("expected a genomic coordinate and explicit REF and ALT alleles")
+}
+
+contig_key <- function(contig) sub("^m$", "mt", sub("^chr", "", tolower(contig)))
+
+# Drop the bases REF and ALT share at the end, then the start, keeping one of each.
+trimmed <- function(query) {
+  ref <- strsplit(query$ref, "", fixed = TRUE)[[1L]]
+  alt <- strsplit(query$alt, "", fixed = TRUE)[[1L]]
+  shared_run <- function(a, b) {
+    size <- min(length(a), length(b)) - 1L
+    differs <- which(head(a, size) != head(b, size))
+    if (length(differs)) differs[1L] - 1L else size
+  }
+  tail_size <- shared_run(rev(ref), rev(alt))
+  ref <- head(ref, length(ref) - tail_size)
+  alt <- head(alt, length(alt) - tail_size)
+  head_size <- shared_run(ref, alt)
+  list(contig = contig_key(query$contig), position = query$position + head_size,
+       ref = paste(ref[seq_along(ref) > head_size], collapse = ""),
+       alt = paste(alt[seq_along(alt) > head_size], collapse = ""))
+}
+
+same_variant <- function(left, right) {
+  a <- trimmed(left)
+  b <- trimmed(right)
+  if (identical(a, b)) return(TRUE)
+  # One indel can be written at several positions in a repeat, so matching coding
+  # notation also joins nearby indels of the same net length.
+  net <- nchar(left$alt) - nchar(left$ref)
+  a$contig == b$contig && net != 0L && net == nchar(right$alt) - nchar(right$ref) &&
+    abs(a$position - b$position) <= 1000 && nzchar(left$gene) && toupper(left$gene) == toupper(right$gene) &&
+    nzchar(left$coding_change) && toupper(left$coding_change) == toupper(right$coding_change)
+}
+
+load_variants <- function(current, historical) {
+  variants <- list()
+  skipped <- character()
+  for (origin in c("current", "historical")) {
+    path <- if (origin == "current") current else historical
+    if (is.null(path)) next
+    lines <- readLines(path, warn = FALSE, encoding = "UTF-8")
+    for (number in seq_along(lines)) {
+      line <- trimws(lines[number])
+      upper <- toupper(line)
+      if (!nzchar(line) || startsWith(line, "#") || grepl("NOCALL", upper, fixed = TRUE) ||
+          upper %in% c("IGV", "ADD")) next
+      query <- tryCatch(parse_variant(line), error = conditionMessage)
+      if (is.character(query)) {
+        skipped <- c(skipped, sprintf("%s:%d: %s", path, number, query))
+        next
+      }
+      index <- which(vapply(variants, same_variant, logical(1L), right = query))[1L]
+      if (is.na(index)) {
+        query$origin <- origin
+        variants[[length(variants) + 1L]] <- query
+      } else {
+        previous <- variants[[index]]
+        for (field in metadata_fields) {
+          if (!nzchar(previous[[field]])) previous[[field]] <- query[[field]]
+        }
+        if (previous$origin != origin) previous$origin <- "both"
+        variants[[index]] <- previous
+      }
+    }
+  }
+  if (!length(variants)) stop(paste(c("no usable variants found in the input lists", skipped), collapse = "\n"))
+  list(variants = variants, skipped = skipped)
+}
+
+# Condition for a variant that cannot be evaluated in one BAM; the rest of the report continues.
+unusable_variant <- function(message) {
+  stop(structure(class = c("unusable_variant", "error", "condition"), list(message = message, call = NULL)))
+}
+
+samtools_view <- function(samtools, workdir, bam, region = NULL) {
+  diagnostics <- tempfile()
+  on.exit(unlink(diagnostics))
+  if (!is.null(workdir)) {
+    previous <- setwd(workdir)
+    on.exit(setwd(previous), add = TRUE)
+  }
+  args <- c("view", if (is.null(region)) "-H", "--", bam, region)
+  output <- suppressWarnings(system2(samtools, shQuote(args), stdout = TRUE, stderr = diagnostics))
+  status <- attr(output, "status")
+  if (!is.null(status) && status != 0L) {
+    details <- paste(readLines(diagnostics, warn = FALSE), collapse = "\n")
+    stop(if (nzchar(details)) details else paste("samtools view exited with status", status))
+  }
+  output
+}
+
+# Calls action(view), where view(region) returns the lines of samtools view for this BAM.
+with_samtools <- function(samtools, bam, action) {
+  workdir <- NULL
+  if (startsWith(bam, "https://")) {
+    # samtools saves a remote index in its working directory and reuses it by file
+    # name, so BAMs that share a name must not share a directory.
+    workdir <- tempfile("bam-seek-")
+    if (!dir.create(workdir)) stop("cannot create a temporary directory for the BAM index")
+    on.exit(unlink(workdir, recursive = TRUE))
+  }
+  action(function(region = NULL) samtools_view(samtools, workdir, bam, region))
+}
+
+read_contigs <- function(view, bam) {
+  if (grepl("://", bam, fixed = TRUE) && !startsWith(bam, "https://")) stop("BAM URLs must use HTTPS")
+  header <- view()
+  fields <- strsplit(header[startsWith(header, "@SQ\t")], "\t", fixed = TRUE)
+  lengths <- vapply(fields, function(field) as.numeric(substring(field[startsWith(field, "LN:")], 4L)), numeric(1L))
+  names(lengths) <- vapply(fields, function(field) substring(field[startsWith(field, "SN:")], 4L), character(1L))
+  lengths
+}
+
+resolve_contig <- function(name, contigs, required = TRUE) {
+  if (name %in% contigs) return(name)
+  aliases <- contigs[contig_key(contigs) == contig_key(name)]
+  if (length(aliases) != 1L) {
+    if (required) unusable_variant(paste("contig is not present or is ambiguous in the alignment header:", name))
+    return(NULL)
+  }
+  aliases
+}
+
+parse_alignment <- function(line) {
+  fields <- strsplit(line, "\t", fixed = TRUE)[[1L]]
+  start <- as.numeric(fields[4L]) - 1
+  sequence <- if (fields[10L] == "*") character() else strsplit(toupper(fields[10L]), "", fixed = TRUE)[[1L]]
+  quality <- if (fields[11L] == "*") rep.int(0L, length(sequence)) else utf8ToInt(fields[11L]) - 33L
+  cigar <- regmatches(fields[6L], gregexpr("[0-9]+[MIDNSHP=X]", fields[6L]))[[1L]]
+  ops <- substring(cigar, nchar(cigar))
+  sizes <- as.integer(sub("[A-Z=]$", "", cigar))
+  ref_sizes <- sizes * (ops %in% c("M", "=", "X", "D", "N"))
+  read_sizes <- sizes * (ops %in% c("M", "=", "X", "I", "S"))
+  ref_pos <- start + cumsum(ref_sizes) - ref_sizes
+  read_pos <- cumsum(read_sizes) - read_sizes + 1L
+  aligned <- which(ops %in% c("M", "=", "X"))
+  offsets <- lapply(aligned, function(i) seq_len(max(0L, min(sizes[i], length(sequence) - read_pos[i] + 1L))) - 1L)
+  positions <- unlist(Map(`+`, ref_pos[aligned], offsets), use.names = FALSE)
+  indices <- unlist(Map(`+`, read_pos[aligned], offsets), use.names = FALSE)
+  insertion_events <- which(ops == "I")
+  insertions <- insertion_events[read_pos[insertion_events] <= length(sequence) & ref_pos[insertion_events] > start]
+  inserted <- lapply(insertions, function(i) {
+    span <- seq.int(read_pos[i], min(length(sequence), read_pos[i] + sizes[i] - 1L))
+    list(sequence = paste(sequence[span], collapse = ""), quality = min(quality[span]))
+  })
+  deletion <- which(ops %in% c("D", "N"))
+  indels <- which(ops %in% c("D", "N") | (ops == "I" & ref_pos > start))
+  first <- which(ops != "H")[1L]
+  mate <- as.numeric(fields[8L]) - 1
+  tags <- fields[seq_along(fields) > 11L]
+  list(name = fields[1L], flag = as.integer(fields[2L]), contig = fields[3L], start = start,
+       end = start + max(1, sum(ref_sizes)), mapq = as.integer(fields[5L]),
+       mate_start = if (fields[7L] %in% c("=", fields[3L]) && mate >= 0) mate else start,
+       template_length = abs(as.numeric(fields[9L])), sequence = sequence, quality = quality,
+       positions = positions, indices = indices, insertion_anchors = ref_pos[insertions] - 1,
+       inserted = inserted, insertion_positions = ref_pos[insertion_events], insertion_sizes = sizes[insertion_events],
+       delete_start = ref_pos[deletion], delete_end = ref_pos[deletion] + sizes[deletion],
+       delete_op = ops[deletion], indel_op = ops[indels], indel_start = ref_pos[indels],
+       indel_size = sizes[indels], indel_index = read_pos[indels] - 1L,
+       leading_clip = if (!is.na(first) && ops[first] == "S") sizes[first] else 0,
+       tags = setNames(substring(tags, 6L), substring(tags, 1L, 2L)))
+}
+
+segment <- function(read, start, size) {
+  indices <- read$indices[match(start + seq_len(size) - 1L, read$positions)]
+  if (length(indices) != size || anyNA(indices)) return(list(sequence = "", quality = NA_real_))
+  list(sequence = paste(read$sequence[indices], collapse = ""), quality = min(read$quality[indices]))
+}
+
+call <- function(allele, quality = 0) list(allele = allele, quality = quality)
+
+call_complex <- function(read, query, start) {
+  left <- start - 1
+  right <- start + nchar(query$ref)
+  flanks <- match(c(left, right), read$positions)
+  if (anyNA(flanks)) return(call(""))
+  indices <- read$indices[flanks]
+  if (indices[2L] <= indices[1L]) return(call(""))
+  net <- nchar(query$alt) - nchar(query$ref)
+  shifted <- function(before, after) (left - 10 < before & before <= left) | (right < after & after <= right + 10)
+  insert_start <- read$insertion_positions
+  outside <- any(read$insertion_sizes == net & shifted(insert_start, insert_start)) ||
+    any(read$delete_op == "D" & read$delete_start - read$delete_end == net &
+          shifted(read$delete_end, read$delete_start))
+  span <- seq.int(indices[1L], indices[2L])
+  sequence <- paste(read$sequence[span[-c(1L, length(span))]], collapse = "")
+  allele <- "other"
+  if (!outside) {
+    if (sequence == query$alt) allele <- "alt"
+    else if (sequence == query$ref) allele <- "ref"
+  }
+  call(allele, min(read$quality[span]))
+}
+
+call_cigar <- function(read, query) {
+  start <- query$position - 1
+  ref <- query$ref
+  alt <- query$alt
+  ref_size <- nchar(ref)
+  alt_size <- nchar(alt)
+  if (ref_size != alt_size && !startsWith(ref, alt) && !startsWith(alt, ref)) {
+    return(call_complex(read, query, start))
+  }
+  anchor <- start + ref_size - 1
+  first_base <- match(start, read$positions)
+  deleted_at <- function(pos) any(read$delete_start <= pos & pos < read$delete_end)
+  if (is.na(first_base) && !deleted_at(start)) return(call(""))
+  first_quality <- if (is.na(first_base)) 0 else read$quality[read$indices[first_base]]
+  bases <- segment(read, start, ref_size)
+  inside <- which(read$insertion_anchors >= start & read$insertion_anchors <= anchor)
+  inserted_quality <- if (length(inside)) min(vapply(read$inserted[inside], `[[`, numeric(1L), "quality")) else Inf
+
+  if (ref_size == alt_size) {
+    if (!nzchar(bases$sequence)) return(call("other", first_quality))
+    if (is.finite(inserted_quality)) return(call("other", min(bases$quality, inserted_quality)))
+    allele <- if (bases$sequence == alt) "alt" else if (bases$sequence == ref) "ref" else "other"
+    return(call(allele, bases$quality))
+  }
+
+  if (alt_size > ref_size) {
+    index <- match(anchor, read$insertion_anchors)
+    if (bases$sequence == ref) {
+      if (!is.na(index) && read$inserted[[index]]$sequence == substring(alt, ref_size + 1L)) {
+        return(call("alt", min(bases$quality, read$inserted[[index]]$quality)))
+      }
+      if (is.na(index) && !deleted_at(anchor + 1)) return(call("ref", bases$quality))
+    }
+    quality <- if (bases$sequence == ref) bases$quality else first_quality
+    if (!is.na(index)) quality <- min(quality, read$inserted[[index]]$quality)
+    return(call("other", quality))
+  }
+
+  prefix <- segment(read, start, alt_size)
+  deletion <- any(read$delete_start == start + alt_size & read$delete_end == anchor + 1 & read$delete_op == "D")
+  if (prefix$sequence == alt && deletion && !is.finite(inserted_quality)) return(call("alt", prefix$quality))
+  if (bases$sequence == ref && !is.finite(inserted_quality)) return(call("ref", bases$quality))
+  quality <- if (bases$sequence == ref) bases$quality else if (prefix$sequence == alt) prefix$quality else first_quality
+  call("other", min(quality, inserted_quality))
+}
+
+shifted_indel_call <- function(read, query, haplotypes) {
+  # A repeat lets the same indel be written at several positions. Compare the read's
+  # bases from its own placement to the submitted one with the ALT haplotype.
+  start <- query$position - 1
+  change <- haplotypes$change
+  shared <- min(nchar(query$ref), nchar(query$alt))
+  expected <- start + shared
+  op <- if (change > 0) "I" else "D"
+  unresolved <- NULL
+  for (chosen in which(read$indel_op == op & read$indel_size == abs(change) & read$indel_start != expected)) {
+    pos <- read$indel_start[chosen]
+    low <- min(start, pos)
+    high <- max(expected, pos) + max(0, -change)
+    ends <- read$indel_start + ifelse(read$indel_op == "I", 0, read$indel_size)
+    if (any((read$indel_start <= high & ends >= low)[-chosen])) next
+    read_index <- read$indel_index[chosen]
+    junction <- read_index + expected - pos
+    first <- min(read_index, junction - shared)
+    last <- max(read_index, junction) + max(0, change)
+    offset <- haplotypes$anchor + 1 - junction
+    if (first < 0 || last > length(read$sequence) || first + offset < 0 ||
+        last + offset > length(haplotypes$alternate)) next
+    indices <- first + seq_len(last - first)
+    bases <- haplotypes$alternate[indices + offset]
+    known <- bases != "N"
+    if (any(read$sequence[indices][known] != bases[known])) next
+    quality <- min(read$quality[indices])
+    if (all(known)) return(call("alt", quality))
+    # Unknown reference bases: the read has some indel here, so it is not REF.
+    if (is.null(unresolved)) unresolved <- call("other", quality)
+  }
+  unresolved
+}
+
+# The reference bases under each D operation, from the MD tag.
+deleted_bases <- function(read) {
+  none <- list(positions = numeric(), bases = character())
+  deletions <- which(read$indel_op == "D")
+  tag <- read$tags["MD"]
+  if (!length(deletions) || is.na(tag)) return(none)
+  runs <- substring(regmatches(tag, gregexpr("\\^[A-Za-z]*", tag))[[1L]], 2L)
+  sizes <- read$indel_size[deletions]
+  if (length(runs) != length(sizes) || any(nchar(runs) != sizes)) return(none)
+  list(positions = unlist(Map(function(from, size) from + seq_len(size) - 1, read$indel_start[deletions], sizes)),
+       bases = strsplit(toupper(paste(runs, collapse = "")), "", fixed = TRUE)[[1L]])
+}
+
+indel_haplotypes <- function(query, reads) {
+  # Build the local reference from aligned bases, then apply the submitted alleles.
+  start <- query$position - 1
+  ref <- query$ref
+  alt <- query$alt
+  change <- nchar(alt) - nchar(ref)
+  if (change == 0 || (!startsWith(ref, alt) && !startsWith(alt, ref))) return(NULL)
+  window_start <- max(0, start - 400)
+  end <- start + nchar(ref) + 400
+  bases <- c("A", "C", "G", "T")
+  width <- end - window_start
+  votes <- integer(width * length(bases))
+  deleted_reference <- rep.int("N", width)
+  for (read in reads) {
+    if (bitwAnd(read$flag, 4L) != 0L) next
+    base <- match(read$sequence[read$indices], bases)
+    keep <- !is.na(base) & read$positions >= window_start & read$positions < end & read$quality[read$indices] >= 10
+    slots <- (base[keep] - 1L) * width + read$positions[keep] - window_start + 1L
+    votes[slots] <- votes[slots] + 1L
+    deleted <- deleted_bases(read)
+    slots <- deleted$positions - window_start + 1
+    keep <- slots >= 1 & slots <= width & deleted$bases %in% bases
+    keep[keep] <- deleted_reference[slots[keep]] == "N"
+    deleted_reference[slots[keep]] <- deleted$bases[keep]
+  }
+  votes <- matrix(votes, ncol = length(bases))
+  reference <- bases[max.col(votes, ties.method = "first")]
+  # Deleted bases fill positions where every read carries the deletion.
+  uncovered <- rowSums(votes) == 0L
+  reference[uncovered] <- deleted_reference[uncovered]
+  index <- start - window_start
+  reference[index + seq_len(nchar(ref))] <- strsplit(ref, "", fixed = TRUE)[[1L]]
+  alternate <- c(head(reference, index), strsplit(alt, "", fixed = TRUE)[[1L]],
+                 tail(reference, width - index - nchar(ref)))
+  list(start = window_start, anchor = index + min(nchar(ref), nchar(alt)) - 1L, change = change,
+       reference = reference, alternate = alternate)
+}
+
+fit_indel <- function(read, haplotypes) {
+  expected <- read$start - read$leading_clip - haplotypes$start
+  anchor <- haplotypes$anchor
+  change <- haplotypes$change
+  first <- max(0, anchor - 25 - expected)
+  last <- min(length(read$sequence), anchor + abs(change) + 26 - expected)
+  if (last - first < 2) return(call(""))
+  indices <- seq.int(first, last - 1)
+  actual <- read$sequence[indices + 1L]
+
+  best_fit <- function(haplotype, shifts) {
+    best <- Inf
+    placement <- 0
+    for (jitter in -3:3) {
+      for (shift in shifts) {
+        offset <- expected + jitter + shift
+        slots <- offset + indices + 1L
+        inside <- slots >= 1L & slots <= length(haplotype)
+        bases <- haplotype[slots[inside]]
+        known <- bases != "N"
+        if (sum(known) * 2 < length(indices)) next
+        mismatches <- sum(actual[inside][known] != bases[known])
+        if (mismatches < best) {
+          best <- mismatches
+          placement <- offset
+        }
+      }
+    }
+    c(mismatches = best, offset = placement)
+  }
+
+  ref_fit <- best_fit(haplotypes$reference, 0)
+  alt_fit <- best_fit(haplotypes$alternate, c(0, change))
+  quality <- function(fit, width) {
+    positions <- fit[["offset"]] + indices
+    bases <- indices[positions >= anchor & positions < anchor + width]
+    if (!length(bases)) bases <- indices
+    min(read$quality[bases + 1L])
+  }
+
+  if (min(ref_fit[["mismatches"]], alt_fit[["mismatches"]]) > max(3, length(indices) %/% 10)) return(call("poor"))
+  if (alt_fit[["mismatches"]] + 2 <= ref_fit[["mismatches"]]) {
+    return(call("alt", quality(alt_fit, if (change > 0) change + 1L else 2L)))
+  }
+  if (ref_fit[["mismatches"]] < alt_fit[["mismatches"]]) return(call("ref", quality(ref_fit, 2L)))
+  call("")
+}
+
+call_read <- function(read, query, haplotypes) {
+  cigar <- call_cigar(read, query)
+  if (is.null(haplotypes) || cigar$allele == "alt") return(cigar)
+  shifted <- shifted_indel_call(read, query, haplotypes)
+  if (!is.null(shifted) && (shifted$allele == "alt" || cigar$allele == "ref")) return(shifted)
+  if (abs(haplotypes$change) < 3) return(cigar)
+  if (cigar$allele == "other") {
+    start <- query$position - 1
+    end <- start + nchar(query$ref)
+    if (any(read$insertion_anchors >= start & read$insertion_anchors < end) ||
+        any(read$delete_op == "D" & read$delete_start <= end & read$delete_end > start)) return(cigar)
+  }
+  fitted <- fit_indel(read, haplotypes)
+  if (fitted$allele == "poor" || (fitted$allele == "ref" && cigar$allele == "ref")) return(cigar)
+  fitted
+}
+
+tag_value <- function(read, tag) {
+  value <- read$tags[tag]
+  if (is.na(value)) "" else unname(value)
+}
+
+molecule_key <- function(read, tag) {
+  value <- if (nzchar(tag)) tag_value(read, tag) else ""
+  if (nzchar(value)) {
+    if (tag %in% c("RX", "UB")) {
+      value <- sprintf("%s|%s:%.0f|%.0f", value, read$contig, min(read$start, read$mate_start), read$template_length)
+      if (tag == "UB") {
+        cell <- tag_value(read, "CB")
+        value <- paste(if (nzchar(cell)) cell else "no-CB", value, sep = "|")
+      }
+    }
+    return(list(id = value, missing_tag = FALSE))
+  }
+  id <- if (nzchar(read$name)) paste0("pair|", read$name) else {
+    sprintf("alignment|%s:%.0f-%.0f|%d", read$contig, read$start, read$end, read$flag)
+  }
+  list(id = id, missing_tag = nzchar(tag))
+}
+
+count_variant <- function(reads, query, options) {
+  count_fields <- setdiff(table_fields[seq.int(match("ref_reads", table_fields), length(table_fields))],
+                          c("read_vaf", "molecule_vaf", "molecule_tag"))
+  counts <- setNames(integer(length(count_fields)), count_fields)
+  counts["overlapping_alignments"] <- length(reads)
+  haplotypes <- indel_haplotypes(query, reads)
+  excluded <- sum(c(4L, if (!options$include_duplicates) 1024L, if (!options$include_secondary) 256L,
+                    if (!options$include_supplementary) 2048L))
+  calls <- character(length(reads))
+  for (index in seq_along(reads)) {
+    read <- reads[[index]]
+    if (bitwAnd(read$flag, excluded) != 0L || read$mapq < options$min_mapq) {
+      counts["filtered_alignments"] <- counts["filtered_alignments"] + 1L
+      next
+    }
+    called <- call_read(read, query, haplotypes)
+    allele <- called$allele
+    if (!nzchar(allele)) {
+      counts["uncallable_alignments"] <- counts["uncallable_alignments"] + 1L
+    } else if (called$quality < options$min_baseq) {
+      counts["low_base_quality_alignments"] <- counts["low_base_quality_alignments"] + 1L
+    } else {
+      calls[index] <- allele
+      field <- paste0(allele, "_reads")
+      counts[field] <- counts[field] + 1L
+      if (allele != "other") {
+        strand <- if (bitwAnd(read$flag, 16L) != 0L) "reverse" else "forward"
+        field <- paste(allele, strand, "reads", sep = "_")
+        counts[field] <- counts[field] + 1L
+      }
+    }
+  }
+
+  callable <- nzchar(calls)
+  calls <- calls[callable]
+  callable_reads <- reads[callable]
+  tag <- options$molecule_tag
+  if (tag == "read-name") {
+    tag <- ""
+  } else if (tag == "auto") {
+    tag <- ""
+    for (candidate in c("MI", "RX", "UB")) {
+      tagged <- sum(nzchar(vapply(callable_reads, tag_value, character(1L), tag = candidate)))
+      if (tagged > 0L && tagged * 10 >= length(calls) * 9) {
+        tag <- candidate
+        break
+      }
+    }
+  }
+  keys <- lapply(callable_reads, molecule_key, tag = tag)
+  counts["reads_missing_molecule_tag"] <- sum(vapply(keys, `[[`, logical(1L), "missing_tag"))
+  by_molecule <- split(calls, vapply(keys, `[[`, character(1L), "id"))
+  for (molecule in by_molecule) {
+    ref <- sum(molecule == "ref")
+    alt <- sum(molecule == "alt")
+    other <- sum(molecule == "other")
+    allele <- if (ref > max(alt, other)) "ref" else if (alt > max(ref, other)) "alt" else "other"
+    field <- paste0(allele, "_molecules")
+    counts[field] <- counts[field] + 1L
+  }
+  vaf <- function(alt, depth) if (depth > 0L) sprintf("%.15g", alt / depth) else "NA"
+  for (unit in c("read", "molecule")) {
+    informative <- counts[[paste0("ref_", unit, "s")]] + counts[[paste0("alt_", unit, "s")]]
+    counts[[paste0("informative_", unit, "_depth")]] <- informative
+    counts[[paste0("total_", unit, "_depth")]] <- informative + counts[[paste0("other_", unit, "s")]]
+  }
+  c(as.list(counts),
+    list(read_vaf = vaf(counts[["alt_reads"]], counts[["informative_read_depth"]]),
+         molecule_vaf = vaf(counts[["alt_molecules"]], counts[["informative_molecule_depth"]]),
+         molecule_tag = paste0(if (nzchar(tag)) tag else "paired fragments by read name",
+                               if (counts[["reads_missing_molecule_tag"]]) " + pair fallback" else "")))
+}
+
+natural_list <- function(items) {
+  if (length(items) < 3L) return(paste(items, collapse = " and "))
+  paste0(paste(head(items, -1L), collapse = ", "), ", and ", tail(items, 1L))
+}
+
+annotated_name <- function(query) {
+  change <- if (nzchar(query$coding_change)) query$coding_change else query$protein_change
+  name <- trimws(paste(query$gene, change))
+  if (nzchar(name)) return(name)
+  sprintf("%s:%.0f %s>%s", query$contig, query$position, query$ref, query$alt)
+}
+
+variant_label <- function(query) {
+  name <- annotated_name(query)
+  if (nzchar(query$coding_change) && nzchar(query$protein_change)) {
+    return(sprintf("%s (%s)", name, query$protein_change))
+  }
+  name
+}
+
+evidence_item <- function(query, counts) {
+  details <- if (nzchar(query$coding_change) && nzchar(query$protein_change)) query$protein_change
+  alt <- counts$alt_reads
+  details <- c(details, sprintf("%d/%d consensus reads", alt, counts$informative_read_depth))
+  if (alt > 0L) {
+    molecules <- counts$alt_molecules
+    details <- c(details, paste(molecules, if (molecules == 1L) "molecule" else "molecules"))
+  }
+  sprintf("%s (%s)", annotated_name(query), paste(details, collapse = ", "))
+}
+
+alternate_seen <- function(counts) counts$alt_reads > 0L || counts$alt_molecules > 0L
+
+historical_paragraph <- function(groups) {
+  absent <- detected <- uncovered <- character()
+  for (group in groups) {
+    query <- group$query
+    counts <- group$counts
+    if (counts$total_read_depth == 0L) {
+      uncovered <- c(uncovered, variant_label(query))
+    } else if (alternate_seen(counts)) {
+      detected <- c(detected, evidence_item(query, counts))
+    } else {
+      absent <- c(absent, evidence_item(query, counts))
+    }
+  }
+
+  mutations <- function(labels) paste(natural_list(labels), if (length(labels) > 1L) "mutations" else "mutation")
+  sentences <- character()
+  if (length(absent)) {
+    sentences <- paste0("An automated investigation in BAM-Seek does NOT identify the previously reported ",
+                        mutations(absent), ".")
+  }
+  if (length(detected)) {
+    prefix <- if (length(sentences)) "The" else "On automated investigation in BAM-Seek, the"
+    verb <- if (length(detected) > 1L) "are" else "is"
+    sentences <- c(sentences, paste0(prefix, " previously reported ", mutations(detected), " ", verb,
+                                     " seen only below the level of noise of the assay."))
+  }
+  if (length(uncovered)) {
+    prefix <- if (length(sentences)) "No" else "On automated investigation in BAM-Seek, no"
+    pronoun <- if (length(uncovered) > 1L) "they" else "it"
+    sentences <- c(sentences, paste0(prefix, " reads in the current sample cover the previously reported ",
+                                     mutations(uncovered), ", so ", pronoun, " could not be assessed."))
+  }
+  paste0("Historical variants not currently called \u2014 ", paste(sentences, collapse = " "))
+}
+
+comparison_narrative <- function(variants, observations) {
+  lost <- list()
+  paragraphs <- detected <- absent <- uncovered <- character()
+  for (index in seq_along(variants)) {
+    query <- variants[[index]]
+    samples <- observations[[index]]
+    current <- vapply(samples, `[[`, logical(1L), "current")
+    if (query$origin == "historical") {
+      for (sample in samples[current]) lost[[length(lost) + 1L]] <- list(query = query, counts = sample$counts)
+    }
+    if (query$origin != "current") next
+    previous <- samples[!current]
+    if (!length(previous)) next
+    prior <- Filter(function(sample) alternate_seen(sample$counts), previous)
+    if (length(prior)) {
+      supporting <- vapply(prior, function(sample) paste0(sample$name, ": ", evidence_item(query, sample$counts)),
+                           character(1L))
+      label <- if (length(supporting) == 1L) supporting else {
+        paste0(annotated_name(query), " [", natural_list(supporting), "]")
+      }
+      detected <- c(detected, label)
+    } else if (any(vapply(previous, function(sample) sample$counts$total_read_depth > 0L, logical(1L)))) {
+      count <- length(previous)
+      reads <- sum(vapply(previous, function(sample) sample$counts$ref_reads, numeric(1L)))
+      samples_label <- if (count == 1L) "sample" else "samples"
+      absent <- c(absent, sprintf("%s (0 ALT reads across %d historical %s; %d total REF reads)",
+                                   annotated_name(query), count, samples_label, reads))
+    } else {
+      uncovered <- c(uncovered, variant_label(query))
+    }
+  }
+
+  if (length(lost)) paragraphs <- c(paragraphs, historical_paragraph(lost))
+  if (length(detected)) {
+    ending <- if (length(detected) > 1L) {
+      " variants reported in the current sample were present previously, but at VAFs below the validated threshold for calling variants and, therefore, were not reported at those times. Accordingly, their presence now represents an increase in relative abundance, but not de novo new mutations for this patient."
+    } else {
+      " variant reported in the current sample was present previously, but at a VAF below the validated threshold for calling a variant and, therefore, was not reported at that time. Accordingly, its presence now represents an increase in relative abundance, but not a de novo new mutation for this patient."
+    }
+    paragraphs <- c(paragraphs, paste0(
+      "Current variants with prior sub-threshold evidence \u2014 An automated review in BAM-Seek of sequence reads from ",
+      "previous samples from this patient shows that the ", natural_list(detected), ending
+    ))
+  }
+  if (length(absent)) {
+    ending <- if (length(absent) > 1L) {
+      " variants reported in the current sample were not present and, therefore, their presence in the current sample represents new mutations for this patient."
+    } else {
+      " variant reported in the current sample was not present and, therefore, its presence in the current sample represents a new mutation for this patient."
+    }
+    paragraphs <- c(paragraphs, paste0(
+      "Completely new variants \u2014 An automated review in BAM-Seek of sequence reads from all previous samples from this ",
+      "patient shows that the ", natural_list(absent), ending
+    ))
+  }
+  if (length(uncovered)) {
+    ending <- if (length(uncovered) > 1L) {
+      " variants reported in the current sample, so whether they were present previously could not be assessed."
+    } else {
+      " variant reported in the current sample, so whether it was present previously could not be assessed."
+    }
+    paragraphs <- c(paragraphs, paste0(
+      "Not assessable in previous samples \u2014 No reads in any previous sample from this patient cover the ",
+      natural_list(uncovered), ending
+    ))
+  }
+  if (!length(paragraphs)) return("No comparison-specific narrative was generated.")
+  paste(paragraphs, collapse = "\n\n")
+}
+
+write_tsv_row <- function(fields, output) {
+  quoted <- grepl("[\t\n\r\"]", fields)
+  fields[quoted] <- paste0('"', gsub('"', '""', fields[quoted], fixed = TRUE), '"')
+  writeLines(enc2utf8(paste(fields, collapse = "\t")), output, useBytes = TRUE)
+}
+
+bam_name <- function(bam) basename(if (startsWith(bam, "https://")) sub("[?#].*$", "", bam) else bam)
+
+read_variant_counts <- function(view, query, target, contig_length, options) {
+  end <- query$position - 1L + nchar(query$ref)
+  if (end > contig_length) unusable_variant("query is outside the contig bounds")
+  region <- sprintf("{%s}:%.0f-%.0f", target, max(1, query$position - 8), min(contig_length, end + 8))
+  reads <- lapply(view(region), parse_alignment)
+  count_variant(reads, query, options)
+}
+
+variant_row <- function(bam, current, query) {
+  c(list(bam = bam, bam_role = if (current) "current" else "historical",
+         variant_origin = query$origin, position = sprintf("%.0f", query$position)),
+    query[c("contig", "ref", "alt", metadata_fields)])
+}
+
+evaluate_bam <- function(samtools, bam, current, variants, output, options) {
+  # Each result is an observation, or a message when the variant had to be skipped.
+  tryCatch(with_samtools(samtools, bam, function(view) {
+    contigs <- read_contigs(view, bam)
+    lapply(variants, function(query) {
+      counts <- tryCatch({
+        target <- resolve_contig(query$contig, names(contigs))
+        read_variant_counts(view, query, target, contigs[[target]], options)
+      }, unusable_variant = conditionMessage)
+      if (is.character(counts)) return(paste0(bam_name(bam), ": ", variant_label(query), ": ", counts))
+      row <- c(variant_row(bam, current, query), counts)
+      write_tsv_row(unlist(row[table_fields]), output)
+      list(name = bam_name(bam), current = current, counts = counts)
+    })
+  }), error = function(error) stop(paste0(bam_name(bam), ": ", conditionMessage(error)), call. = FALSE))
+}
+
+find_samtools <- function() {
+  samtools <- unname(Sys.which("samtools"))
+  if (!nzchar(samtools)) stop("samtools is required on PATH")
+  normalizePath(samtools)
+}
+
+write_reports <- function(out_prefix, fields, write_counts) {
+  counts_path <- paste0(out_prefix, ".tsv")
+  narrative_path <- paste0(out_prefix, ".narrative.txt")
+  stage <- paste0(out_prefix, ".bam-seek-tmp")
+  if (!dir.create(stage, showWarnings = FALSE)) stop(paste("cannot create report staging directory:", stage))
+  on.exit(unlink(stage, recursive = TRUE), add = TRUE)
+  for (path in c(counts_path, narrative_path)) {
+    link <- Sys.readlink(path)
+    if (file.exists(path) || (!is.na(link) && nzchar(link))) stop(paste("report already exists:", path))
+  }
+  counts_temp <- file.path(stage, "counts")
+  narrative_temp <- file.path(stage, "narrative")
+  output <- file(counts_temp, open = "wb")
+  narrative <- tryCatch({
+    write_tsv_row(fields, output)
+    write_counts(output)
+  }, finally = close(output))
+
+  output <- file(narrative_temp, open = "wb")
+  tryCatch(writeLines(enc2utf8(narrative), output, useBytes = TRUE), finally = close(output))
+  if (!file.rename(counts_temp, counts_path)) stop(paste("cannot publish counts:", counts_path))
+  if (!file.rename(narrative_temp, narrative_path)) {
+    unlink(counts_path)
+    stop(paste("cannot publish narrative:", narrative_path))
+  }
+  cat("Counts: ", counts_path, "\nNarrative: ", narrative_path, "\n", sep = "")
+}
+
+run_report <- function(options) {
+  samtools <- find_samtools()
+  loaded <- load_variants(options$current_variants, options$historical_variants)
+  variants <- loaded$variants
+  skipped <- loaded$skipped
+  write_reports(options$out_prefix, table_fields, function(output) {
+    bams <- c(options$current_bam, options$historical_bam)
+    samples <- lapply(seq_along(bams), function(index) {
+      evaluate_bam(samtools, bams[index], !is.null(options$current_bam) && index == 1L, variants, output, options)
+    })
+    skipped <<- c(skipped, unlist(lapply(samples, Filter, f = is.character)))
+    observations <- lapply(seq_along(variants), function(index) Filter(is.list, lapply(samples, `[[`, index)))
+    if (!any(lengths(observations))) stop(paste(c("no variant could be evaluated", skipped), collapse = "\n"))
+    narrative <- comparison_narrative(variants, observations)
+    if (length(skipped)) {
+      narrative <- paste0(narrative, "\n\n", paste(c("Not evaluated \u2014 these inputs were skipped:",
+                                                    paste("-", skipped)), collapse = "\n"))
+    }
+    narrative
+  })
+  for (problem in skipped) message("bam_seek_report.R: skipped: ", problem)
+}
+
+filter_usage <- paste(
+  "Filters:",
+  "  --min-mapq INT            Minimum mapping quality (default 20)",
+  "  --min-baseq INT           Minimum base quality (default 20)",
+  "  --include-duplicates     Include duplicate alignments",
+  "  --include-secondary      Include secondary alignments",
+  "  --include-supplementary   Include supplementary alignments",
+  "  --molecule-tag MODE       read-name (default), auto, or a two-character BAM tag",
+  sep = "\n"
+)
+
+usage <- paste(
+  "Usage: Rscript bam_seek_report.R --out-prefix PATH [--current-bam BAM] [--historical-bam BAM ...]",
+  "                               [--current-variants FILE] [--historical-variants FILE]",
+  "",
+  "Provide at least one indexed BAM and one variant list. Use --bam as an alias",
+  "for --historical-bam and --variants as an alias for --current-variants.",
+  "Reports are written to PATH.tsv and PATH.narrative.txt.",
+  "",
+  filter_usage,
+  sep = "\n"
+)
+
+parse_options <- function(args, variant_inputs = TRUE) {
+  options <- list(min_mapq = 20L, min_baseq = 20L, include_duplicates = FALSE,
+                  include_secondary = FALSE, include_supplementary = FALSE, molecule_tag = "read-name")
+  value_flags <- c("--current-bam", "--historical-bam", "--out-prefix", "--min-mapq", "--min-baseq", "--molecule-tag")
+  if (variant_inputs) value_flags <- c(value_flags, "--current-variants", "--historical-variants")
+  i <- 1L
+  while (i <= length(args)) {
+    flag <- args[i]
+    if (flag == "--bam") flag <- "--historical-bam"
+    if (flag == "--variants") flag <- "--current-variants"
+    key <- gsub("-", "_", substring(flag, 3L), fixed = TRUE)
+    if (flag %in% c("--include-duplicates", "--include-secondary", "--include-supplementary")) {
+      options[[key]] <- TRUE
+    } else if (flag %in% value_flags) {
+      i <- i + 1L
+      if (i > length(args) || !nzchar(args[i]) || startsWith(args[i], "--")) stop(paste(flag, "requires a value"))
+      value <- args[i]
+      if (flag == "--historical-bam") {
+        options[[key]] <- c(options[[key]], value)
+      } else if (flag %in% c("--min-mapq", "--min-baseq")) {
+        number <- suppressWarnings(as.integer(value))
+        if (!grepl("^[+-]?[0-9]+$", value) || is.na(number) || number < 0L || number > 255L) {
+          stop(paste(flag, "requires an integer between 0 and 255"))
+        }
+        options[[key]] <- number
+      } else {
+        if (flag != "--molecule-tag" && !is.null(options[[key]])) stop(paste(flag, "may only be specified once"))
+        options[[key]] <- value
+      }
+    } else {
+      stop(paste("unknown argument:", flag))
+    }
+    i <- i + 1L
+  }
+  if (is.null(options$out_prefix)) stop("--out-prefix is required")
+  if (is.null(options$current_bam) && is.null(options$historical_bam)) stop("provide at least one BAM")
+  if (variant_inputs && is.null(options$current_variants) && is.null(options$historical_variants)) {
+    stop("provide at least one variant list")
+  }
+  if (!options$molecule_tag %in% c("auto", "read-name") &&
+      !grepl("^[A-Za-z][A-Za-z0-9]$", options$molecule_tag)) {
+    stop("a selected BAM tag must contain exactly two valid tag characters")
+  }
+  options
+}
+
+main <- function(args = commandArgs(trailingOnly = TRUE)) {
+  if (!length(args) || any(args %in% c("--help", "-h"))) {
+    cat(usage, "\n", sep = "")
+    return(if (length(args)) 0L else 2L)
+  }
+  tryCatch({
+    run_report(parse_options(args))
+    0L
+  }, error = function(error) {
+    message("bam_seek_report.R: ", conditionMessage(error))
+    1L
+  })
+}
+
+if (sys.nframe() == 0L) quit(status = main())

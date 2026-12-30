@@ -1,0 +1,243 @@
+# Standalone BAM Seek reports
+
+Use the variant-report scripts for your own variant lists. Use the disease-panel scripts to scan the desktop panel’s **15 unique GRCh37/hg19 hotspots across 11 disease groups**.
+
+## Setup
+
+Put `samtools` 1.10 or later on your `PATH` and use Python 3.10+ or Rscript. Each script is self-contained, so you can copy just the `.py` or `.R` file for the workflow you want. The Python scripts use the standard library, and the R scripts use base R. Neither workflow requires a BAM Seek build.
+
+Use coordinate-sorted BAMs with neighboring BAI or CSI indexes. Indexed HTTPS BAMs also work when supported by your `samtools` installation; their indexes are downloaded to a temporary directory for each BAM and removed afterwards. Use one genome build throughout a run and enter variants on that build. **The fixed disease panel requires GRCh37/hg19 BAMs.**
+
+The examples assume you are at the repository root. Replace the sample paths with your own, and create an output directory first.
+
+```sh
+mkdir -p reports
+```
+
+Every run uses a fresh `--out-prefix`. The scripts write a tab-separated `PREFIX.tsv` and a plain-text `PREFIX.narrative.txt`. The output directory must already exist.
+
+## Report on your own variants
+
+Pass a file of variants with `--current-variants` or `--historical-variants`. Each file can hold multiple variants, one per line, with a one-based genomic position and explicit REF and ALT alleles. Plain genomic lines, genomic HGVS, copied BAM Seek report rows, and uncompressed biallelic VCF records are supported. See the [desktop input formats](../README.md#workflow) for other accepted examples.
+
+### One BAM and one variant
+
+Save this line as `one-variant.txt`. The coordinate is GRCh37/hg19.
+
+```text
+JAK2 c.1849G>T p.V617F chr9:5073770 G>T
+```
+
+**Python**
+
+```sh
+python3 stand-alone-scripts/python/bam_seek_report.py \
+  --bam samples/prior-2024.bam \
+  --variants one-variant.txt \
+  --out-prefix reports/one-variant-python
+```
+
+**R**
+
+```sh
+Rscript stand-alone-scripts/R/bam_seek_report.R \
+  --bam samples/prior-2024.bam \
+  --variants one-variant.txt \
+  --out-prefix reports/one-variant-r
+```
+
+These commands produce one counts row and a narrative that looks for the supplied current variant in the historical BAM. `--bam` is shorthand for `--historical-bam`, and `--variants` is shorthand for `--current-variants`. For a counts-only check in a single current sample, use `--current-bam` with `--current-variants`. The narrative then records that there are no comparison observations.
+
+### One current BAM, two historical BAMs, and multiple variants
+
+Save the following GRCh37/hg19 examples as `current-variants.txt` and `historical-variants.txt`. Each historical variant applies to the comparison as a whole. Both lists are evaluated against every BAM.
+
+**`current-variants.txt`**
+
+```text
+JAK2 c.1849G>T p.V617F chr9:5073770 G>T
+BRAF c.1799T>A p.V600E chr7:140453136 A>T
+chr3 38182641 . T C
+```
+
+**`historical-variants.txt`**
+
+```text
+JAK2 c.1849G>T p.V617F chr9:5073770 G>T
+SF3B1 c.2098A>G p.K700E chr2:198266834 T>C
+MPL c.1544G>T p.W515L chr1:43815009 G>T
+```
+
+**Python**
+
+```sh
+python3 stand-alone-scripts/python/bam_seek_report.py \
+  --current-bam samples/current-2025.bam \
+  --historical-bam "samples/prior 2023.bam" \
+  --historical-bam samples/prior-2024.bam \
+  --current-variants current-variants.txt \
+  --historical-variants historical-variants.txt \
+  --out-prefix reports/longitudinal-python
+```
+
+**R**
+
+```sh
+Rscript stand-alone-scripts/R/bam_seek_report.R \
+  --current-bam samples/current-2025.bam \
+  --historical-bam "samples/prior 2023.bam" \
+  --historical-bam samples/prior-2024.bam \
+  --current-variants current-variants.txt \
+  --historical-variants historical-variants.txt \
+  --out-prefix reports/longitudinal-r
+```
+
+Expect **15 data rows** from five distinct variants × three BAMs. JAK2 has origin `both` and contributes counts only. The narrative checks BRAF and the chr3 variant against both historical BAMs, and checks SF3B1 and MPL against the current BAM. To run the retrospective comparison across historical BAMs alone, omit `--current-bam` and `--historical-variants` and keep the current variant list and repeated historical BAMs.
+
+### Repeated and unusable variants
+
+Two lines are the same variant when chromosome (with or without `chr`), position, REF, and ALT match after removing shared padding bases. Indels of the same net length within 1 kb also match when their gene and coding notation match, because a repeat lets one indel be written at several positions. Variants that share only a protein label, such as `p.?`, stay separate.
+
+A line that cannot be parsed, such as a multiallelic VCF record or a clinical name without a genomic allele, is skipped. So is a variant whose contig is missing from a BAM or whose position is outside it; that BAM–variant pair has no TSV row. Each skipped input is printed as a warning and listed under **Not evaluated** at the end of the narrative, so check that section before relying on a report. The run fails if nothing can be evaluated, or if a BAM cannot be read.
+
+### Read the variant-report output
+
+The TSV includes REF, ALT, and OTHER read and molecule counts, total and informative depths, REF and ALT strand counts, and alignment-filter counts. VAFs are fractions from 0 to 1, with `NA` for zero informative depth. The `bam` column identifies the supplied path or URL.
+
+The narrative groups current-only variants by prior ALT evidence, zero observed prior ALT reads, or lack of prior callable reads. If a current BAM is supplied, it also summarizes evidence for historical-only variants in that BAM.
+
+For example, show the columns for alternate read and molecule counts alongside the BAM and locus.
+
+**Python**
+
+```python
+import csv
+
+with open("reports/longitudinal-python.tsv", newline="", encoding="utf-8") as source:
+    for row in csv.DictReader(source, delimiter="\t"):
+        print(row["bam"], row["contig"], row["position"], row["alt_reads"], row["alt_molecules"])
+```
+
+**R**
+
+```r
+counts <- read.delim("reports/longitudinal-r.tsv")
+counts[c("bam", "contig", "position", "alt_reads", "alt_molecules")]
+```
+
+## Scan the fixed disease panel
+
+The panel scripts take BAMs and apply the built-in hotspot list automatically. They calculate shared hotspots once per BAM and put all of each hotspot’s disease groups in the same row. The CLL or MCL group includes a note that TP53 whole-gene review is handled by the separate pipeline.
+
+### One BAM, all 15 hotspots
+
+**Python**
+
+```sh
+python3 stand-alone-scripts/python/bam_seek_disease_panel.py \
+  --bam samples/sample-hg19.bam \
+  --out-prefix reports/hotspots-single-python
+```
+
+**R**
+
+```sh
+Rscript stand-alone-scripts/R/bam_seek_disease_panel.R \
+  --bam samples/sample-hg19.bam \
+  --out-prefix reports/hotspots-single-r
+```
+
+Both commands produce 15 data rows. Use `--current-bam` instead of `--bam` to label the sample as current.
+
+### One current BAM and two historical BAMs
+
+**Python**
+
+```sh
+python3 stand-alone-scripts/python/bam_seek_disease_panel.py \
+  --current-bam samples/current-2025.bam \
+  --historical-bam "samples/prior 2023.bam" \
+  --historical-bam samples/prior-2024.bam \
+  --out-prefix reports/hotspots-longitudinal-python
+```
+
+**R**
+
+```sh
+Rscript stand-alone-scripts/R/bam_seek_disease_panel.R \
+  --current-bam samples/current-2025.bam \
+  --historical-bam "samples/prior 2023.bam" \
+  --historical-bam samples/prior-2024.bam \
+  --out-prefix reports/hotspots-longitudinal-r
+```
+
+Both commands produce **45 data rows**. To scan a batch without a current sample, specify each BAM with a separate `--bam` argument. The table labels those samples as historical.
+
+### Read the disease-panel output
+
+The panel TSV includes the usual counts, plus `genome_build`, `disease_groups`, and `status`. The text report summarizes statuses per BAM and lists hotspots with ALT reads alongside their ALT/informative read counts and ALT molecule counts.
+
+| Status | Meaning |
+| --- | --- |
+| `alt_reads_observed` | At least one read supported ALT under the selected filters. |
+| `no_alt_reads` | At least one read supported REF, and zero supported ALT. |
+| `other_only` | The counted reads supported neither REF nor ALT. |
+| `no_callable_reads` | Zero REF, ALT, or OTHER reads passed the counting rules. |
+| `contig_unavailable` | The BAM header lacks the contig or its aliases are ambiguous. Count fields are `NA`. |
+| `out_of_bounds` | The hotspot’s REF span is beyond the contig length in the BAM header. Count fields are `NA`. |
+
+For example, select rows with observed ALT reads while keeping the complete TSV for coverage review.
+
+**Python**
+
+```python
+import csv
+
+with open("reports/hotspots-longitudinal-python.tsv", newline="", encoding="utf-8") as source:
+    for row in csv.DictReader(source, delimiter="\t"):
+        if row["status"] == "alt_reads_observed":
+            print(row["bam"], row["gene"], row["protein_change"], row["alt_reads"], row["disease_groups"])
+```
+
+**R**
+
+```r
+hotspots <- read.delim("reports/hotspots-longitudinal-r.tsv")
+subset(hotspots, status == "alt_reads_observed",
+       select = c(bam, gene, protein_change, alt_reads, disease_groups))
+```
+
+### Hotspots included
+
+| Gene | Protein change | GRCh37 position | Genomic REF>ALT |
+| --- | --- | --- | --- |
+| BRAF | p.V600E | 7:140453136 | A>T |
+| MYD88 | p.L265P | 3:38182641 | T>C |
+| NOTCH1 | p.P2514fs*4 | 9:139390648 | CAG>C |
+| SF3B1 | p.K700E | 2:198266834 | T>C |
+| MAP2K1 | p.K57N | 15:66727455 | G>T |
+| MAP2K1 | p.P124S | 15:66729162 | C>T |
+| STAT3 | p.Y640F | 17:40474482 | T>A |
+| STAT3 | p.D661Y | 17:40474420 | C>A |
+| JAK2 | p.V617F | 9:5073770 | G>T |
+| JAK2 (ex12) | p.N542_E543del | 9:5070034 | AAATGAA>A |
+| MPL | p.W515L | 1:43815009 | G>T |
+| CALR (ex9) | p.L367fs*46 | 19:13054571 | GCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGG>G |
+| CSF3R | p.T618I | 1:36933434 | G>A |
+| ABL1 | p.T315I | 9:133748283 | C>T |
+| KIT | p.D816V | 4:55599321 | A>T |
+
+## Filters for either workflow
+
+All four scripts use the same flags. Add these to any of the commands above as needed.
+
+| Option | Default | Example |
+| --- | --- | --- |
+| `--min-mapq` | 20 | `--min-mapq 30` |
+| `--min-baseq` | 20 | `--min-baseq 25` |
+| `--include-duplicates` | Exclude duplicates | Add `--include-duplicates` to include them. |
+| `--include-secondary` | Exclude secondary alignments | Add `--include-secondary` to include them. |
+| `--include-supplementary` | Exclude supplementary alignments | Add `--include-supplementary` to include them. |
+| `--molecule-tag` | Group fragments by read name | `--molecule-tag auto` checks MI, RX, and UB. `--molecule-tag MI` selects MI explicitly. |
+
+For example, append `--min-mapq 30 --min-baseq 25 --molecule-tag MI` to require those quality thresholds and use MI for molecule grouping. Reads without the selected tag fall back to read-name grouping and are counted in `reads_missing_molecule_tag`. Run any script with `--help` to see its options.

@@ -168,6 +168,18 @@ if(BUILD_TESTING)
         target_compile_definitions(bam_seek_indel_tests PRIVATE BAM_SEEK_INDEL_BAM="${BAM_SEEK_INDEL_BAM}")
         target_link_libraries(bam_seek_indel_tests PRIVATE bamseek::core)
         add_test(NAME bam_seek_indel_tests COMMAND bam_seek_indel_tests)
+
+        # The R scripts are tested too when Rscript is installed.
+        find_package(Python3 3.10 COMPONENTS Interpreter)
+        find_program(RSCRIPT_EXECUTABLE Rscript)
+        if(Python3_Interpreter_FOUND)
+            set(bam_seek_rscript "")
+            if(RSCRIPT_EXECUTABLE)
+                set(bam_seek_rscript "${RSCRIPT_EXECUTABLE}")
+            endif()
+            add_test(NAME bam_seek_standalone_script_tests COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_standalone_scripts.py" "${BAM_SEEK_INDEL_BAM}" ${bam_seek_rscript})
+        endif()
     endif()
 
     # The evidence tests convert igv-cpp's test SAM files, which the vendored

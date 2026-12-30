@@ -19,6 +19,34 @@ bool same_nonempty(const std::string& left, const std::string& right) {
     return !left.empty() && !right.empty() && uppercase(left) == uppercase(right);
 }
 
+std::string contig_key(const std::string& contig) {
+    auto key = uppercase(contig);
+    if (key.starts_with("CHR")) key.erase(0, 3);
+    return key == "M" ? "MT" : key;
+}
+
+// Removes the bases REF and ALT share at the end, then at the start, keeping
+// one base of each, so CAGT>CT and CAG>C compare equal.
+VariantQuery trimmed(const VariantQuery& query) {
+    VariantQuery result;
+    result.contig = contig_key(query.contig);
+    result.position = query.position;
+    result.reference = uppercase(query.reference);
+    result.alternate = uppercase(query.alternate);
+    auto& reference = result.reference;
+    auto& alternate = result.alternate;
+    while (reference.size() > 1 && alternate.size() > 1 && reference.back() == alternate.back()) {
+        reference.pop_back();
+        alternate.pop_back();
+    }
+    std::size_t shared = 0;
+    while (shared + 1 < std::min(reference.size(), alternate.size()) && reference[shared] == alternate[shared]) ++shared;
+    reference.erase(0, shared);
+    alternate.erase(0, shared);
+    result.position += static_cast<std::int64_t>(shared);
+    return result;
+}
+
 void merge_metadata(VariantQuery& target, const VariantQuery& source) {
     if (target.gene.empty()) target.gene = source.gene;
     if (target.transcript.empty()) target.transcript = source.transcript;
@@ -218,13 +246,21 @@ std::string lost_paragraph(const std::vector<const VariantEvidence*>& variants) 
 }  // namespace
 
 bool same_annotated_variant(const VariantQuery& left, const VariantQuery& right) {
-    const bool same_gene = same_nonempty(left.gene, right.gene);
-    if (same_gene && (same_nonempty(left.coding_change, right.coding_change)
-                      || same_nonempty(left.protein_change, right.protein_change))) return true;
-    if (!left.gene.empty() || !right.gene.empty()) return false;
-    return uppercase(left.contig) == uppercase(right.contig) && left.position == right.position
-        && uppercase(left.reference) == uppercase(right.reference)
-        && uppercase(left.alternate) == uppercase(right.alternate);
+    const auto a = trimmed(left);
+    const auto b = trimmed(right);
+    if (a.contig != b.contig) return false;
+    if (a.position == b.position && a.reference == b.reference && a.alternate == b.alternate) return true;
+    // One indel can be written at several positions in a repeat, so matching
+    // coding notation also joins nearby indels of the same net length. Other
+    // variants at different loci stay separate, even with the same protein
+    // label: p.? names many splice variants.
+    constexpr std::int64_t maximum_shift = 1000;
+    const auto net = [](const VariantQuery& query) {
+        return static_cast<std::int64_t>(query.alternate.size()) - static_cast<std::int64_t>(query.reference.size());
+    };
+    return same_nonempty(left.gene, right.gene) && same_nonempty(left.coding_change, right.coding_change)
+        && net(a) != 0 && net(a) == net(b)
+        && a.position - b.position <= maximum_shift && b.position - a.position <= maximum_shift;
 }
 
 std::vector<ClassifiedVariant> classify_variants(

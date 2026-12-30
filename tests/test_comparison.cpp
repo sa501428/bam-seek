@@ -72,6 +72,21 @@ int main() {
         return EXIT_FAILURE;
     }
 
+    // Same protein label, different loci: two variants, not one.
+    const bamseek::VariantQuery splice_a{"a", "chr17", 100, "A", "G", "TP53", {}, "c.375+1G>A", "p.?", {}};
+    const bamseek::VariantQuery splice_b{"b", "chr17", 900, "A", "G", "TP53", {}, "c.559+1G>A", "p.?", {}};
+    // Same allele, with and without annotation, padding, and a chr prefix.
+    const bamseek::VariantQuery annotated{"c", "chr9", 99, "CAG", "C", "NOTCH1", {}, "c.7541_7542delCT", "p.P2514fs", {}};
+    const bamseek::VariantQuery padded{"d", "9", 98, "GCAGT", "GCT", {}, {}, {}, {}, {}};
+    // One deletion written at both ends of a repeat.
+    const bamseek::VariantQuery right{"e", "chr9", 5070033, "AAATGAA", "A", "JAK2", {}, "c.1624_1629del", {}, {}};
+    const bamseek::VariantQuery left{"f", "9", 5070032, "GAAATGA", "G", "jak2", {}, "c.1624_1629del", {}, {}};
+    if (bamseek::same_annotated_variant(splice_a, splice_b) || !bamseek::same_annotated_variant(annotated, padded)
+        || !bamseek::same_annotated_variant(right, left)) {
+        std::cerr << "Variant identity failed\n";
+        return EXIT_FAILURE;
+    }
+
     const auto current_b = variant("NOTCH1", "c.7330C>T", "p.Q2444*", "chr9", 139390860);
     const std::vector<bamseek::ComparativeEvidence> results{
         evidence(current_a, "old-A.bam", false, bamseek::VariantOrigin::current, 2, 98, 1),
