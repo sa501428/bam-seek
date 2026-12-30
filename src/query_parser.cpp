@@ -216,6 +216,21 @@ igv::GenomicInterval VariantQuery::query_window(const std::int64_t padding) cons
     return {contig, std::max<std::int64_t>(0, position - padding), position + static_cast<std::int64_t>(reference.size()) + padding};
 }
 
+VariantQuery trimmed_alleles(VariantQuery query) {
+    auto& reference = query.reference;
+    auto& alternate = query.alternate;
+    while (reference.size() > 1 && alternate.size() > 1 && reference.back() == alternate.back()) {
+        reference.pop_back();
+        alternate.pop_back();
+    }
+    std::size_t shared = 0;
+    while (shared + 1 < std::min(reference.size(), alternate.size()) && reference[shared] == alternate[shared]) ++shared;
+    reference.erase(0, shared);
+    alternate.erase(0, shared);
+    query.position += static_cast<std::int64_t>(shared);
+    return query;
+}
+
 ParsedQueries parse_queries(const std::string& text, const std::vector<ClinicalVariantMapping>& clinical_mappings) {
     ParsedQueries result;
     std::istringstream lines(text);

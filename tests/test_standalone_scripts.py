@@ -1,0 +1,171 @@
+"""Runs the standalone Python scripts, and the R scripts when Rscript is given,
+on the indel test BAM and on small made-up BAMs, and checks that both languages
+write the same reports.
+Usage: python3 test_standalone_scripts.py INDEL_BAM [RSCRIPT]"""
+import csv
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "stand-alone-scripts"
+INDEL_BAM = os.path.abspath(sys.argv[1])
+LANGUAGES = {"python": [sys.executable]}
+if len(sys.argv) > 2:
+    LANGUAGES["R"] = [sys.argv[2], "--vanilla"]
+
+
+def run(name, *args, env=None):
+    """Runs one script in each language; returns (status, rows, narrative, stderr) after checking they agree."""
+    results = {}
+    for language, command in LANGUAGES.items():
+        prefix = f"{language}-{len(os.listdir())}"
+        script = SCRIPTS / language / f"{name}.{'py' if language == 'python' else 'R'}"
+        done = subprocess.run([*command, str(script), *args, "--out-prefix", prefix], capture_output=True,
+                              encoding="utf-8", env={**os.environ, **(env or {})})
+        table = Path(prefix + ".tsv")
+        results[language] = (done.returncode, table.read_text(encoding="utf-8") if table.exists() else "",
+                             Path(prefix + ".narrative.txt").read_text(encoding="utf-8") if table.exists() else "")
+        stderr = done.stderr
+    first = results["python"]
+    for language, result in results.items():
+        assert result[0] == first[0], f"{name} {args}: {language} exit status {result[0]}: {stderr}"
+        assert result[1:] == first[1:], f"{name} {args}: {language} and Python reports differ"
+    return first[0], list(csv.DictReader(first[1].splitlines(), delimiter="\t")), first[2], stderr
+
+
+def write_bam(name, text):
+    subprocess.run(["samtools", "view", "-b", "-o", name, "-"], input=text, check=True)
+    subprocess.run(["samtools", "index", name], check=True)
+
+
+def main():
+    shifted = {
+        "shift_del 1003 AAATGAA A": (20, 20, 0),
+        "shift_del 1002 GAAATGA G": (20, 20, 0),
+        "shift_ins 1007 G GCAG": (20, 20, 0),
+        "shift_hom 1006 TT T": (20, 0, 0),
+        "shift_nomd 1006 TT T": (0, 0, 20),
+        "not_shift 1003 TCATGAA T": (0, 20, 0),  # A different deletion; its anchor base is gone.
+    }
+    # The first two are one variant, so they go in separate lists to count both spellings.
+    for spellings in (list(shifted)[:1], list(shifted)[1:]):
+        Path("shifted.txt").write_text("\n".join(spellings) + "\n")
+        _, rows, _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "shifted.txt")
+        found = [tuple(int(row[f"{allele}_reads"]) for allele in ("alt", "ref", "other")) for row in rows]
+        assert found == [shifted[spelling] for spelling in spellings], f"shifted indels: {found}"
+
+    header = b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr9\tLN:6000000\n@CO\tcaf\xe9\n"
+    read = b"r1\t0\tchr9\t101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\n"
+    write_bam("small.bam", header + read)
+
+    # Unusable inputs are reported and skipped; a shared protein label does not merge variants.
+    Path("mixed.txt").write_text("chr9 105 . A G,T\nTP53 c.1+1G>A p.? 9:110 A>G\nTP53 c.9+1G>A p.? 9:120 A>G\n"
+                                 "chr9 110 A G\nchrX 5 A G\nchr9 7000000 A G\n")
+    for environment in ({}, {"LC_ALL": "C"}):
+        status, rows, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "mixed.txt",
+                                         env=environment)
+        assert status == 0 and [row["position"] for row in rows] == ["110", "120"], rows
+        assert "Completely new variants — " in narrative and "Not evaluated — " in narrative, narrative
+        assert narrative.count("\n- ") == 3 and "mixed.txt:1: " in narrative, narrative
+        status, rows, narrative, _ = run("bam_seek_disease_panel", "--bam", "small.bam", env=environment)
+        assert status == 0 and len(rows) == 15 and "(GRCh37/hg19) — 15 hotspots" in narrative, narrative
+    # The first three lines name one variant, whichever is read first; padding does not change the reads counted.
+    lines = ["9:100 CA>CG", "chr9:101 A>G", "chr9:101 AA>GA"]
+    for order in (lines, lines[::-1]):
+        Path("padded.txt").write_text("\n".join(order) + "\n")
+        _, rows, _, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "padded.txt")
+        assert [row["ref_reads"] for row in rows] == ["1"], rows
+
+    # Each adjacent pair proves one shift. The two endpoints alone do not.
+    start, middle, end = "chr9 100 A AA", "GENE c.2dup 9:101 A>AA", "chr9 102 A AA"
+    # The leftmost current spelling is shown.
+    for a, b, c, position in ((start, end, middle, "100"), (middle, start, end, "100"), (end, middle, start, "101")):
+        Path("current.txt").write_text(f"{a}\n{b}\n")
+        Path("historical.txt").write_text(f"{c}\n")
+        status, rows, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "current.txt",
+                                         "--historical-variants", "historical.txt")
+        assert status == 0 and len(rows) == 1, rows
+        assert (rows[0]["position"], rows[0]["variant_origin"], rows[0]["gene"]) == (position, "both", "GENE"), rows
+        assert "No comparison-specific narrative was generated." in narrative, narrative
+
+    Path("current.txt").write_text("GENE NM_2.1:c.30dup chr9:101 A>AA\n")
+    Path("historical.txt").write_text("GENE NM_1.1:c.12dup chr9:100 A>AA\n")
+    _, rows, _, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "current.txt",
+                        "--historical-variants", "historical.txt")
+    assert [(row["position"], row["transcript"], row["coding_change"], row["variant_origin"]) for row in rows] == [
+        ("101", "NM_2.1", "c.30dup", "both")], rows
+
+    # Same coding notation is not enough to merge indels whose bases differ or whose transcripts conflict.
+    Path("indels.txt").write_text("G NM_1:c.5del 9:110 AA>A\nG NM_1:c.5del 9:115 AA>A\nG NM_2:c.5del 9:120 AA>A\n"
+                                  "G NM_1:c.5del 9:300 CG>C\nG c.5del 9:125 AA>A\n"
+                                  "chr9 5000 G GCAG\nchr9 5001 C CAGC\n9 5002 A ACAG\n")
+    _, rows, _, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "indels.txt")
+    assert [row["position"] for row in rows] == ["110", "120", "300", "125", "5000", "5002"], rows
+
+    # Samples that cannot be assessed limit the conclusion.
+    write_bam("other.bam", b"@SQ\tSN:chrZ\tLN:500\n")
+    Path("one.txt").write_text("chr9 110 A G\nchr9 5000 A G\n")
+    _, _, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--bam", "other.bam", "--variants", "one.txt")
+    assert "Completely new" not in narrative and "across 1 of 2 historical samples" in narrative, narrative
+    assert "not assessable in other.bam" in narrative and "chr9:5000 A>G (not evaluated in other.bam)" in narrative, narrative
+    _, _, narrative, _ = run("bam_seek_report", "--current-bam", "small.bam", "--bam", "other.bam",
+                             "--variants", "one.txt")
+    assert "No previous sample could be evaluated" in narrative and "not evaluated in other.bam" in narrative, narrative
+    assert "No read" not in narrative and "Completely new" not in narrative, narrative
+    Path("unresolved.txt").write_text("shift_nomd 1006 TT T\n")
+    _, _, narrative, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "unresolved.txt")
+    assert "20 reads supporting neither allele" in narrative and "Completely new" not in narrative, narrative
+    _, _, narrative, _ = run("bam_seek_report", "--current-bam", INDEL_BAM, "--historical-variants", "unresolved.txt")
+    assert "support neither REF nor ALT" in narrative and "NOT identify" not in narrative, narrative
+    _, _, narrative, _ = run("bam_seek_report", "--current-bam", "other.bam", "--bam", "small.bam",
+                             "--historical-variants", "one.txt")
+    assert "could not be evaluated in the current sample" in narrative, narrative
+
+    # Cleaning up must not expand wildcards in the output prefix.
+    for language, command in LANGUAGES.items():
+        for name in ("bam_seek_report", "bam_seek_disease_panel"):
+            other = Path(f"{language}1{name}.bam-seek-tmp")
+            other.mkdir()
+            script = SCRIPTS / language / f"{name}.{'py' if language == 'python' else 'R'}"
+            variants = ["--variants", "one.txt"] if name == "bam_seek_report" else []
+            prefix = f"{language}[1]{name}"
+            subprocess.run([*command, str(script), "--bam", "small.bam", *variants, "--out-prefix", prefix],
+                           check=True, capture_output=True)
+            assert other.is_dir() and not Path(prefix + ".bam-seek-tmp").exists(), f"{language} {name} cleanup"
+
+    # Tags may hold bytes that are not UTF-8; molecule tags with such bytes still group reads.
+    reads = [(name, tag) for name, tag in ((b"t1", b"MI:Z:m\xe9"), (b"t2", b"MI:Z:m\xe9"), (b"t3", b"MI:Z:m\xe8"))]
+    write_bam("latin.bam", header + b"".join(
+        name + b"\t0\tchr9\t101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\t" + tag +
+        b"\tCO:Z:caf\xe9\n" for name, tag in reads))
+    status, rows, _, _ = run("bam_seek_report", "--bam", "latin.bam", "--variants", "one.txt", "--molecule-tag", "MI")
+    assert status == 0 and (rows[0]["ref_reads"], rows[0]["ref_molecules"]) == ("3", "2"), rows
+    status, rows, _, _ = run("bam_seek_disease_panel", "--bam", "latin.bam")
+    assert status == 0 and len(rows) == 15, rows
+
+    # Options may be written --flag=value, and a transcript may carry a prefix before its c. notation.
+    Path("prefixed.txt").write_text("GENE GRCh37:NM_000001.1:c.10A>T chr9:110 A>G\n")
+    status, rows, _, _ = run("bam_seek_report", "--bam=small.bam", "--variants=prefixed.txt", "--min-mapq=0")
+    assert status == 0 and [(row["transcript"], row["coding_change"]) for row in rows] == [
+        ("GRCh37:NM_000001.1", "c.10A>T")], rows
+    assert run("bam_seek_disease_panel", "--bam=small.bam", "--molecule-tag=auto")[0] == 0
+    # Usage errors exit with 2 in both languages.
+    assert run("bam_seek_report", "--bam", "small.bam", "--variants", "one.txt", "--unknown")[0] == 2
+    assert run("bam_seek_report", "--bam", "small.bam", "--variants", "one.txt", "--include-secondary=1")[0] == 2
+    assert run("bam_seek_disease_panel", "--bam=small.bam", "--min-baseq=300")[0] == 2
+
+    Path("unusable.txt").write_text("chrX 5 A G\n")
+    assert run("bam_seek_report", "--bam", "small.bam", "--variants", "unusable.txt")[0] != 0
+    assert run("bam_seek_report", "--current-bam", "small.bam", "--current-bam", "small.bam",
+               "--variants", "mixed.txt")[0] != 0
+    print("standalone script tests passed:", ", ".join(LANGUAGES))
+
+
+with tempfile.TemporaryDirectory() as directory:
+    os.chdir(directory)
+    try:
+        main()
+    finally:
+        os.chdir(SCRIPTS)

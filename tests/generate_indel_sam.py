@@ -9,6 +9,14 @@ Four contigs, each with 25% ALT reads:
   del     - 49 bases after the anchor are deleted
   delrep  - one copy of a 49 bp tandem repeat after the anchor is deleted
 Each read's name records its true allele: <contig>_<alt|ref>_<n>.
+Five more contigs hold 20 ALT reads whose CIGAR places the indel elsewhere in
+a repeat than the query does, and (except shift_hom and shift_nomd) 20 REF reads:
+  shift_del  - a 6 bp deletion placed 1 base to the left
+  shift_ins  - a 3 bp insertion placed 6 bases to the left
+  shift_hom  - a 1 bp homopolymer deletion 4 bases to the left, in every read,
+               so that only the MD tag gives the deleted reference base
+  shift_nomd - the same without MD tags: the reads cannot be resolved
+  not_shift  - the "ALT" reads delete 6 different bases just left of the site
 Usage: python3 tests/generate_indel_sam.py tests/data/indel_clips.sam"""
 import random, sys
 
@@ -69,12 +77,46 @@ def align(read, hap_start, is_alt, ref, ins, shift):
         ref_pos -= 1
     return ref_pos, (f"{begin}S" if begin else "") + f"{len(read) - begin}M"
 
+def shifted_reads():
+    """Header lines and reads for indels whose CIGAR placement differs from the query's."""
+    rng = random.Random(15)
+    header, reads = [], []
+    # contig, bases around position P, query anchor offset, CIGAR event offset and operation, inserted bases.
+    # Offsets count from P; the event starts at P + offset.
+    cases = [
+        ("shift_del", "CGAAATGAAGCTT", 2, 6, "D", "", True, True),
+        ("shift_ins", "TCAGCAGTACGTT", 1, 3, "I", "CAG", True, True),
+        ("shift_hom", "GCTTTTTGACGTC", 2, 1, "D", "", False, True),
+        ("shift_nomd", "GCTTTTTGACGTC", 2, 1, "D", "", False, False),
+        ("not_shift", "CGTCATGAAGCTT", 2, 6, "D", "", True, True),
+    ]
+    for name, site, event, size, operation, inserted, with_reference, with_md in cases:
+        ref = "".join(rng.choice("ACGT") for _ in range(P)) + site
+        ref += "".join(rng.choice("ACGT") for _ in range(CONTIG_LEN - len(ref)))
+        at = P + event
+        header.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
+        for i in range(20):
+            left = 50 + i
+            start, right = at - left, 100 - left
+            after = at + (size if operation == "D" else 0)
+            sequence = ref[start:at] + inserted + ref[after:after + right]
+            md = f"\tMD:Z:{left}^{ref[at:after]}{right}" if operation == "D" and with_md else ""
+            reads.append(f"{name}_alt_{i}\t{16 if i % 2 else 0}\t{name}\t{start + 1}\t60\t"
+                         f"{left}M{size}{operation}{right}M\t*\t0\t0\t{sequence}\t{'I' * len(sequence)}{md}")
+            if with_reference:
+                sequence = ref[start:start + 100]
+                reads.append(f"{name}_ref_{i}\t{16 if i % 2 else 0}\t{name}\t{start + 1}\t60\t100M\t*\t0\t0\t"
+                             f"{sequence}\t{'I' * len(sequence)}")
+    return header, reads
+
 def main():
     out = ["@HD\tVN:1.6\tSO:unsorted"]
     scenarios = [scenario("dup", 11, True), scenario("novel", 12, False),
                  deletion_scenario("del", 13, False), deletion_scenario("delrep", 14, True)]
     for name, ref, *_ in scenarios:
         out.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
+    shifted_header, shifted = shifted_reads()
+    out += shifted_header
     for name, ref, ins, alt, rng, shift in scenarios:
         truth = {"alt": 0, "ref": 0}
         for i in range(N):
@@ -95,6 +137,7 @@ def main():
             out.append(f"{name}_{'alt' if is_alt else 'ref'}_{i}\t{flag}\t{name}\t{ref_start + 1}\t60\t{cigar}\t*\t0\t0\t{read}\t{'I' * len(read)}")
         change = f"{ref[P]}>{ref[P]}{ins}" if shift > 0 else f"{ref[P]}{ins}>{ref[P]}"
         print(f"{name}: anchor {name}:{P + 1} {change}  reads alt={truth['alt']} ref={truth['ref']}")
+    out += shifted
     open(sys.argv[1], "w").write("\n".join(out) + "\n")
 
 main()

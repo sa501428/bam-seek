@@ -72,6 +72,66 @@ int main() {
         return EXIT_FAILURE;
     }
 
+    // Same protein label, different loci: two variants, not one.
+    const bamseek::VariantQuery splice_a{"a", "chr17", 100, "A", "G", "TP53", {}, "c.375+1G>A", "p.?", {}};
+    const bamseek::VariantQuery splice_b{"b", "chr17", 900, "A", "G", "TP53", {}, "c.559+1G>A", "p.?", {}};
+    // Same allele, with and without annotation, padding, and a chr prefix.
+    const bamseek::VariantQuery annotated{"c", "chr9", 99, "CAG", "C", "NOTCH1", {}, "c.7541_7542delCT", "p.P2514fs", {}};
+    const bamseek::VariantQuery padded{"d", "9", 98, "GCAGT", "GCT", {}, {}, {}, {}, {}};
+    // One deletion written at both ends of a repeat.
+    const bamseek::VariantQuery right{"e", "chr9", 5070033, "AAATGAA", "A", "JAK2", {}, "c.1624_1629del", {}, {}};
+    const bamseek::VariantQuery left{"f", "9", 5070032, "GAAATGA", "G", "jak2", {}, "c.1624_1629del", {}, {}};
+    if (bamseek::same_annotated_variant(splice_a, splice_b) || !bamseek::same_annotated_variant(annotated, padded)
+        || !bamseek::same_annotated_variant(right, left)) {
+        std::cerr << "Variant identity failed\n";
+        return EXIT_FAILURE;
+    }
+    // The middle anchor supplies the missing base, even when submitted last.
+    const bamseek::VariantQuery start{"start", "chr1", 100, "A", "AA"};
+    const bamseek::VariantQuery middle{"middle", "1", 101, "A", "AA", "GENE"};
+    const bamseek::VariantQuery end{"end", "chr1", 102, "A", "AA"};
+    // The leftmost current spelling is shown.
+    for (const auto& [joined, position] : {std::pair{bamseek::classify_variants({start, end}, {middle}), 100},
+                                           std::pair{bamseek::classify_variants({middle, start}, {end}), 100},
+                                           std::pair{bamseek::classify_variants({end, middle}, {start}), 101}}) {
+        if (joined.size() != 1 || joined.front().origin != bamseek::VariantOrigin::both
+            || joined.front().query.position != position || joined.front().query.gene != "GENE") {
+            std::cerr << "Repeat-shifted variants depended on input order\n";
+            return EXIT_FAILURE;
+        }
+    }
+    // Historical spellings never replace a current position or label, only fill blanks.
+    const auto labelled = bamseek::classify_variants(
+        {{"now", "chr1", 101, "A", "AA", "GENE", "NM_2.1", "c.30dup", {}, {}}},
+        {{"then", "chr1", 100, "A", "AA", "GENE", "NM_1.1", "c.12dup", "p.Lys4fs", {}}});
+    if (labelled.size() != 1 || labelled.front().origin != bamseek::VariantOrigin::both
+        || labelled.front().query.position != 101 || labelled.front().query.transcript != "NM_2.1"
+        || labelled.front().query.coding_change != "c.30dup" || labelled.front().query.protein_change != "p.Lys4fs") {
+        std::cerr << "A historical spelling replaced the current one\n";
+        return EXIT_FAILURE;
+    }
+    if (bamseek::classify_variants({start}, {end}).size() != 2) {
+        std::cerr << "Joined shifts across an unknown base without matching annotation\n";
+        return EXIT_FAILURE;
+    }
+    // Same notation, but the REF bases break the repeat, or the sequences differ.
+    const auto deletion = [](const char* transcript, const std::int64_t position, const char* reference, const char* alternate) {
+        return bamseek::VariantQuery{"x", "chr1", position, reference, alternate, "G", transcript, "c.5del", {}, {}};
+    };
+    const auto base = deletion("NM_1.2", 100, "TT", "T");
+    if (bamseek::same_annotated_variant(base, deletion("NM_1.2", 300, "CG", "C"))
+        || bamseek::same_annotated_variant(base, deletion("NM_1.2", 105, "CT", "C"))
+        // The bases between are unknown: one transcript is needed to join them.
+        || bamseek::same_annotated_variant(base, deletion("NM_2.1", 105, "TT", "T"))
+        || bamseek::same_annotated_variant(base, deletion("", 105, "TT", "T"))
+        || !bamseek::same_annotated_variant(base, deletion("NM_1.3", 105, "TT", "T"))
+        // Insertions: AGC after 100 and CAG after 102 only match across a repeat.
+        || !bamseek::same_annotated_variant(deletion("NM_1", 100, "T", "TCAG"), deletion("NM_1", 103, "G", "GCAG"))
+        || bamseek::same_annotated_variant(deletion("NM_1", 100, "T", "TCAG"), deletion("NM_1", 102, "A", "ACAG"))) {
+        std::cerr << "Variant identity failed\n";
+        return EXIT_FAILURE;
+    }
+
     const auto current_b = variant("NOTCH1", "c.7330C>T", "p.Q2444*", "chr9", 139390860);
     const std::vector<bamseek::ComparativeEvidence> results{
         evidence(current_a, "old-A.bam", false, bamseek::VariantOrigin::current, 2, 98, 1),
@@ -189,6 +249,35 @@ int main() {
             std::cerr << "Read/molecule count rule failed: " << problem << '\n' << *text << '\n';
             return EXIT_FAILURE;
         }
+    }
+
+    // OTHER reads and missing lookups cannot show that a variant is absent.
+    auto other_only = evidence(current_b, "old-G.bam", false, bamseek::VariantOrigin::current, 0, 0, 0);
+    other_only.evidence.counts.other_reads = 20;
+    auto missing = evidence(current_b, "old-H.bam", false, bamseek::VariantOrigin::current, 0, 0, 0);
+    missing.evaluated = false;
+    auto another_missing = missing;
+    another_missing.bam_name = "old-I.bam";
+    const auto unavailable = bamseek::comparison_narrative({missing, another_missing});
+    if (unavailable.find("No previous sample could be evaluated for the NOTCH1 c.7330C>T (not evaluated in old-H.bam and old-I.bam)") == std::string::npos
+        || unavailable.find("No read") != std::string::npos || unavailable.find("Completely new") != std::string::npos) {
+        std::cerr << "Missing lookups were treated as read evidence\n" << unavailable << '\n';
+        return EXIT_FAILURE;
+    }
+    auto lost_other = evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 0, 0);
+    lost_other.evidence.counts.other_reads = 20;
+    auto lost_missing = evidence(historical_second, "current.bam", true, bamseek::VariantOrigin::historical, 0, 0, 0);
+    lost_missing.evaluated = false;
+    const auto unsupported = bamseek::comparison_narrative({other_only, missing, lost_other, lost_missing});
+    const auto partial = bamseek::comparison_narrative({
+        evidence(current_b, "old-A.bam", false, bamseek::VariantOrigin::current, 0, 500, 0), other_only, missing,
+        evidence(current_b, "old-I.bam", false, bamseek::VariantOrigin::current, 0, 800, 0)});
+    if (unsupported != "Historical variants not currently called — On automated investigation in BAM-Seek, the reads in the current sample support neither REF nor ALT for the previously reported TET2 c.5162T>G (p.L1721W) mutation, so it could not be assessed. The previously reported ASXL1 c.1934dupG (p.G646Wfs*12) mutation could not be evaluated in the current sample.\n\n"
+            "Not assessable in previous samples — No read in the evaluated previous samples supports REF or ALT for the NOTCH1 c.7330C>T (20 reads supporting neither allele; not evaluated in old-H.bam) variant reported in the current sample, so whether it was present previously could not be assessed."
+        || partial.find("NOTCH1 c.7330C>T (0 ALT reads across 2 of 4 historical samples; 1300 total REF reads; not assessable in old-G.bam and old-H.bam) variant reported in the current sample. Because not every previous sample could be assessed, whether it is a new mutation for this patient could not be determined.") == std::string::npos
+        || partial.find("Completely new") != std::string::npos) {
+        std::cerr << "Incomplete evidence wording failed\n" << unsupported << "\n\n" << partial << '\n';
+        return EXIT_FAILURE;
     }
 
     bamseek::PhaseEvidence cis_phase;

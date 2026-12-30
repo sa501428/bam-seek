@@ -3,3 +3,4 @@
 .DS_Store
 /tests/data
 /logo-variants
+/stand-alone-scripts/python/__pycache__/

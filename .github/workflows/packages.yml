@@ -81,11 +81,11 @@ jobs:
           set -euo pipefail
           cmake --install build-package-windows --prefix staging
           find staging -type f | sort
-          # MSYS2 names HTSlib's DLL hts-3.dll (no lib prefix). Report every
-          # missing file, not just the first.
+          # MSYS2 names HTSlib's DLL hts-3.dll (no lib prefix); other builds use
+          # libhts-3.dll, so match both. Report every missing file, not just the first.
           missing=0
           for pattern in bam-seek.exe ca-bundle.crt platforms/qwindows.dll \
-                         'Qt6Core*.dll' 'hts-*.dll' 'libcurl*.dll' 'libssl*.dll' 'libstdc++*.dll'; do
+                         'Qt6Core*.dll' '*hts-*.dll' 'libcurl*.dll' 'libssl*.dll' 'libstdc++*.dll'; do
             compgen -G "staging/$pattern" >/dev/null || { echo "Missing $pattern"; missing=1; }
           done
           exit "$missing"

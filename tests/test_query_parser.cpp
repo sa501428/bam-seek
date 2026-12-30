@@ -1,6 +1,8 @@
 #include <bamseek/query.hpp>
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 
 int main() {
@@ -32,8 +34,23 @@ int main() {
     if (inline_variant.gene != "BRAF" || inline_variant.coding_change != "c.1799T>A"
         || inline_variant.protein_change != "p.V600E" || inline_variant.contig != "chr7") return EXIT_FAILURE;
 
-    const auto mappings = bamseek::load_clinical_mappings(BAM_SEEK_CLINICAL_MAPPING);
-    if (!mappings.errors.empty() || mappings.mappings.size() != 4) return EXIT_FAILURE;
+    // The test writes its own mapping table: tests/data is not tracked in git.
+    const auto mapping_path = std::filesystem::temp_directory_path() / "bam_seek_test_clinical_mappings.tsv";
+    {
+        std::ofstream table(mapping_path);
+        table << "# GRCh37 clinical mappings for the parser test\n"
+                 "gene\ttranscript\tcoding_change\tprotein_change\tcontig\tposition\tref\talt\n"
+                 "BRAF\tNM_004333.6\tc.1799T>A\tp.V600E\tchr7\t140453136\tA\tT\n"
+                 "JAK2\tNM_004972.4\tc.1849G>T\tp.V617F\tchr9\t5073770\tG\tT\n"
+                 "TP53\tNM_000546.6\tc.743G>A\tp.R248Q\tchr17\t7577538\tC\tT\n"
+                 "TP53\tNM_001126112.3\tc.743G>A\tp.R248Q\tchr17\t7577538\tC\tT\n";
+    }
+    const auto mappings = bamseek::load_clinical_mappings(mapping_path.string());
+    std::filesystem::remove(mapping_path);
+    if (!mappings.errors.empty() || mappings.mappings.size() != 4) {
+        std::cerr << "Clinical mapping table was not loaded\n";
+        return EXIT_FAILURE;
+    }
     const auto mapped = bamseek::parse_queries("BRAF NM_004333.6:c.1799T>A p.V600E\n", mappings.mappings);
     if (!mapped.errors.empty() || mapped.queries.size() != 1) return EXIT_FAILURE;
     const auto& mapped_variant = std::get<bamseek::VariantQuery>(mapped.queries.front());

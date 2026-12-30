@@ -1780,7 +1780,7 @@ void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
     refreshing_bam_list_ = false;
     apply_theme_colors();
     schedule_viewer_update();
-    const bool has_results = !last_batch_.results.empty() || !disease_panel_results_.empty()
+    const bool has_results = !result_variants_.empty() || !last_batch_.results.empty() || !disease_panel_results_.empty()
         || !phase_results_.empty() || !dev_local_phase_results_.empty();
     if (has_results) {
         render_results();
@@ -1813,6 +1813,7 @@ void MainWindow::clear_results() {
     result_skips_.clear();
     result_failures_.clear();
     result_run_bams_.clear();
+    result_variants_.clear();
     variant_results_view_ = nullptr;
     sample_results_view_ = nullptr;
     if (sample_results_layout_ != nullptr) {
@@ -2024,6 +2025,7 @@ void MainWindow::start_run(const RunKind kind) {
         combined.batch.errors = errors;
         combined.bams = bams;
         combined.phase_variants = phase_variants;
+        combined.variants = classified;
         // Each (BAM, variant) evaluation, phase pair and dev-local gene group is
         // an independent job. Jobs run in parallel and write only to their own
         // slot; results are then assembled in the original order, so the output
@@ -2454,6 +2456,11 @@ void MainWindow::show_results() {
         }());
     } else {
         result_run_bams_ = combined.bams;
+        result_variants_ = std::move(combined.variants);
+        // Failed or stopped lookups still belong to the submitted variant set.
+        QSet<QString> entered_keys;
+        for (const auto& item : result_variants_) entered_keys.insert(VisualizationPanel::variant_key(item.query));
+        no_call_keys_.intersect(entered_keys);
         result_skips_ = combined.skips;
         result_failures_ = combined.failures;
         last_batch_ = std::move(combined.batch);
@@ -3207,14 +3214,6 @@ void MainWindow::render_results() {
     sample_results_layout_->addWidget(sample_results_view_);
     variant_results_view_->setVisible(results_by_variant_);
     sample_results_view_->setVisible(!results_by_variant_);
-    // NOCALL marks outlive a run only for variants that are still entered.
-    QSet<QString> entered_keys;
-    for (const auto& result : last_batch_.results) {
-        if (const auto* evidence = std::get_if<VariantEvidence>(&result)) {
-            entered_keys.insert(VisualizationPanel::variant_key(evidence->query));
-        }
-    }
-    no_call_keys_.intersect(entered_keys);
     no_call_views_.clear();
 
     const auto order = result_display_order();
@@ -3378,6 +3377,8 @@ void MainWindow::update_comparison_narrative() {
     std::vector<ComparativeEvidence> narrative_evidence;
     narrative_evidence.reserve(last_batch_.results.size());
     int suppressed = 0;
+    QSet<QString> evaluated;                // "variant key\tBAM path"
+    QSet<QString> looked_up_historically;   // Variant keys.
     for (const auto source_row : result_display_order()) {
         const auto* evidence = std::get_if<VariantEvidence>(&last_batch_.results[source_row]);
         if (evidence == nullptr) continue;
@@ -3389,6 +3390,26 @@ void MainWindow::update_comparison_narrative() {
         const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
         narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam,
                                       result_variant_origins_[source_row], *evidence});
+        const auto key = VisualizationPanel::variant_key(evidence->query);
+        evaluated.insert(key + '\t' + bam_path);
+        if (!current_bam) looked_up_historically.insert(key);
+    }
+    // Tell the narrative which lookups are missing, so that it does not draw
+    // conclusions about every previous sample. A variant whose historical
+    // lookups were all skipped by the Settings minimum stays out of it.
+    for (const auto& item : result_variants_) {
+        if (is_no_call(item.query)) continue;
+        const auto key = VisualizationPanel::variant_key(item.query);
+        for (const auto& bam_path : result_run_bams_) {
+            const auto pair = key + '\t' + bam_path;
+            if (evaluated.contains(pair)) continue;
+            if (result_skips_.value(pair).startsWith("Skipped:") && !looked_up_historically.contains(key)) continue;
+            VariantEvidence missing;
+            missing.query = item.query;
+            narrative_evidence.push_back({resource_label(bam_path).toStdString(),
+                                          !current_bam_path_.isEmpty() && bam_path == current_bam_path_,
+                                          item.origin, std::move(missing), false});
+        }
     }
     const auto narrative = QString::fromStdString(comparison_narrative(narrative_evidence)).trimmed();
     summary_text_->setPlainText(narrative.isEmpty()
