@@ -1,8 +1,11 @@
 #!/bin/sh
 set -eu
 
+# Usage: generate_jak2_bams.sh [OUTPUT_DIR]. The build passes a directory in the
+# build tree; set SAMTOOLS to use a samtools that is not on PATH.
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-output_dir="$script_dir/data/jak2"
+output_dir=${1:-"$script_dir/data/jak2"}
+samtools=${SAMTOOLS:-samtools}
 mkdir -p "$output_dir"
 
 generate_bam() {
@@ -43,9 +46,9 @@ generate_bam() {
                     sample, read_index, flag, contig, start, mapq, sequence, quality, sample, sample, read_index
             }
         }
-    ' | samtools view -b - | samtools sort -o "$output" -
-    samtools index "$output"
-    samtools quickcheck "$output"
+    ' | "$samtools" view -b - | "$samtools" sort -o "$output" -
+    "$samtools" index "$output"
+    "$samtools" quickcheck "$output"
 }
 
 # Negative control plus two V617F-positive samples in the requested 20-30% range.

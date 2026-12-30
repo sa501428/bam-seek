@@ -30,7 +30,7 @@ def run(name, *args, env=None):
         stderr = done.stderr
     first = results["python"]
     for language, result in results.items():
-        assert (result[0] == 0) == (first[0] == 0), f"{name} {args}: {language} exit status {result[0]}: {stderr}"
+        assert result[0] == first[0], f"{name} {args}: {language} exit status {result[0]}: {stderr}"
         assert result[1:] == first[1:], f"{name} {args}: {language} and Python reports differ"
     return first[0], list(csv.DictReader(first[1].splitlines(), delimiter="\t")), first[2], stderr
 
@@ -134,6 +134,27 @@ def main():
             subprocess.run([*command, str(script), "--bam", "small.bam", *variants, "--out-prefix", prefix],
                            check=True, capture_output=True)
             assert other.is_dir() and not Path(prefix + ".bam-seek-tmp").exists(), f"{language} {name} cleanup"
+
+    # Tags may hold bytes that are not UTF-8; molecule tags with such bytes still group reads.
+    reads = [(name, tag) for name, tag in ((b"t1", b"MI:Z:m\xe9"), (b"t2", b"MI:Z:m\xe9"), (b"t3", b"MI:Z:m\xe8"))]
+    write_bam("latin.bam", header + b"".join(
+        name + b"\t0\tchr9\t101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\t" + tag +
+        b"\tCO:Z:caf\xe9\n" for name, tag in reads))
+    status, rows, _, _ = run("bam_seek_report", "--bam", "latin.bam", "--variants", "one.txt", "--molecule-tag", "MI")
+    assert status == 0 and (rows[0]["ref_reads"], rows[0]["ref_molecules"]) == ("3", "2"), rows
+    status, rows, _, _ = run("bam_seek_disease_panel", "--bam", "latin.bam")
+    assert status == 0 and len(rows) == 15, rows
+
+    # Options may be written --flag=value, and a transcript may carry a prefix before its c. notation.
+    Path("prefixed.txt").write_text("GENE GRCh37:NM_000001.1:c.10A>T chr9:110 A>G\n")
+    status, rows, _, _ = run("bam_seek_report", "--bam=small.bam", "--variants=prefixed.txt", "--min-mapq=0")
+    assert status == 0 and [(row["transcript"], row["coding_change"]) for row in rows] == [
+        ("GRCh37:NM_000001.1", "c.10A>T")], rows
+    assert run("bam_seek_disease_panel", "--bam=small.bam", "--molecule-tag=auto")[0] == 0
+    # Usage errors exit with 2 in both languages.
+    assert run("bam_seek_report", "--bam", "small.bam", "--variants", "one.txt", "--unknown")[0] == 2
+    assert run("bam_seek_report", "--bam", "small.bam", "--variants", "one.txt", "--include-secondary=1")[0] == 2
+    assert run("bam_seek_disease_panel", "--bam=small.bam", "--min-baseq=300")[0] == 2
 
     Path("unusable.txt").write_text("chrX 5 A G\n")
     assert run("bam_seek_report", "--bam", "small.bam", "--variants", "unusable.txt")[0] != 0

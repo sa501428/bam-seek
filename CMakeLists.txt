@@ -43,6 +43,26 @@ if(BAM_SEEK_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clan
     target_link_options(bam_seek_core PUBLIC -fsanitize=address,undefined)
 endif()
 
+# Test BAMs are generated in the build tree, because tests/data is not tracked in git.
+if(BUILD_TESTING)
+    find_program(SAMTOOLS_EXECUTABLE samtools)
+    find_program(BAM_SEEK_SH_EXECUTABLE sh)
+    if(SAMTOOLS_EXECUTABLE AND BAM_SEEK_SH_EXECUTABLE)
+        set(BAM_SEEK_JAK2_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/jak2")
+        set(bam_seek_jak2_files "")
+        foreach(sample IN ITEMS jak2_negative_120x jak2_v617f_25pct_150x jak2_v617f_28pct_180x)
+            list(APPEND bam_seek_jak2_files "${BAM_SEEK_JAK2_DIR}/${sample}.bam" "${BAM_SEEK_JAK2_DIR}/${sample}.bam.bai")
+        endforeach()
+        add_custom_command(
+            OUTPUT ${bam_seek_jak2_files}
+            COMMAND "${CMAKE_COMMAND}" -E env "SAMTOOLS=${SAMTOOLS_EXECUTABLE}"
+                    "${BAM_SEEK_SH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_jak2_bams.sh" "${BAM_SEEK_JAK2_DIR}"
+            DEPENDS tests/generate_jak2_bams.sh
+        )
+        add_custom_target(bam_seek_jak2_bams DEPENDS ${bam_seek_jak2_files})
+    endif()
+endif()
+
 if(BAM_SEEK_BUILD_GUI)
     find_package(Qt6 6.5 REQUIRED COMPONENTS Concurrent Network Svg Widgets)
     qt_standard_project_setup()
@@ -112,16 +132,19 @@ if(BAM_SEEK_BUILD_GUI)
         target_link_libraries(bam_seek_receiver_tests PRIVATE Qt6::Core Qt6::Network)
         add_test(NAME bam_seek_receiver_tests COMMAND bam_seek_receiver_tests)
 
-        add_executable(bam_seek_pileup_tests
-            tests/test_pileup_view.cpp
-            src/pileup_view.cpp
-            include/bamseek/pileup_view.hpp
-        )
-        target_compile_definitions(bam_seek_pileup_tests PRIVATE
-            BAM_SEEK_JAK2_PILEUP_BAM="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/jak2/jak2_v617f_25pct_150x.bam")
-        target_link_libraries(bam_seek_pileup_tests PRIVATE bamseek::core Qt6::Widgets)
-        add_test(NAME bam_seek_pileup_tests COMMAND bam_seek_pileup_tests)
-        set_tests_properties(bam_seek_pileup_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+        if(TARGET bam_seek_jak2_bams)
+            add_executable(bam_seek_pileup_tests
+                tests/test_pileup_view.cpp
+                src/pileup_view.cpp
+                include/bamseek/pileup_view.hpp
+            )
+            add_dependencies(bam_seek_pileup_tests bam_seek_jak2_bams)
+            target_compile_definitions(bam_seek_pileup_tests PRIVATE
+                BAM_SEEK_JAK2_PILEUP_BAM="${BAM_SEEK_JAK2_DIR}/jak2_v617f_25pct_150x.bam")
+            target_link_libraries(bam_seek_pileup_tests PRIVATE bamseek::core Qt6::Widgets)
+            add_test(NAME bam_seek_pileup_tests COMMAND bam_seek_pileup_tests)
+            set_tests_properties(bam_seek_pileup_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+        endif()
     endif()
 
     if(BAM_SEEK_ENABLE_PACKAGING)
@@ -148,11 +171,8 @@ if(BUILD_TESTING)
 
     add_executable(bam_seek_tests tests/test_query_parser.cpp)
     target_link_libraries(bam_seek_tests PRIVATE bamseek::core)
-    target_compile_definitions(bam_seek_tests PRIVATE
-        BAM_SEEK_CLINICAL_MAPPING="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/clinical_mappings.tsv")
     add_test(NAME bam_seek_tests COMMAND bam_seek_tests)
 
-    find_program(SAMTOOLS_EXECUTABLE samtools)
     if(SAMTOOLS_EXECUTABLE)
         set(BAM_SEEK_INDEL_BAM "${CMAKE_CURRENT_BINARY_DIR}/generated/indel_clips.bam")
         add_custom_command(
@@ -184,7 +204,7 @@ if(BUILD_TESTING)
 
     # The evidence tests convert igv-cpp's test SAM files, which the vendored
     # copy omits; they run only against a full igv-cpp checkout.
-    if(SAMTOOLS_EXECUTABLE AND EXISTS "${IGVCPP_SOURCE_DIR}/tests/data/reads.sam")
+    if(TARGET bam_seek_jak2_bams AND EXISTS "${IGVCPP_SOURCE_DIR}/tests/data/reads.sam")
         set(BAM_SEEK_TEST_DATA "${CMAKE_CURRENT_BINARY_DIR}/generated")
         add_custom_command(
             OUTPUT "${BAM_SEEK_TEST_DATA}/reads.bam" "${BAM_SEEK_TEST_DATA}/reads.bam.bai"
@@ -204,15 +224,15 @@ if(BUILD_TESTING)
             "${BAM_SEEK_TEST_DATA}/evidence.bam" "${BAM_SEEK_TEST_DATA}/evidence.bam.bai"
             "${BAM_SEEK_TEST_DATA}/evidence_reference.fa" "${BAM_SEEK_TEST_DATA}/evidence_reference.fa.fai")
         add_executable(bam_seek_evidence_tests tests/test_evidence_engine.cpp)
-        add_dependencies(bam_seek_evidence_tests bam_seek_test_bam)
+        add_dependencies(bam_seek_evidence_tests bam_seek_test_bam bam_seek_jak2_bams)
         target_compile_definitions(bam_seek_evidence_tests PRIVATE
             BAM_SEEK_TEST_BAM="${BAM_SEEK_TEST_DATA}/reads.bam"
             BAM_SEEK_TEST_REFERENCE="${IGVCPP_SOURCE_DIR}/tests/data/reference.fa"
             BAM_SEEK_EVIDENCE_BAM="${BAM_SEEK_TEST_DATA}/evidence.bam"
             BAM_SEEK_EVIDENCE_REFERENCE="${BAM_SEEK_TEST_DATA}/evidence_reference.fa"
-            BAM_SEEK_JAK2_NEGATIVE_BAM="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/jak2/jak2_negative_120x.bam"
-            BAM_SEEK_JAK2_25PCT_BAM="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/jak2/jak2_v617f_25pct_150x.bam"
-            BAM_SEEK_JAK2_28PCT_BAM="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/jak2/jak2_v617f_28pct_180x.bam"
+            BAM_SEEK_JAK2_NEGATIVE_BAM="${BAM_SEEK_JAK2_DIR}/jak2_negative_120x.bam"
+            BAM_SEEK_JAK2_25PCT_BAM="${BAM_SEEK_JAK2_DIR}/jak2_v617f_25pct_150x.bam"
+            BAM_SEEK_JAK2_28PCT_BAM="${BAM_SEEK_JAK2_DIR}/jak2_v617f_28pct_180x.bam"
         )
         target_link_libraries(bam_seek_evidence_tests PRIVATE bamseek::core)
         add_test(NAME bam_seek_evidence_tests COMMAND bam_seek_evidence_tests)

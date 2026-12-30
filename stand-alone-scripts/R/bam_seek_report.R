@@ -71,7 +71,7 @@ parse_variant <- function(line, allow_annotation = TRUE) {
       transcript <- ""
       if (grepl(":c.", words[index], fixed = TRUE)) {
         transcript <- sub(":c\\..*$", "", words[index])
-        coding_change <- sub("^.*:c\\.", "c.", words[index])
+        coding_change <- sub("^.*?:c\\.", "c.", words[index], perl = TRUE)
       } else {
         if (length(words) > 2L && startsWith(words[3L], "c.")) {
           transcript <- words[index]
@@ -281,7 +281,9 @@ samtools_view <- function(samtools, workdir, bam, region = NULL) {
     details <- paste(readLines(diagnostics, warn = FALSE), collapse = "\n")
     stop(if (nzchar(details)) details else paste("samtools view exited with status", status))
   }
-  output
+  # Tags and header comments may hold bytes that are not UTF-8 (Latin-1, say); show those
+  # bytes as <xx> so every string R handles is valid. Alignment fields themselves are ASCII.
+  iconv(output, "UTF-8", "UTF-8", sub = "byte")
 }
 
 # Calls action(view), where view(region) returns the lines of samtools view for this BAM.
@@ -1015,15 +1017,27 @@ parse_options <- function(args, variant_inputs = TRUE) {
   i <- 1L
   while (i <= length(args)) {
     flag <- args[i]
+    # Accept --flag=value as well as --flag value, as the Python scripts do.
+    inline <- NULL
+    if (grepl("^--[^=]+=", flag)) {
+      inline <- sub("^[^=]*=", "", flag)
+      flag <- sub("=.*$", "", flag)
+    }
     if (flag == "--bam") flag <- "--historical-bam"
     if (flag == "--variants") flag <- "--current-variants"
     key <- gsub("-", "_", substring(flag, 3L), fixed = TRUE)
     if (flag %in% c("--include-duplicates", "--include-secondary", "--include-supplementary")) {
+      if (!is.null(inline)) stop(paste(flag, "does not take a value"))
       options[[key]] <- TRUE
     } else if (flag %in% value_flags) {
-      i <- i + 1L
-      if (i > length(args) || !nzchar(args[i]) || startsWith(args[i], "--")) stop(paste(flag, "requires a value"))
-      value <- args[i]
+      if (is.null(inline)) {
+        i <- i + 1L
+        if (i > length(args) || !nzchar(args[i]) || startsWith(args[i], "--")) stop(paste(flag, "requires a value"))
+        value <- args[i]
+      } else {
+        if (!nzchar(inline)) stop(paste(flag, "requires a value"))
+        value <- inline
+      }
       if (flag == "--historical-bam") {
         options[[key]] <- c(options[[key]], value)
       } else if (flag %in% c("--min-mapq", "--min-baseq")) {
@@ -1058,8 +1072,14 @@ main <- function(args = commandArgs(trailingOnly = TRUE)) {
     cat(usage, "\n", sep = "")
     return(if (length(args)) 0L else 2L)
   }
+  # Usage errors exit with 2 and run errors with 1, like the Python scripts.
+  options <- tryCatch(parse_options(args), error = function(error) error)
+  if (inherits(options, "error")) {
+    message("bam_seek_report.R: ", conditionMessage(options))
+    return(2L)
+  }
   tryCatch({
-    run_report(parse_options(args))
+    run_report(options)
     0L
   }, error = function(error) {
     message("bam_seek_report.R: ", conditionMessage(error))

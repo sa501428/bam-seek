@@ -92,7 +92,10 @@ def parse_variant(line, allow_annotation=True):
             index = 1
             transcript = ""
             if ":c." in words[index]:
-                transcript, coding = words[index].split(":", 1)
+                # Split where the c. notation starts, as BAM Seek does, so a prefixed
+                # transcript such as GRCh37:NM_000001.1:c.10A>T keeps its whole name.
+                transcript, coding = words[index].split(":c.", 1)
+                coding = "c." + coding
             else:
                 if len(words) > 2 and words[2].startswith("c."):
                     transcript = words[index]
