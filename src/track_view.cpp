@@ -325,7 +325,8 @@ void TrackView::set_locus(const Locus& locus) {
     locus_ = locus;
     if (contig_changed) {
         contig_length_.reset();
-        reference_.clear();
+        // Keep the reference bases: reference_base() ignores them on another
+        // contig, and the panel does not load them again if the user returns.
         for (auto& bam : bams_) {
             bam.view.reset();
             bam.rows.clear();

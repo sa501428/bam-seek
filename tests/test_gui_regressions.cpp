@@ -6,6 +6,7 @@
 #include <QApplication>
 #include <QEvent>
 #include <QLabel>
+#include <QPlainTextEdit>
 #include <QSemaphore>
 #include <QSettings>
 #include <QTableWidget>
@@ -13,6 +14,7 @@
 #include <QTreeWidget>
 
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 
 namespace bamseek {
@@ -105,6 +107,90 @@ struct GuiRegressionTests {
         panel.request_data();
         expect(panel.tracks_->bams_[0].view && panel.tracks_->bams_[0].view->contig == "chr1",
                "returning to a cached contig left the tracks empty");
+    }
+
+    // Loads chr1, leaves for another locus, and returns while that load is
+    // still running (or, without a request, before it starts).
+    static void late_results() {
+        QTemporaryDir directory;
+        const auto fasta = directory.filePath("reference.fa");
+        std::ofstream(fasta.toStdString()) << ">chr1\n" << std::string(1000, 'A') << "\n>chr2\n" << std::string(1000, 'C') << '\n';
+        QSettings().setValue("visualization/reference_path", fasta);
+        const Locus home{"chr1", 100, 150};
+        struct Trip { Locus away; bool request; };
+        for (const auto& trip : {Trip{{"chr1", 600, 650}, true}, Trip{{"chr2", 100, 150}, true}, Trip{{"chr2", 100, 150}, false}}) {
+            VisualizationPanel panel;
+            panel.active_ = true;
+            panel.set_bams({{BAM_SEEK_QC_BAM, {}, "A", false}});
+            const auto finish = [&panel] {
+                panel.pool_.waitForDone();
+                posted_results();
+            };
+            panel.navigate(home);
+            panel.request_data();
+            finish();
+            const auto view = panel.views_[0];
+            expect(view && view->total_alignments == 2 && panel.tracks_->reference_base(120) == 'A', "chr1 did not load");
+
+            QSemaphore entered, release;
+            panel.pool_.start([&] { entered.release(); release.acquire(); });
+            entered.acquire();
+            panel.navigate(trip.away);
+            if (trip.request) panel.request_data();
+            expect(panel.tracks_->reference_base(120) != 'A' || trip.away.contig == home.contig,
+                   "chr1 reference bases were shown on chr2");
+            panel.navigate(home);
+            panel.request_data();
+            release.release();
+            finish();
+            expect(panel.tracks_->bams_[0].view == view, "a late result replaced the reads at the current locus");
+            expect(panel.tracks_->reference_base(120) == 'A', "the reference was lost after returning to a loaded locus");
+            expect(panel.pending_[0].contig.isEmpty() && panel.reference_pending_.contig.isEmpty(),
+                   "a rejected result left its request pending");
+
+            // The rejected range must still load when the user goes back to it.
+            panel.navigate(trip.away);
+            panel.request_data();
+            finish();
+            const auto away = panel.tracks_->bams_[0].view;
+            expect(away && away != view && away->contig == trip.away.contig.toStdString()
+                       && panel.tracks_->reference_base(static_cast<std::int64_t>(trip.away.start) + 10)
+                           == (trip.away.contig == "chr2" ? 'C' : 'A'),
+                   "a rejected range did not load on the next visit");
+        }
+        QSettings().remove("visualization/reference_path");
+    }
+
+    static void same_named_bams() {
+        MainWindow window;
+        const auto labels = [&window](const QStringList& paths) {
+            window.loaded_bam_paths_ = paths;
+            window.loaded_index_paths_ = QStringList(paths.size());
+            window.refresh_loaded_bams();
+            QStringList result;
+            for (const auto& path : paths) result.append(window.bam_label(path));
+            return result;
+        };
+        expect(labels({"/x/a.bam", "/y/b.bam"}) == QStringList({"a.bam", "b.bam"}), "distinct file names gained folders");
+        expect(labels({"/p/2023/s/a.bam", "/p/2024/s/a.bam", "/p/b.bam"})
+                   == QStringList({"2023/s/a.bam", "2024/s/a.bam", "b.bam"}), "same-named BAMs share a label");
+        expect(labels({"/a.bam", "/x/a.bam"}) == QStringList({"/a.bam", "x/a.bam"}), "a BAM at the root shares a label");
+        expect(labels({"https://u:p@h.org/1/a.bam?token=secret", "https://h.org/2/a.bam"})
+                   == QStringList({"1/a.bam", "2/a.bam"}), "same-named URLs share a label or expose a token");
+
+        const QStringList paths{"/p23/a.bam", "/p24/a.bam"};
+        labels(paths);
+        for (int i = 0; i < 2; ++i) {
+            VariantEvidence e;
+            e.query = {"test", "chr1", 9, "A", "G"};
+            if (i == 0) e.counts.reference_reads = 2;
+            window.last_batch_.results.emplace_back(e);
+            window.result_bam_paths_.append(paths[i]);
+            window.result_variant_origins_.push_back(VariantOrigin::current);
+        }
+        window.update_comparison_narrative();
+        expect(window.summary_text_->toPlainText().contains("not assessable in p24/a.bam"),
+               "the narrative does not say which same-named BAM was unassessable");
     }
 
     static void card_vafs() {
@@ -211,6 +297,8 @@ int main(int argc, char** argv) {
     QSettings().setValue("receiver/enabled", false);
     bamseek::GuiRegressionTests::replaced_bam();
     bamseek::GuiRegressionTests::chromosome_navigation();
+    bamseek::GuiRegressionTests::late_results();
+    bamseek::GuiRegressionTests::same_named_bams();
     bamseek::GuiRegressionTests::card_vafs();
     bamseek::GuiRegressionTests::table_vafs();
     bamseek::GuiRegressionTests::viewer_vafs();

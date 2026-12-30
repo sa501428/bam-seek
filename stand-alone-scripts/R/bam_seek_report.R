@@ -245,6 +245,13 @@ load_variants <- function(current, historical) {
     if (is.null(path)) next
     lines <- readLines(path, warn = FALSE, encoding = "UTF-8")
     for (number in seq_along(lines)) {
+      if (!validUTF8(lines[number])) {
+        # Text functions fail on such a line, so match its bytes. It spoils no other line.
+        if (!grepl("^[[:space:]]*#|NOCALL", lines[number], ignore.case = TRUE, useBytes = TRUE)) {
+          skipped <- c(skipped, sprintf("%s:%d: the line is not valid UTF-8 text", path, number))
+        }
+        next
+      }
       line <- trimws(lines[number])
       upper <- toupper(line)
       if (!nzchar(line) || startsWith(line, "#") || grepl("NOCALL", upper, fixed = TRUE) ||
@@ -883,7 +890,32 @@ write_tsv_row <- function(fields, output) {
   writeLines(enc2utf8(paste(fields, collapse = "\t")), output, useBytes = TRUE)
 }
 
-bam_name <- function(bam) basename(if (startsWith(bam, "https://")) sub("[?#].*$", "", bam) else bam)
+# The file name of each BAM, with as many parent folders as it takes to tell different BAMs apart.
+bam_labels <- function(bams) {
+  paths <- lapply(bams, function(bam) {
+    if (startsWith(bam, "https://")) {
+      bam <- sub("[?#].*$", "", substring(bam, 9L))
+      # Leave out a user name, password or port.
+      host <- tolower(sub(":[0-9]*$", "", sub("^.*@", "", sub("/.*$", "", bam))))
+      bam <- paste0(host, if (grepl("/", bam, fixed = TRUE)) sub("^[^/]*", "", bam))
+    } else if (.Platform$OS.type == "windows") {
+      bam <- chartr("\\", "/", bam)
+    }
+    parts <- strsplit(bam, "/", fixed = TRUE)[[1L]]
+    keep <- nzchar(parts) & parts != "."
+    keep[1L] <- parts[1L] != "."
+    parts[keep]
+  })
+  vapply(paths, function(path) {
+    others <- Filter(function(other) !identical(other, path), paths)
+    for (size in seq_len(length(path) - 1L)) {
+      if (!any(vapply(others, function(other) identical(tail(other, size), tail(path, size)), logical(1L)))) {
+        return(paste(tail(path, size), collapse = "/"))
+      }
+    }
+    paste(path, collapse = "/")
+  }, character(1L))
+}
 
 read_variant_counts <- function(view, query, target, contig_length, options) {
   end <- query$position - 1L + nchar(query$ref)
@@ -902,7 +934,7 @@ variant_row <- function(bam, current, query) {
     query[c("contig", "ref", "alt", metadata_fields)])
 }
 
-evaluate_bam <- function(samtools, bam, current, variants, output, options) {
+evaluate_bam <- function(samtools, bam, label, current, variants, output, options) {
   # Each result is an observation. A skipped variant has a problem and no counts.
   tryCatch(with_samtools(samtools, bam, function(view) {
     contigs <- read_contigs(view, bam)
@@ -912,14 +944,14 @@ evaluate_bam <- function(samtools, bam, current, variants, output, options) {
         read_variant_counts(view, query, target, contigs[[target]], options)
       }, unusable_variant = conditionMessage)
       if (is.character(counts)) {
-        return(list(name = bam_name(bam), current = current,
-                    problem = paste0(bam_name(bam), ": ", variant_label(query), ": ", counts)))
+        return(list(name = label, current = current,
+                    problem = paste0(label, ": ", variant_label(query), ": ", counts)))
       }
       row <- c(variant_row(bam, current, query), counts)
       write_tsv_row(unlist(row[table_fields]), output)
-      list(name = bam_name(bam), current = current, counts = counts)
+      list(name = label, current = current, counts = counts)
     })
-  }), error = function(error) stop(paste0(bam_name(bam), ": ", conditionMessage(error)), call. = FALSE))
+  }), error = function(error) stop(paste0(label, ": ", conditionMessage(error)), call. = FALSE))
 }
 
 find_samtools <- function() {
@@ -964,8 +996,10 @@ run_report <- function(options) {
   skipped <- loaded$skipped
   write_reports(options$out_prefix, table_fields, function(output) {
     bams <- c(options$current_bam, options$historical_bam)
+    labels <- bam_labels(bams)
     samples <- lapply(seq_along(bams), function(index) {
-      evaluate_bam(samtools, bams[index], !is.null(options$current_bam) && index == 1L, variants, output, options)
+      evaluate_bam(samtools, bams[index], labels[index], !is.null(options$current_bam) && index == 1L, variants, output,
+                   options)
     })
     results <- do.call(c, samples)
     skipped <<- c(skipped, unlist(lapply(results, `[[`, "problem")))

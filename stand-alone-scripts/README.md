@@ -6,7 +6,7 @@ Use the variant-report scripts for your own variant lists. Use the disease-panel
 
 Put `samtools` 1.10 or later on your `PATH` and use Python 3.10+ or R 4.0+ (`Rscript`). Each script is self-contained, so you can copy just the `.py` or `.R` file for the workflow you want. The Python scripts use the standard library, and the R scripts use base R. Neither workflow requires a BAM Seek build.
 
-Use coordinate-sorted BAMs with neighboring BAI or CSI indexes. Indexed HTTPS BAMs also work when supported by your `samtools` installation; their indexes are downloaded to a temporary directory for each BAM and removed afterwards. Use one genome build throughout a run and enter variants on that build. **The fixed disease panel requires GRCh37/hg19 BAMs.**
+Use coordinate-sorted BAMs with neighboring BAI or CSI indexes. Indexed HTTPS BAMs also work when supported by your `samtools` installation; their indexes are downloaded to a temporary directory for each BAM and removed afterwards. Use one genome build throughout a run and enter variants on that build. **The fixed disease panel requires GRCh37/hg19 BAMs.** It stops with an error when a panel chromosome in the BAM header does not have its GRCh37 length.
 
 The examples assume you are at the repository root. Replace the sample paths with your own, and create an output directory first.
 
@@ -102,11 +102,11 @@ In a repeat, the scripts use all submitted spellings of an indel to check whethe
 
 When the REF alleles leave intervening bases unknown, the gene, coding notation, and transcript (ignoring its version) must also match within 1 kb. Variants that share only a protein label such as `p.?`, or only their coding notation, stay separate.
 
-A line that cannot be parsed, such as a multiallelic VCF record or a clinical name without a genomic allele, is skipped. So is a variant whose contig is missing from a BAM or whose position is outside it; that BAM–variant pair has no TSV row. Each skipped input is printed as a warning and listed under **Not evaluated** at the end of the narrative, so check that section before relying on a report. The run fails if nothing can be evaluated, or if a BAM cannot be read.
+A line that cannot be parsed, such as a multiallelic VCF record, a clinical name without a genomic allele, or text that is not UTF-8, is skipped. So is a variant whose contig is missing from a BAM or whose position is outside it; that BAM–variant pair has no TSV row. Each skipped input is printed as a warning and listed under **Not evaluated** at the end of the narrative, so check that section before relying on a report. The run fails if nothing can be evaluated, or if a BAM cannot be read.
 
 ### Read the variant-report output
 
-The TSV includes REF, ALT, and OTHER read and molecule counts, total and informative depths, REF and ALT strand counts, and alignment-filter counts. VAFs are fractions from 0 to 1, with `NA` for zero informative depth. The `bam` column identifies the supplied path or URL.
+The TSV includes REF, ALT, and OTHER read and molecule counts, total and informative depths, REF and ALT strand counts, and alignment-filter counts. VAFs are fractions from 0 to 1, with `NA` for zero informative depth. The `bam` column identifies the supplied path or URL. The narrative uses file names, and adds parent folders when two BAMs have the same file name, such as `2023/tumor.bam` and `2024/tumor.bam`.
 
 The narrative reports prior ALT evidence for current-only variants. It reports zero ALT reads across all historical samples only when every historical BAM has REF support and no ALT reads. When coverage is incomplete, the report identifies unassessable BAMs. If every historical lookup fails, it says that no previous sample could be evaluated. With a current BAM, it also summarizes evidence for historical-only variants in that BAM. The report makes no claim about assay noise, calling thresholds, VAF changes or when a variant arose.
 
@@ -188,7 +188,6 @@ The panel TSV includes the usual counts, plus `genome_build`, `disease_groups`, 
 | `other_only` | The counted reads supported neither REF nor ALT. |
 | `no_callable_reads` | Zero REF, ALT, or OTHER reads passed the counting rules. |
 | `contig_unavailable` | The BAM header lacks the contig or its aliases are ambiguous. Count fields are `NA`. |
-| `out_of_bounds` | The hotspot’s REF span is beyond the contig length in the BAM header. Count fields are `NA`. |
 
 For example, select rows with observed ALT reads while keeping the complete TSV for coverage review.
 

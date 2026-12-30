@@ -101,6 +101,8 @@ private:
 
     void build_ui();
     void install_shortcuts();
+    // Whether a loaded range holds everything the current locus shows.
+    [[nodiscard]] bool covers_locus(const LoadedRange& range, const QString& filters, const QString& source) const;
     void request_data();
     void load_reference(const QString& contig, std::int64_t start, std::int64_t end);
     void load_genes();

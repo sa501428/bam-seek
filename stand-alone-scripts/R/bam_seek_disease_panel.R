@@ -23,6 +23,10 @@ disease_groups <- c(
   "Mastocytosis, core-binding-factor leukemia, or eosinophilia"
 )
 
+# The panel's contigs in GRCh37/hg19. Other genome builds have other lengths.
+grch37_lengths <- c("1" = 249250621, "2" = 243199373, "3" = 198022430, "4" = 191154276, "7" = 159138663,
+                    "9" = 141213431, "15" = 102531392, "17" = 81195210, "19" = 59128983)
+
 panel_hotspots <- function() {
   records <- c(
     "7|140453136|A|T|BRAF|c.1799T>A|p.V600E|hotspot|1,2,3,5",
@@ -539,7 +543,32 @@ write_tsv_row <- function(fields, output) {
   writeLines(enc2utf8(paste(fields, collapse = "\t")), output, useBytes = TRUE)
 }
 
-bam_name <- function(bam) basename(if (startsWith(bam, "https://")) sub("[?#].*$", "", bam) else bam)
+# The file name of each BAM, with as many parent folders as it takes to tell different BAMs apart.
+bam_labels <- function(bams) {
+  paths <- lapply(bams, function(bam) {
+    if (startsWith(bam, "https://")) {
+      bam <- sub("[?#].*$", "", substring(bam, 9L))
+      # Leave out a user name, password or port.
+      host <- tolower(sub(":[0-9]*$", "", sub("^.*@", "", sub("/.*$", "", bam))))
+      bam <- paste0(host, if (grepl("/", bam, fixed = TRUE)) sub("^[^/]*", "", bam))
+    } else if (.Platform$OS.type == "windows") {
+      bam <- chartr("\\", "/", bam)
+    }
+    parts <- strsplit(bam, "/", fixed = TRUE)[[1L]]
+    keep <- nzchar(parts) & parts != "."
+    keep[1L] <- parts[1L] != "."
+    parts[keep]
+  })
+  vapply(paths, function(path) {
+    others <- Filter(function(other) !identical(other, path), paths)
+    for (size in seq_len(length(path) - 1L)) {
+      if (!any(vapply(others, function(other) identical(tail(other, size), tail(path, size)), logical(1L)))) {
+        return(paste(tail(path, size), collapse = "/"))
+      }
+    }
+    paste(path, collapse = "/")
+  }, character(1L))
+}
 
 read_variant_counts <- function(view, query, target, contig_length, options) {
   end <- query$position - 1L + nchar(query$ref)
@@ -664,21 +693,31 @@ hotspot_status <- function(counts) {
   "no_callable_reads"
 }
 
-scan_bam <- function(samtools, bam, current, hotspots, options, fields, output) {
+# Refuse a BAM on another build: its reads at these positions say nothing about the hotspots.
+check_genome_build <- function(contigs) {
+  for (name in names(grch37_lengths)) {
+    target <- resolve_contig(name, names(contigs), required = FALSE)
+    if (!is.null(target) && contigs[[target]] != grch37_lengths[[name]]) {
+      stop(sprintf(paste("the disease panel requires a GRCh37/hg19 BAM, but %s is %.0f bases long",
+                         "in this BAM and %.0f in GRCh37"), target, contigs[[target]], grch37_lengths[[name]]))
+    }
+  }
+}
+
+scan_bam <- function(samtools, bam, label, current, hotspots, options, fields, output) {
   statuses <- c(alt_reads_observed = 0L, no_alt_reads = 0L, other_only = 0L,
-                no_callable_reads = 0L, contig_unavailable = 0L, out_of_bounds = 0L)
+                no_callable_reads = 0L, contig_unavailable = 0L)
   alternate_items <- character()
   queried <- FALSE
   tryCatch(with_samtools(samtools, bam, function(view) {
     contigs <- read_contigs(view, bam)
     if (!length(contigs)) stop("BAM header has no reference contigs")
+    check_genome_build(contigs)
     for (query in hotspots) {
       target <- resolve_contig(query$contig, names(contigs), required = FALSE)
       counts <- NULL
       if (is.null(target)) {
         status <- "contig_unavailable"
-      } else if (query$position - 1 + nchar(query$ref) > contigs[[target]]) {
-        status <- "out_of_bounds"
       } else {
         counts <- read_variant_counts(view, query, target, contigs[[target]], options)
         queried <<- TRUE
@@ -693,14 +732,14 @@ scan_bam <- function(samtools, bam, current, hotspots, options, fields, output) 
     }
     # Even a BAM without panel contigs must be indexed.
     if (!queried) view(sprintf("{%s}:1-1", names(contigs)[1L]))
-  }), error = function(error) stop(paste0(bam_name(bam), ": ", conditionMessage(error)), call. = FALSE))
+  }), error = function(error) stop(paste0(label, ": ", conditionMessage(error)), call. = FALSE))
 
-  title <- paste0(bam_name(bam), if (current) " (current)" else " (historical)")
+  title <- paste0(label, if (current) " (current)" else " (historical)")
   summary <- sprintf(
     paste0("Hotspots with ALT reads: %d; REF reads and zero ALT reads: %d; OTHER reads only: %d; ",
-           "no callable reads: %d; contig unavailable: %d; outside contig bounds: %d."),
+           "no callable reads: %d; contig unavailable: %d."),
     statuses[["alt_reads_observed"]], statuses[["no_alt_reads"]], statuses[["other_only"]],
-    statuses[["no_callable_reads"]], statuses[["contig_unavailable"]], statuses[["out_of_bounds"]]
+    statuses[["no_callable_reads"]], statuses[["contig_unavailable"]]
   )
   paste(c(title, summary, alternate_items), collapse = "\n")
 }
@@ -711,9 +750,10 @@ run_panel <- function(options) {
   fields <- c(table_fields, "genome_build", "disease_groups", "status")
   write_reports(options$out_prefix, fields, function(output) {
     bams <- c(options$current_bam, options$historical_bam)
+    labels <- bam_labels(bams)
     summaries <- vapply(seq_along(bams), function(index) {
       current <- !is.null(options$current_bam) && index == 1L
-      scan_bam(samtools, bams[index], current, hotspots, options, fields, output)
+      scan_bam(samtools, bams[index], labels[index], current, hotspots, options, fields, output)
     }, character(1L))
     paste(c(
       sprintf("BAM Seek disease panel (GRCh37/hg19) \u2014 %d hotspots, %d disease groups.", length(hotspots), length(disease_groups)),

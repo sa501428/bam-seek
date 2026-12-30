@@ -58,6 +58,8 @@ private:
     void remove_selected_bams();
     void clear_loaded_bams();
     void refresh_loaded_bams();
+    // The BAM's file name, with parent folders when another loaded BAM shares it.
+    [[nodiscard]] QString bam_label(const QString& path) const;
     void set_current_bam(QListWidgetItem* changed_item);
     void clear_results();
     // What a calculation run covers: the entered variants, the fixed
@@ -210,6 +212,7 @@ private:
     BatchEvidence last_batch_;
     FilterSettings last_filters_;
     QStringList loaded_bam_paths_;
+    QHash<QString, QString> bam_labels_;  // Set by refresh_loaded_bams().
     QStringList loaded_index_paths_;
     QStringList preparing_bam_paths_;
     QStringList queued_receiver_bams_;

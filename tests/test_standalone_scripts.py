@@ -79,7 +79,7 @@ def main():
         assert expected in narrative and "20/40 consensus reads" in narrative, narrative
         assert not any(claim in narrative for claim in ("noise", "threshold", "abundance", "de novo")), narrative
 
-    header = b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr9\tLN:6000000\n@CO\tcaf\xe9\n"
+    header = b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr9\tLN:141213431\n@CO\tcaf\xe9\n"
     read = b"r1\t0\tchr9\t101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\n"
     write_bam("small.bam", header + read)
 
@@ -107,7 +107,7 @@ def main():
 
     # Unusable inputs are reported and skipped; a shared protein label does not merge variants.
     Path("mixed.txt").write_text("chr9 105 . A G,T\nTP53 c.1+1G>A p.? 9:110 A>G\nTP53 c.9+1G>A p.? 9:120 A>G\n"
-                                 "chr9 110 A G\nchrX 5 A G\nchr9 7000000 A G\n")
+                                 "chr9 110 A G\nchrX 5 A G\nchr9 142000000 A G\n")
     for environment in ({}, {"LC_ALL": "C"}):
         status, rows, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "mixed.txt",
                                          env=environment)
@@ -168,6 +168,36 @@ def main():
     _, _, narrative, _ = run("bam_seek_report", "--current-bam", "other.bam", "--bam", "small.bam",
                              "--historical-variants", "one.txt")
     assert "could not be evaluated in the current sample" in narrative, narrative
+
+    # The panel positions mean nothing on another genome build, whatever the reads there show.
+    grch38 = b"@SQ\tSN:7\tLN:159345973\n@SQ\tSN:9\tLN:138394717\n"
+    write_bam("grch38.bam", grch38 + b"r1\t0\t7\t140453101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\n")
+    for bams in (["--bam", "grch38.bam"], ["--current-bam", "small.bam", "--bam", "grch38.bam"]):
+        status, rows, _, stderr = run("bam_seek_disease_panel", *bams)
+        assert status == 1 and not rows and "grch38.bam: the disease panel requires a GRCh37/hg19 BAM" in stderr, stderr
+        assert "9 is 138394717 bases long" in stderr or "7 is 159345973 bases long" in stderr, stderr
+
+    # BAMs with the same file name are told apart by their folders.
+    for folder, text in (("p23", header + read), ("p24", header)):
+        for parent in (folder, f"{folder}/s"):
+            Path(parent).mkdir()
+            write_bam(f"{parent}/a.bam", text)
+    Path("single.txt").write_text("chr9 110 A G\n")
+    for bams, missing in ((["p23/a.bam", "p24/a.bam"], "p24/a.bam"), (["p23/s/a.bam", "p24/s/a.bam"], "p24/s/a.bam"),
+                          (["small.bam", "./p24/a.bam"], "a.bam"), (["p23/a.bam", os.path.abspath("p24/a.bam")], "p24/a.bam")):
+        flags = [part for bam in bams for part in ("--bam", bam)]
+        _, rows, narrative, _ = run("bam_seek_report", *flags, "--variants", "single.txt")
+        assert f"not assessable in {missing})" in narrative and [row["bam"] for row in rows] == bams, narrative
+        _, _, narrative, _ = run("bam_seek_disease_panel", *flags)
+        assert f"\n{missing} (historical)\n" in narrative, narrative
+
+    # A line that is not UTF-8 is skipped without losing the others.
+    Path("latin.txt").write_bytes(b"\xef\xbb\xbf# caf\xe9\nG\xe9ne c.1A>G chr9:105 A>G\n\xe9 nocall\nchr9 110 A G\r\nG\xc3\xa9ne c.2A>G chr9:112 A>G\n")
+    status, rows, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "latin.txt")
+    assert status == 0 and [(row["position"], row["gene"]) for row in rows] == [("110", ""), ("112", "G\u00e9ne")], rows
+    assert narrative.count("\n- ") == 1 and "\n- latin.txt:2: the line is not valid UTF-8 text" in narrative, narrative
+    Path("latin.txt").write_bytes(b"\xe9\n")
+    assert run("bam_seek_report", "--bam", "small.bam", "--variants", "latin.txt")[0] == 1
 
     # Cleaning up must not expand wildcards in the output prefix.
     for language, command in LANGUAGES.items():

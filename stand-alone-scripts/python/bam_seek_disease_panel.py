@@ -61,6 +61,11 @@ HOTSPOTS = (
     ("9", 133748283, "C", "T", "ABL1", "c.944C>T", "p.T315I", "hotspot", (10,)),
     ("4", 55599321, "A", "T", "KIT", "c.2447A>T", "p.D816V", "hotspot", (11,)),
 )
+# The panel's contigs in GRCh37/hg19. Other genome builds have other lengths.
+GRCH37_LENGTHS = {
+    "1": 249250621, "2": 243199373, "3": 198022430, "4": 191154276, "7": 159138663,
+    "9": 141213431, "15": 102531392, "17": 81195210, "19": 59128983,
+}
 PANEL_FIELDS = (*TABLE_FIELDS, "genome_build", "disease_groups", "status")
 
 
@@ -481,8 +486,21 @@ def evidence_item(variant, counts):
     return f"{annotated_name(variant)} ({', '.join(details)})"
 
 
-def bam_name(bam):
-    return Path(urlsplit(bam).path if bam.startswith("https://") else bam).name
+def bam_labels(bams):
+    """The file name of each BAM, with as many parent folders as it takes to tell different BAMs apart."""
+    paths = []
+    for bam in bams:
+        url = urlsplit(bam) if bam.startswith("https://") else None
+        parts = (f"{url.hostname}{url.path}" if url else Path(bam).as_posix()).split("/")
+        paths.append(tuple(part for i, part in enumerate(parts) if part or i == 0))
+
+    def label(path):
+        for size in range(1, len(path)):
+            if all(other == path or other[-size:] != path[-size:] for other in paths):
+                return "/".join(path[-size:])
+        return "/".join(path)
+
+    return [label(path) for path in paths]
 
 
 def read_variant_counts(view, variant, target, contig_length, options):
@@ -575,7 +593,16 @@ def hotspot_status(counts):
     return "no_callable_reads"
 
 
-def scan_bam(samtools, bam, current, options, writer):
+def check_genome_build(contigs):
+    """Refuse a BAM on another build: its reads at these positions say nothing about the hotspots."""
+    for name, expected in GRCH37_LENGTHS.items():
+        target = resolve_contig(name, contigs, required=False)
+        if target is not None and contigs[target] != expected:
+            raise ValueError(f"the disease panel requires a GRCh37/hg19 BAM, but {target} is {contigs[target]} bases long "
+                             f"in this BAM and {expected} in GRCh37")
+
+
+def scan_bam(samtools, bam, label, current, options, writer):
     statuses, alternate_items = Counter(), []
     queried = False
     try:
@@ -583,6 +610,7 @@ def scan_bam(samtools, bam, current, options, writer):
             contigs = read_contigs(view, bam)
             if not contigs:
                 raise ValueError("BAM header has no reference contigs")
+            check_genome_build(contigs)
             for contig, pos, ref, alt, gene, coding, protein, variant_type, group_ids in HOTSPOTS:
                 query = Variant(contig, pos, ref, alt, gene=gene, coding_change=coding,
                                 protein_change=protein, variant_type=variant_type, origin="panel")
@@ -591,8 +619,6 @@ def scan_bam(samtools, bam, current, options, writer):
                 counts = None
                 if target is None:
                     status = "contig_unavailable"
-                elif query.start + len(ref) > contigs[target]:
-                    status = "out_of_bounds"
                 else:
                     counts = read_variant_counts(view, query, target, contigs[target], options)
                     queried = True
@@ -610,15 +636,14 @@ def scan_bam(samtools, bam, current, options, writer):
                 # Even a BAM without panel contigs must be indexed.
                 view(f"{{{next(iter(contigs))}}}:1-1")
     except (OSError, ValueError) as error:
-        raise ValueError(f"{bam_name(bam)}: {error}") from error
+        raise ValueError(f"{label}: {error}") from error
 
     role = "current" if current else "historical"
-    title = f"{bam_name(bam)} ({role})"
+    title = f"{label} ({role})"
     summary = (
         f"Hotspots with ALT reads: {statuses['alt_reads_observed']}; "
         f"REF reads and zero ALT reads: {statuses['no_alt_reads']}; OTHER reads only: {statuses['other_only']}; "
-        f"no callable reads: {statuses['no_callable_reads']}; contig unavailable: {statuses['contig_unavailable']}; "
-        f"outside contig bounds: {statuses['out_of_bounds']}."
+        f"no callable reads: {statuses['no_callable_reads']}; contig unavailable: {statuses['contig_unavailable']}."
     )
     return "\n".join([title, summary, *alternate_items])
 
@@ -628,10 +653,9 @@ def run_panel(options):
 
     def write_counts(writer):
         summaries = [f"BAM Seek disease panel (GRCh37/hg19) — {len(HOTSPOTS)} hotspots, {len(DISEASE_GROUPS)} disease groups."]
-        if options.current_bam:
-            summaries.append(scan_bam(samtools, options.current_bam, True, options, writer))
-        for bam in options.historical_bam:
-            summaries.append(scan_bam(samtools, bam, False, options, writer))
+        bams = [(bam, True) for bam in (options.current_bam,) if bam] + [(bam, False) for bam in options.historical_bam]
+        for (bam, is_current), label in zip(bams, bam_labels([bam for bam, _ in bams])):
+            summaries.append(scan_bam(samtools, bam, label, is_current, options, writer))
         summaries.append("TP53 whole-gene review is pipeline-managed and is not a manual hotspot check.")
         return "\n\n".join(summaries)
 

@@ -8,7 +8,7 @@
 @SQ	SN:shift_hom	LN:1600
 @SQ	SN:shift_nomd	LN:1600
 @SQ	SN:not_shift	LN:1600
-@SQ	SN:chr9	LN:139391000
+@SQ	SN:chr9	LN:141213431
 anchor_end	0	chr9	97	60	4M	*	0	0	AAAA	IIII
 anchor_clip	0	chr9	97	60	4M1S	*	0	0	AAAAT	IIIII
 anchor_ref	0	chr9	97	60	5M	*	0	0	AAAAA	IIIII

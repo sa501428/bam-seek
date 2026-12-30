@@ -244,12 +244,15 @@ def load_variants(current, historical, skipped):
     for origin, path in (("current", current), ("historical", historical)):
         if not path:
             continue
-        with open(path, encoding="utf-8-sig") as source:
+        # Bytes that are not UTF-8 become surrogates, so that they spoil only their own line.
+        with open(path, encoding="utf-8-sig", errors="surrogateescape") as source:
             for number, raw_line in enumerate(source, 1):
                 line = raw_line.strip()
                 if not line or line.startswith("#") or "NOCALL" in line.upper() or line.upper() in ("IGV", "ADD"):
                     continue
                 try:
+                    if re.search("[\ud800-\udfff]", line):
+                        raise ValueError("the line is not valid UTF-8 text")
                     query = parse_variant(line)
                 except ValueError as error:
                     skipped.append(f"{path}:{number}: {error}")
@@ -776,8 +779,21 @@ def comparison_narrative(variants, observations):
     return "\n\n".join(paragraphs) or "No comparison-specific narrative was generated."
 
 
-def bam_name(bam):
-    return Path(urlsplit(bam).path if bam.startswith("https://") else bam).name
+def bam_labels(bams):
+    """The file name of each BAM, with as many parent folders as it takes to tell different BAMs apart."""
+    paths = []
+    for bam in bams:
+        url = urlsplit(bam) if bam.startswith("https://") else None
+        parts = (f"{url.hostname}{url.path}" if url else Path(bam).as_posix()).split("/")
+        paths.append(tuple(part for i, part in enumerate(parts) if part or i == 0))
+
+    def label(path):
+        for size in range(1, len(path)):
+            if all(other == path or other[-size:] != path[-size:] for other in paths):
+                return "/".join(path[-size:])
+        return "/".join(path)
+
+    return [label(path) for path in paths]
 
 
 def read_variant_counts(view, variant, target, contig_length, options):
@@ -798,7 +814,7 @@ def variant_row(bam, is_current, variant):
     return row
 
 
-def evaluate_bam(samtools, bam, is_current, variants, observations, skipped, writer, options):
+def evaluate_bam(samtools, bam, label, is_current, variants, observations, skipped, writer, options):
     try:
         with open_samtools(samtools, bam) as view:
             contigs = read_contigs(view, bam)
@@ -807,14 +823,14 @@ def evaluate_bam(samtools, bam, is_current, variants, observations, skipped, wri
                     target = resolve_contig(variant.contig, contigs)
                     counts = read_variant_counts(view, variant, target, contigs[target], options)
                 except UnusableVariant as error:
-                    skipped.append(f"{bam_name(bam)}: {variant_label(variant)}: {error}")
-                    samples.append((bam_name(bam), is_current, None))
+                    skipped.append(f"{label}: {variant_label(variant)}: {error}")
+                    samples.append((label, is_current, None))
                     continue
-                samples.append((bam_name(bam), is_current, counts))
+                samples.append((label, is_current, counts))
                 row = variant_row(bam, is_current, variant)
                 writer.writerow([row[field] if field in row else counts[field] for field in TABLE_FIELDS])
     except (OSError, ValueError) as error:
-        raise ValueError(f"{bam_name(bam)}: {error}") from error
+        raise ValueError(f"{label}: {error}") from error
 
 
 def find_samtools():
@@ -856,10 +872,9 @@ def run_report(options):
     observations = [[] for _ in variants]
 
     def write_counts(writer):
-        if options.current_bam:
-            evaluate_bam(samtools, options.current_bam, True, variants, observations, skipped, writer, options)
-        for bam in options.historical_bam:
-            evaluate_bam(samtools, bam, False, variants, observations, skipped, writer, options)
+        bams = [(bam, True) for bam in (options.current_bam,) if bam] + [(bam, False) for bam in options.historical_bam]
+        for (bam, is_current), label in zip(bams, bam_labels([bam for bam, _ in bams])):
+            evaluate_bam(samtools, bam, label, is_current, variants, observations, skipped, writer, options)
         if all(counts is None for samples in observations for _, _, counts in samples):
             raise ValueError("\n".join(["no variant could be evaluated", *skipped]))
         narrative = comparison_narrative(variants, observations)

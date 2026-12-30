@@ -738,6 +738,12 @@ void VisualizationPanel::choose_reference() {
     request_data();
 }
 
+bool VisualizationPanel::covers_locus(const LoadedRange& range, const QString& filters, const QString& source) const {
+    const auto& locus = tracks_->locus();
+    return locus.valid() && range.covers(locus.contig, static_cast<std::int64_t>(std::floor(locus.start)),
+                                         static_cast<std::int64_t>(std::ceil(locus.end)), filters, source);
+}
+
 void VisualizationPanel::request_data() {
     if (!active_) return;
     const auto locus = tracks_->locus();
@@ -806,6 +812,11 @@ void VisualizationPanel::request_data() {
                 if (!self || i >= self->serials_.size() || self->serials_[i] != serial
                     || self->bams_[static_cast<qsizetype>(i)].path != bam.path
                     || self->bams_[static_cast<qsizetype>(i)].index_path != bam.index_path) return;
+                if (self->covers_locus(self->loaded_[i], self->filters_key(), {})) {
+                    // The user came back to reads that are already loaded. Keep them.
+                    self->pending_[i] = {};
+                    return;
+                }
                 self->loaded_[i] = view ? requested : LoadedRange{};
                 self->pending_[i] = {};
                 self->views_[i] = view;
@@ -847,6 +858,10 @@ void VisualizationPanel::load_reference(const QString& contig, const std::int64_
         }
         QMetaObject::invokeMethod(qApp, [self, contig, start, bases = std::move(bases), error, serial]() mutable {
             if (!self || serial != self->reference_serial_) return;
+            if (self->covers_locus(self->reference_loaded_, {}, self->reference_uri())) {
+                self->reference_pending_ = {};
+                return;
+            }
             self->reference_loaded_ = self->reference_pending_;
             self->reference_pending_ = {};
             if (!error.isEmpty()) {

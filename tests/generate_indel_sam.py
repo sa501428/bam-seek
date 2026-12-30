@@ -118,7 +118,7 @@ def main():
         out.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
     shifted_header, shifted = shifted_reads()
     out += shifted_header
-    out.append("@SQ\tSN:chr9\tLN:139391000")
+    out.append("@SQ\tSN:chr9\tLN:141213431")
     # A>AT at 100 requires the right flank for REF. For the shifted NOTCH1
     # deletion, only the MD tag supplies the deleted AG after filtering.
     out.extend([
