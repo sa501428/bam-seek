@@ -583,7 +583,10 @@ void VisualizationPanel::rebuild_variant_list() {
                     child->setToolTip(0, QString("%1 · REF %2 · ALT %3 · OTHER/N %4 · ALT F/R %5/%6%7")
                         .arg(bam.name).arg(e.reference).arg(e.alternate).arg(e.other).arg(e.alternate_forward)
                         .arg(e.alternate_reverse)
-                        .arg(e.molecules_available ? QString(" · molecule VAF %1").arg(percent(e.molecule_vaf)) : QString()));
+                        .arg(e.molecules_available
+                                 ? QString(" · ALT molecules %1/%2 · molecule VAF %3").arg(e.alternate_molecules)
+                                       .arg(e.alternate_molecules + e.reference_molecules).arg(percent(e.molecule_vaf))
+                                 : QString()));
                 }
                 if (b == histogram_bam_ && key == active_key_) {
                     auto child_font = child->font(0);

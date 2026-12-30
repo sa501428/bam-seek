@@ -2066,9 +2066,15 @@ void MainWindow::start_run(const RunKind kind) {
                 return QString("Skipped: no reads cover this position in the current BAM (fewer than %1 ALT molecules; see Settings)")
                     .arg(*skip_minimum);
             }
-            return QString("Skipped: the current BAM has %1 ALT molecule%2, fewer than %3 (see Settings)")
-                .arg(current.counts.alternate_molecules).arg(current.counts.alternate_molecules == 1 ? "" : "s")
-                .arg(*skip_minimum);
+            // Reads first, as everywhere else; molecules only beside ALT reads.
+            const auto& counts = current.counts;
+            auto have = QString("%1/%2 ALT reads").arg(counts.alternate_reads).arg(counts.informative_read_depth());
+            if (counts.alternate_reads > 0 || counts.alternate_molecules > 0) {
+                have += QString(" and %1 ALT molecule%2").arg(counts.alternate_molecules)
+                    .arg(counts.alternate_molecules == 1 ? "" : "s");
+            }
+            return QString("Skipped: the current BAM has %1; historical BAMs are looked up at %2 or more ALT molecules "
+                           "(see Settings)").arg(have).arg(*skip_minimum);
         };
 
         std::vector<EvidenceJob> evidence_jobs;

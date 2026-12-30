@@ -87,8 +87,11 @@ std::string evidence_item(const VariantEvidence& evidence, const bool force_zero
     }
     details.push_back(std::to_string(force_zero_reads ? 0 : counts.alternate_reads) + '/'
         + std::to_string(counts.alternate_reads + counts.reference_reads) + " consensus reads");
-    // With no ALT reads there can be no ALT molecules, so the count adds nothing.
-    if (include_molecules && counts.alternate_reads > 0) {
+    // Molecules are always given beside the reads, never alone, and only when
+    // there is ALT evidence: with no ALT reads or molecules the count adds nothing.
+    const bool alternate_evidence = counts.alternate_reads > 0
+        || (evidence.molecule_counts_available && counts.alternate_molecules > 0);
+    if (include_molecules && alternate_evidence) {
         const auto molecules = evidence.molecule_counts_available
             ? std::to_string(counts.alternate_molecules) : std::string("N/A");
         details.push_back(molecules + (molecules == "1" ? " molecule" : " molecules"));

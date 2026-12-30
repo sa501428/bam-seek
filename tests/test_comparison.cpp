@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <regex>
 #include <string_view>
 
 namespace {
@@ -35,6 +36,23 @@ std::size_t occurrences(const std::string& text, const std::string_view needle) 
         offset += needle.size();
     }
     return count;
+}
+
+// Every evidence count gives reads; molecules appear only right after the
+// reads, always when there are ALT reads, and otherwise only for a nonzero
+// ALT molecule count. Returns what breaks the rule.
+std::string count_rule_violation(const std::string& text) {
+    static const std::regex count(R"((\d+)/(\d+) consensus reads(, (\d+|N/A) molecules?)?)");
+    std::size_t molecule_counts = 0;
+    for (auto match = std::sregex_iterator(text.begin(), text.end(), count); match != std::sregex_iterator(); ++match) {
+        const bool alternate = std::stoi((*match)[1].str()) > 0;
+        const bool molecules = (*match)[3].matched;
+        if (alternate && !molecules) return "ALT reads without molecules: " + match->str();
+        if (!alternate && molecules && (*match)[4].str() == "0") return "0 molecules for 0 ALT reads: " + match->str();
+        molecule_counts += molecules ? 1 : 0;
+    }
+    if (occurrences(text, "molecule") != molecule_counts) return "a molecule count without its read count";
+    return {};
 }
 
 }  // namespace
@@ -153,6 +171,24 @@ int main() {
         || narrative.find("An automated review in BAM-Seek of sequence reads") == std::string::npos) {
         std::cerr << "Review wording failed\n" << narrative << '\n';
         return EXIT_FAILURE;
+    }
+
+    // An ALT molecule with no ALT read left (all its reads fell to OTHER/N)
+    // still counts as seen, and its molecule count is given beside the reads.
+    const auto molecule_only_evidence = bamseek::comparison_narrative({
+        evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 120, 1),
+    });
+    if (molecule_only_evidence.find("TET2 c.5162T>G (p.L1721W, 0/120 consensus reads, 1 molecule) mutation is seen only below the level of noise") == std::string::npos) {
+        std::cerr << "Molecule-only evidence wording failed\n" << molecule_only_evidence << '\n';
+        return EXIT_FAILURE;
+    }
+
+    for (const auto* text : {&narrative, &plural_narrative, &low_level_narrative, &multi_sample_narrative,
+                             &reads_only_narrative, &uncovered_narrative, &only_uncovered, &molecule_only_evidence}) {
+        if (const auto problem = count_rule_violation(*text); !problem.empty()) {
+            std::cerr << "Read/molecule count rule failed: " << problem << '\n' << *text << '\n';
+            return EXIT_FAILURE;
+        }
     }
 
     bamseek::PhaseEvidence cis_phase;
