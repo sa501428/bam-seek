@@ -18,7 +18,7 @@ jobs:
     # keeps working when GitHub retires an older version (as it did macos-14).
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install dependencies
         run: brew install cmake htslib pkg-config qt
@@ -29,10 +29,14 @@ jobs:
       - name: Check the DMG is self-contained
         run: ./scripts/check-macos-dmg.sh build-package-macos/packages/*.dmg
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bam-seek-macos
-          path: build-package-macos/packages/*
+          # Only the installer and its checksum: packages/ also holds CPack's
+          # _CPack_Packages staging copy of the whole app.
+          path: |
+            build-package-macos/packages/*.dmg
+            build-package-macos/packages/*.sha256
           if-no-files-found: error
 
   windows:
@@ -42,7 +46,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: msys2/setup-msys2@v2
         with:
@@ -84,10 +88,13 @@ jobs:
             compgen -G "staging/$pattern" >/dev/null || { echo "Missing $pattern"; exit 1; }
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bam-seek-windows
-          path: build-package-windows/packages/*
+          path: |
+            build-package-windows/packages/*.exe
+            build-package-windows/packages/*.msi
+            build-package-windows/packages/*.sha256
           if-no-files-found: error
 
   release:
@@ -98,10 +105,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: packages
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: packages/*
