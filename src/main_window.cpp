@@ -1629,8 +1629,9 @@ void MainWindow::start_bam_preparation(const QStringList& pending, const bool cl
         QThreadPool pool;
         pool.setMaxThreadCount(std::clamp(QThread::idealThreadCount(), 1, 8));
         QtConcurrent::blockingMap(&pool, order, [&](const qsizetype i) {
-            const auto& bam = candidates[i];
-            const auto& index = candidate_indexes[i];
+            // Not operator[]: it can detach the shared lists, which is a data race here.
+            const auto& bam = candidates.at(i);
+            const auto& index = candidate_indexes.at(i);
             auto& slot = opened[static_cast<std::size_t>(i)];
             try {
                 igv::Resource resource{.uri = bam.toStdString()};

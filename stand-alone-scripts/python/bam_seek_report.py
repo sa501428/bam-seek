@@ -680,8 +680,8 @@ def historical_paragraph(groups):
         sentences.append("An automated investigation in BAM-Seek does NOT identify the previously reported "
                          + mutations(absent) + ".")
     if detected:
-        verb = "are" if len(detected) > 1 else "is"
-        sentences.append(f"{opening('the')} previously reported {mutations(detected)} {verb} seen only below the level of noise of the assay.")
+        verb = "have" if len(detected) > 1 else "has"
+        sentences.append(f"{opening('the')} previously reported {mutations(detected)} {verb} ALT evidence in the current sample.")
     if uncovered:
         sentences.append(f"{opening('no')} reads in the current sample cover the previously reported {mutations(uncovered)}, "
                          f"so {pronoun(uncovered)} could not be assessed.")
@@ -747,13 +747,10 @@ def comparison_narrative(variants, observations):
     if lost:
         paragraphs.append(historical_paragraph(lost))
     if detected:
-        ending = (
-            " variants reported in the current sample were present previously, but at VAFs below the validated threshold for calling variants and, therefore, were not reported at those times. Accordingly, their presence now represents an increase in relative abundance, but not de novo new mutations for this patient."
-            if len(detected) > 1 else
-            " variant reported in the current sample was present previously, but at a VAF below the validated threshold for calling a variant and, therefore, was not reported at that time. Accordingly, its presence now represents an increase in relative abundance, but not a de novo new mutation for this patient."
-        )
-        paragraphs.append("Current variants with prior sub-threshold evidence — An automated review in BAM-Seek of sequence reads from "
-                          "previous samples from this patient shows that the " + natural_list(detected) + ending)
+        # State the evidence only: no calling threshold or change in VAF is assessed here.
+        ending = (" variants" if len(detected) > 1 else " variant") + " reported in the current sample."
+        paragraphs.append("Current variants with prior ALT evidence — An automated review in BAM-Seek of sequence reads from "
+                          "previous samples from this patient finds prior ALT evidence for the " + natural_list(detected) + ending)
     if absent:
         ending = (
             " variants reported in the current sample were not present and, therefore, their presence in the current sample represents new mutations for this patient."

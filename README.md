@@ -56,7 +56,7 @@ Each BAM and variant receives a separate result row containing:
 - ALT molecule count and informative molecule depth
 - molecule VAF: `ALT molecules / (REF molecules + ALT molecules)`
 - OTHER/N reads and ambiguous paired fragments, which are reported but excluded from the VAF denominators
-- a copy-ready comparison narrative that calls a variant new only when every historical BAM has REF reads and no ALT reads for it. If all historical lookups fail, the narrative names the affected BAMs and says that no previous sample could be evaluated.
+- a copy-ready comparison narrative that calls a variant new only when every historical BAM has REF reads and no ALT reads for it. If all historical lookups fail, the narrative names the affected BAMs and says that no previous sample could be evaluated. Any ALT read or molecule is stated as ALT evidence with its read counts; the narrative applies no VAF cutoff and does not judge whether that evidence is noise.
 
 Every variant row groups **Copy identifier**, **Open IGV**, and **External resources** actions. **Open IGV** switches to the **Visualization** tab, selects that variant, and focuses that row's BAM; the disease panel's **Open IGV** buttons do the same with the panel's variant list.
 

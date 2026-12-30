@@ -746,9 +746,9 @@ historical_paragraph <- function(groups) {
                         mutations(absent), ".")
   }
   if (length(detected)) {
-    verb <- if (length(detected) > 1L) "are" else "is"
+    verb <- if (length(detected) > 1L) "have" else "has"
     sentences <- c(sentences, paste0(opening("the", "The"), " previously reported ", mutations(detected), " ", verb,
-                                     " seen only below the level of noise of the assay."))
+                                     " ALT evidence in the current sample."))
   }
   if (length(uncovered)) {
     sentences <- c(sentences, paste0(opening("no", "No"), " reads in the current sample cover the previously reported ",
@@ -829,14 +829,11 @@ comparison_narrative <- function(variants, observations) {
 
   if (length(lost)) paragraphs <- c(paragraphs, historical_paragraph(lost))
   if (length(detected)) {
-    ending <- if (length(detected) > 1L) {
-      " variants reported in the current sample were present previously, but at VAFs below the validated threshold for calling variants and, therefore, were not reported at those times. Accordingly, their presence now represents an increase in relative abundance, but not de novo new mutations for this patient."
-    } else {
-      " variant reported in the current sample was present previously, but at a VAF below the validated threshold for calling a variant and, therefore, was not reported at that time. Accordingly, its presence now represents an increase in relative abundance, but not a de novo new mutation for this patient."
-    }
+    # State the evidence only: no calling threshold or change in VAF is assessed here.
     paragraphs <- c(paragraphs, paste0(
-      "Current variants with prior sub-threshold evidence \u2014 An automated review in BAM-Seek of sequence reads from ",
-      "previous samples from this patient shows that the ", natural_list(detected), ending
+      "Current variants with prior ALT evidence \u2014 An automated review in BAM-Seek of sequence reads from ",
+      "previous samples from this patient finds prior ALT evidence for the ", natural_list(detected),
+      if (length(detected) > 1L) " variants" else " variant", " reported in the current sample."
     ))
   }
   if (length(absent)) {

@@ -56,6 +56,14 @@ def main():
         found = [tuple(int(row[f"{allele}_reads"]) for allele in ("alt", "ref", "other")) for row in rows]
         assert found == [shifted[spelling] for spelling in spellings], f"shifted indels: {found}"
 
+    # Strong ALT evidence is stated with its counts, never as noise or below a threshold.
+    for role, variants, expected in (
+            ("--bam", "--current-variants", "finds prior ALT evidence for the "),
+            ("--current-bam", "--historical-variants", " mutations have ALT evidence in the current sample.")):
+        _, _, narrative, _ = run("bam_seek_report", role, INDEL_BAM, variants, "shifted.txt")
+        assert expected in narrative and "20/40 consensus reads" in narrative, narrative
+        assert not any(claim in narrative for claim in ("noise", "threshold", "abundance", "de novo")), narrative
+
     header = b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr9\tLN:6000000\n@CO\tcaf\xe9\n"
     read = b"r1\t0\tchr9\t101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\n"
     write_bam("small.bam", header + read)

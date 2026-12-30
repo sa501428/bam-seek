@@ -142,7 +142,7 @@ int main() {
     };
     const auto narrative = bamseek::comparison_narrative(results);
     if (narrative.find("Historical variants not currently called —") == std::string::npos
-        || narrative.find("Current variants with prior sub-threshold evidence —") == std::string::npos
+        || narrative.find("Current variants with prior ALT evidence —") == std::string::npos
         || narrative.find("old-A.bam: JAK2 c.1849G>T (p.V617F, 2/100 consensus reads, 1 molecule)") == std::string::npos
         || narrative.find("Completely new variants —") == std::string::npos
         || narrative.find("NOTCH1 c.7330C>T (0 ALT reads across 1 historical sample; 75 total REF reads)") == std::string::npos
@@ -150,7 +150,7 @@ int main() {
         || narrative.find("An automated investigation in BAM-Seek does NOT identify") == std::string::npos
         || narrative.find("molecules)") != std::string::npos
         || narrative.find("level of noise") != std::string::npos
-        || occurrences(narrative, "Current variants with prior sub-threshold evidence —") != 1
+        || occurrences(narrative, "Current variants with prior ALT evidence —") != 1
         || occurrences(narrative, "Completely new variants —") != 1
         || narrative.find("TP53") != std::string::npos) {
         std::cerr << narrative << '\n';
@@ -164,22 +164,33 @@ int main() {
         evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 120, 0),
         evidence(historical_second, "current.bam", true, bamseek::VariantOrigin::historical, 1, 119, 1),
     });
-    if (plural_narrative.find("variants reported in the current sample were present previously") == std::string::npos
-        || plural_narrative.find("Accordingly, their presence now represents") == std::string::npos
+    if (plural_narrative.find("finds prior ALT evidence for the ") == std::string::npos
+        || !plural_narrative.ends_with(" variants reported in the current sample.")
         || plural_narrative.find("does NOT identify the previously reported TET2 c.5162T>G (p.L1721W, 0/120 consensus reads) mutation.") == std::string::npos
-        || plural_narrative.find("The previously reported ASXL1 c.1934dupG (p.G646Wfs*12, 1/120 consensus reads, 1 molecule) mutation is seen only below the level of noise of the assay.") == std::string::npos) {
+        || plural_narrative.find("The previously reported ASXL1 c.1934dupG (p.G646Wfs*12, 1/120 consensus reads, 1 molecule) mutation has ALT evidence in the current sample.") == std::string::npos) {
         std::cerr << "Plural comparison grammar failed\n" << plural_narrative << '\n';
         return EXIT_FAILURE;
     }
 
     // ALT reads without a grouped molecule still count as seen, not absent.
-    const auto low_level_narrative = bamseek::comparison_narrative({
+    const auto detected_narrative = bamseek::comparison_narrative({
         evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 2, 118, 0),
         evidence(historical_second, "current.bam", true, bamseek::VariantOrigin::historical, 1, 119, 1),
     });
-    if (low_level_narrative.find("NOT identify") != std::string::npos
-        || low_level_narrative.find("On automated investigation in BAM-Seek, the previously reported TET2 c.5162T>G (p.L1721W, 2/120 consensus reads, 0 molecules) and ASXL1 c.1934dupG (p.G646Wfs*12, 1/120 consensus reads, 1 molecule) mutations are seen only below the level of noise of the assay.") == std::string::npos) {
-        std::cerr << "Below-noise historical wording failed\n" << low_level_narrative << '\n';
+    if (detected_narrative.find("NOT identify") != std::string::npos
+        || detected_narrative.find("On automated investigation in BAM-Seek, the previously reported TET2 c.5162T>G (p.L1721W, 2/120 consensus reads, 0 molecules) and ASXL1 c.1934dupG (p.G646Wfs*12, 1/120 consensus reads, 1 molecule) mutations have ALT evidence in the current sample.") == std::string::npos) {
+        std::cerr << "Historical ALT evidence wording failed\n" << detected_narrative << '\n';
+        return EXIT_FAILURE;
+    }
+
+    // Strong evidence must not be described as below a threshold or as noise.
+    const auto strong_narrative = bamseek::comparison_narrative({
+        evidence(current_a, "old-C.bam", false, bamseek::VariantOrigin::current, 15, 25, 15),
+        evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 15, 25, 15),
+    });
+    if (strong_narrative != "Historical variants not currently called — On automated investigation in BAM-Seek, the previously reported TET2 c.5162T>G (p.L1721W, 15/40 consensus reads, 15 molecules) mutation has ALT evidence in the current sample.\n\n"
+            "Current variants with prior ALT evidence — An automated review in BAM-Seek of sequence reads from previous samples from this patient finds prior ALT evidence for the old-C.bam: JAK2 c.1849G>T (p.V617F, 15/40 consensus reads, 15 molecules) variant reported in the current sample.") {
+        std::cerr << "Strong ALT evidence wording failed\n" << strong_narrative << '\n';
         return EXIT_FAILURE;
     }
 
@@ -189,7 +200,7 @@ int main() {
         evidence(current_b, "old-A.bam", false, bamseek::VariantOrigin::current, 0, 75, 0),
         evidence(current_b, "old-B.bam", false, bamseek::VariantOrigin::current, 0, 80, 0),
     });
-    if (occurrences(multi_sample_narrative, "Current variants with prior sub-threshold evidence —") != 1
+    if (occurrences(multi_sample_narrative, "Current variants with prior ALT evidence —") != 1
         || occurrences(multi_sample_narrative, "Completely new variants —") != 1
         || multi_sample_narrative.find("0 ALT reads across 2 historical samples; 155 total REF reads") == std::string::npos) {
         std::cerr << "Category-level multi-sample aggregation failed\n" << multi_sample_narrative << '\n';
@@ -202,7 +213,7 @@ int main() {
         evidence(current_b, "old-D.bam", false, bamseek::VariantOrigin::current, 2, 98, 0),
     });
     if (reads_only_narrative.find("Completely new variants —") != std::string::npos
-        || reads_only_narrative.find("old-D.bam: NOTCH1 c.7330C>T (p.Q2444*, 2/100 consensus reads, 0 molecules) variant reported in the current sample was present previously") == std::string::npos) {
+        || reads_only_narrative.find("old-D.bam: NOTCH1 c.7330C>T (p.Q2444*, 2/100 consensus reads, 0 molecules) variant reported in the current sample.") == std::string::npos) {
         std::cerr << "Read-only prior evidence failed\n" << reads_only_narrative << '\n';
         return EXIT_FAILURE;
     }
@@ -238,12 +249,12 @@ int main() {
     const auto molecule_only_evidence = bamseek::comparison_narrative({
         evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 120, 1),
     });
-    if (molecule_only_evidence.find("TET2 c.5162T>G (p.L1721W, 0/120 consensus reads, 1 molecule) mutation is seen only below the level of noise") == std::string::npos) {
+    if (molecule_only_evidence.find("TET2 c.5162T>G (p.L1721W, 0/120 consensus reads, 1 molecule) mutation has ALT evidence in the current sample") == std::string::npos) {
         std::cerr << "Molecule-only evidence wording failed\n" << molecule_only_evidence << '\n';
         return EXIT_FAILURE;
     }
 
-    for (const auto* text : {&narrative, &plural_narrative, &low_level_narrative, &multi_sample_narrative,
+    for (const auto* text : {&narrative, &plural_narrative, &detected_narrative, &multi_sample_narrative,
                              &reads_only_narrative, &uncovered_narrative, &only_uncovered, &molecule_only_evidence}) {
         if (const auto problem = count_rule_violation(*text); !problem.empty()) {
             std::cerr << "Read/molecule count rule failed: " << problem << '\n' << *text << '\n';
