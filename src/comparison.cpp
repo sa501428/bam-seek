@@ -267,22 +267,16 @@ std::string absent_paragraph(const std::vector<RetrospectiveVariant>& variants) 
     std::vector<std::string> labels;
     labels.reserve(variants.size());
     for (const auto& variant : variants) labels.push_back(absent_variant_item(variant));
-    const bool plural = variants.size() > 1;
-    return "Completely new variants — An automated review in BAM-Seek of sequence reads from all previous samples from this "
-        "patient shows that the " + natural_list(labels) + (plural
-            ? " variants reported in the current sample were not present and, therefore, their presence in the current sample represents new mutations for this patient."
-            : " variant reported in the current sample was not present and, therefore, its presence in the current sample represents a new mutation for this patient.");
+    return "No prior ALT reads observed — BAM-Seek found REF reads and no ALT reads in every historical sample for "
+        + natural_list(labels) + '.';
 }
 
 std::string partial_paragraph(const std::vector<RetrospectiveVariant>& variants) {
     std::vector<std::string> labels;
     labels.reserve(variants.size());
     for (const auto& variant : variants) labels.push_back(partial_variant_item(variant));
-    const bool plural = variants.size() > 1;
-    return "Not seen, but not every previous sample could be assessed — An automated review in BAM-Seek of sequence reads from "
-        "previous samples from this patient finds no ALT reads for the " + natural_list(labels) + (plural
-            ? " variants reported in the current sample. Because not every previous sample could be assessed, whether they are new mutations for this patient could not be determined."
-            : " variant reported in the current sample. Because not every previous sample could be assessed, whether it is a new mutation for this patient could not be determined.");
+    return "Incomplete historical evidence — BAM-Seek found no ALT reads in the assessable historical samples for "
+        + natural_list(labels) + '.';
 }
 
 std::string unassessable_paragraph(

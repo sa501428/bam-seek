@@ -56,6 +56,21 @@ def main():
         found = [tuple(int(row[f"{allele}_reads"]) for allele in ("alt", "ref", "other")) for row in rows]
         assert found == [shifted[spelling] for spelling in spellings], f"shifted indels: {found}"
 
+    # End-of-read, clipped, spanning, explicit ALT and low-quality right flanks.
+    Path("boundary.txt").write_text("chr9 100 A AT\nchr9 139390648 CAG C\n")
+    status, rows, _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "boundary.txt")
+    assert status == 0 and len(rows) == 2, rows
+    assert [rows[0][key] for key in ("ref_reads", "alt_reads", "uncallable_alignments",
+                                    "low_base_quality_alignments")] == ["1", "1", "2", "1"], rows[0]
+    # Only the retained deletion's MD tag should supply the two missing bases.
+    status, panel, _, _ = run("bam_seek_disease_panel", "--bam", INDEL_BAM)
+    assert status == 0 and len(panel) == 15, panel
+    notch = next(row for row in panel if row["gene"] == "NOTCH1")
+    assert notch["status"] == "alt_reads_observed", notch
+    for row in (rows[1], notch):
+        assert [row[key] for key in ("alt_reads", "ref_reads", "overlapping_alignments",
+                                     "filtered_alignments")] == ["1", "0", "6", "4"], row
+
     # Strong ALT evidence is stated with its counts, never as noise or below a threshold.
     for role, variants, expected in (
             ("--bam", "--current-variants", "finds prior ALT evidence for the "),
@@ -75,7 +90,8 @@ def main():
         status, rows, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "mixed.txt",
                                          env=environment)
         assert status == 0 and [row["position"] for row in rows] == ["110", "120"], rows
-        assert "Completely new variants — " in narrative and "Not evaluated — " in narrative, narrative
+        assert "No prior ALT reads observed — " in narrative and "Not evaluated — " in narrative, narrative
+        assert "new mutation" not in narrative and "were not present" not in narrative, narrative
         assert narrative.count("\n- ") == 3 and "mixed.txt:1: " in narrative, narrative
         status, rows, narrative, _ = run("bam_seek_disease_panel", "--bam", "small.bam", env=environment)
         assert status == 0 and len(rows) == 15 and "(GRCh37/hg19) — 15 hotspots" in narrative, narrative
@@ -116,15 +132,15 @@ def main():
     write_bam("other.bam", b"@SQ\tSN:chrZ\tLN:500\n")
     Path("one.txt").write_text("chr9 110 A G\nchr9 5000 A G\n")
     _, _, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--bam", "other.bam", "--variants", "one.txt")
-    assert "Completely new" not in narrative and "across 1 of 2 historical samples" in narrative, narrative
+    assert "No prior ALT reads observed" not in narrative and "across 1 of 2 historical samples" in narrative, narrative
     assert "not assessable in other.bam" in narrative and "chr9:5000 A>G (not evaluated in other.bam)" in narrative, narrative
     _, _, narrative, _ = run("bam_seek_report", "--current-bam", "small.bam", "--bam", "other.bam",
                              "--variants", "one.txt")
     assert "No previous sample could be evaluated" in narrative and "not evaluated in other.bam" in narrative, narrative
-    assert "No read" not in narrative and "Completely new" not in narrative, narrative
+    assert "No read" not in narrative and "No prior ALT reads observed" not in narrative, narrative
     Path("unresolved.txt").write_text("shift_nomd 1006 TT T\n")
     _, _, narrative, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "unresolved.txt")
-    assert "20 reads supporting neither allele" in narrative and "Completely new" not in narrative, narrative
+    assert "20 reads supporting neither allele" in narrative and "No prior ALT reads observed" not in narrative, narrative
     _, _, narrative, _ = run("bam_seek_report", "--current-bam", INDEL_BAM, "--historical-variants", "unresolved.txt")
     assert "support neither REF nor ALT" in narrative and "NOT identify" not in narrative, narrative
     _, _, narrative, _ = run("bam_seek_report", "--current-bam", "other.bam", "--bam", "small.bam",

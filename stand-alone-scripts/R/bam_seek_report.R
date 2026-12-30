@@ -420,7 +420,12 @@ call_cigar <- function(read, query) {
       if (!is.na(index) && read$inserted[[index]]$sequence == substring(alt, ref_size + 1L)) {
         return(call("alt", min(bases$quality, read$inserted[[index]]$quality)))
       }
-      if (is.na(index) && !deleted_at(anchor + 1)) return(call("ref", bases$quality))
+      if (is.na(index) && !deleted_at(anchor + 1)) {
+        # REF support requires aligned bases on both sides of the junction.
+        right <- match(anchor + 1, read$positions)
+        if (is.na(right)) return(call(""))
+        return(call("ref", min(bases$quality, read$quality[read$indices[right]])))
+      }
     }
     quality <- if (bases$sequence == ref) bases$quality else first_quality
     if (!is.na(index)) quality <- min(quality, read$inserted[[index]]$quality)
@@ -482,7 +487,7 @@ deleted_bases <- function(read) {
        bases = strsplit(toupper(paste(runs, collapse = "")), "", fixed = TRUE)[[1L]])
 }
 
-indel_haplotypes <- function(query, reads) {
+indel_haplotypes <- function(query, reads, min_baseq) {
   # Build the local reference from aligned bases, then apply the submitted alleles.
   start <- query$position - 1
   ref <- query$ref
@@ -495,10 +500,11 @@ indel_haplotypes <- function(query, reads) {
   width <- end - window_start
   votes <- integer(width * length(bases))
   deleted_reference <- rep.int("N", width)
+  minimum_vote_quality <- max(10L, min_baseq)
   for (read in reads) {
-    if (bitwAnd(read$flag, 4L) != 0L) next
     base <- match(read$sequence[read$indices], bases)
-    keep <- !is.na(base) & read$positions >= window_start & read$positions < end & read$quality[read$indices] >= 10
+    keep <- !is.na(base) & read$positions >= window_start & read$positions < end &
+      read$quality[read$indices] >= minimum_vote_quality
     slots <- (base[keep] - 1L) * width + read$positions[keep] - window_start + 1L
     votes[slots] <- votes[slots] + 1L
     deleted <- deleted_bases(read)
@@ -581,7 +587,8 @@ call_read <- function(read, query, haplotypes) {
         any(read$delete_op == "D" & read$delete_start <= end & read$delete_end > start)) return(cigar)
   }
   fitted <- fit_indel(read, haplotypes)
-  if (fitted$allele == "poor" || (fitted$allele == "ref" && cigar$allele == "ref")) return(cigar)
+  # A fitted reference cannot supply a missing insertion flank.
+  if (fitted$allele == "poor" || (fitted$allele == "ref" && (haplotypes$change > 0 || cigar$allele == "ref"))) return(cigar)
   fitted
 }
 
@@ -613,16 +620,17 @@ count_variant <- function(reads, query, options) {
                           c("read_vaf", "molecule_vaf", "molecule_tag"))
   counts <- setNames(integer(length(count_fields)), count_fields)
   counts["overlapping_alignments"] <- length(reads)
-  haplotypes <- indel_haplotypes(query, reads)
   excluded <- sum(c(4L, if (!options$include_duplicates) 1024L, if (!options$include_secondary) 256L,
                     if (!options$include_supplementary) 2048L))
+  retained <- vapply(reads, function(read) {
+    bitwAnd(read$flag, excluded) == 0L && read$mapq >= options$min_mapq
+  }, logical(1L))
+  counts["filtered_alignments"] <- sum(!retained)
+  reads <- reads[retained]
+  haplotypes <- indel_haplotypes(query, reads, options$min_baseq)
   calls <- character(length(reads))
   for (index in seq_along(reads)) {
     read <- reads[[index]]
-    if (bitwAnd(read$flag, excluded) != 0L || read$mapq < options$min_mapq) {
-      counts["filtered_alignments"] <- counts["filtered_alignments"] + 1L
-      next
-    }
     called <- call_read(read, query, haplotypes)
     allele <- called$allele
     if (!nzchar(allele)) {
@@ -837,25 +845,15 @@ comparison_narrative <- function(variants, observations) {
     ))
   }
   if (length(absent)) {
-    ending <- if (length(absent) > 1L) {
-      " variants reported in the current sample were not present and, therefore, their presence in the current sample represents new mutations for this patient."
-    } else {
-      " variant reported in the current sample was not present and, therefore, its presence in the current sample represents a new mutation for this patient."
-    }
     paragraphs <- c(paragraphs, paste0(
-      "Completely new variants \u2014 An automated review in BAM-Seek of sequence reads from all previous samples from this ",
-      "patient shows that the ", natural_list(absent), ending
+      "No prior ALT reads observed \u2014 BAM-Seek found REF reads and no ALT reads in every historical sample for ",
+      natural_list(absent), "."
     ))
   }
   if (length(partial)) {
-    ending <- if (length(partial) > 1L) {
-      " variants reported in the current sample. Because not every previous sample could be assessed, whether they are new mutations for this patient could not be determined."
-    } else {
-      " variant reported in the current sample. Because not every previous sample could be assessed, whether it is a new mutation for this patient could not be determined."
-    }
     paragraphs <- c(paragraphs, paste0(
-      "Not seen, but not every previous sample could be assessed \u2014 An automated review in BAM-Seek of sequence reads from ",
-      "previous samples from this patient finds no ALT reads for the ", natural_list(partial), ending
+      "Incomplete historical evidence \u2014 BAM-Seek found no ALT reads in the assessable historical samples for ",
+      natural_list(partial), "."
     ))
   }
   unassessable <- function(opening, labels) {

@@ -128,6 +128,22 @@ int main() {
     check_shifted(engine, "shift_hom", 1005, "TT", "T", 20, 0, 0);
     check_shifted(engine, "shift_nomd", 1005, "TT", "T", 0, 0, 20);  // Unknown deleted base: not REF.
     check_shifted(engine, "not_shift", 1002, "TCATGAA", "T", 0, 20, 0);   // A different deletion; its anchor base is gone.
+    const bamseek::VariantQuery insertion{"boundary", "chr9", 99, "A", "AT"};
+    const bamseek::VariantQuery notch{"shifted panel deletion", "chr9", 139390647, "CAG", "C"};
+    const auto boundary = engine.evaluate({insertion, notch}, {});
+    expect(boundary.results.size() == 2, "missing insertion or filtered deletion evidence");
+    if (boundary.results.size() == 2) {
+        const auto& ins = std::get<bamseek::VariantEvidence>(boundary.results[0]);
+        expect(ins.counts.reference_reads == 1 && ins.counts.alternate_reads == 1
+               && ins.uncallable_alignments == 2 && ins.low_base_quality_alignments == 1,
+               "insertion REF support requires a high-quality aligned right flank");
+        const auto& del = std::get<bamseek::VariantEvidence>(boundary.results[1]);
+        expect(del.counts.alternate_reads == 1 && del.counts.reference_reads == 0
+               && del.overlapping_alignments == 6 && del.filtered_alignments == 4,
+               "excluded reads or low-quality bases changed the shifted deletion call");
+    }
+    const auto filtered_phase = engine.phase_pair(notch, {"partner", "chr9", 139390652, "T", "A"}, {});
+    expect(filtered_phase.counts.alternate_reference == 1, "excluded reads changed the shifted deletion phase");
     // Padding a variant with a shared base must not change which reads count:
     // reads start at 953 and have no base at 952.
     const auto depth = [&engine](const std::int64_t position, const std::string& reference, const std::string& alternate) {

@@ -144,14 +144,16 @@ int main() {
     if (narrative.find("Historical variants not currently called —") == std::string::npos
         || narrative.find("Current variants with prior ALT evidence —") == std::string::npos
         || narrative.find("old-A.bam: JAK2 c.1849G>T (p.V617F, 2/100 consensus reads, 1 molecule)") == std::string::npos
-        || narrative.find("Completely new variants —") == std::string::npos
+        || narrative.find("No prior ALT reads observed —") == std::string::npos
+        || narrative.find("new mutation") != std::string::npos
+        || narrative.find("was not present") != std::string::npos
         || narrative.find("NOTCH1 c.7330C>T (0 ALT reads across 1 historical sample; 75 total REF reads)") == std::string::npos
         || narrative.find("does NOT identify the previously reported TET2 c.5162T>G (p.L1721W, 0/120 consensus reads) mutation.") == std::string::npos
         || narrative.find("An automated investigation in BAM-Seek does NOT identify") == std::string::npos
         || narrative.find("molecules)") != std::string::npos
         || narrative.find("level of noise") != std::string::npos
         || occurrences(narrative, "Current variants with prior ALT evidence —") != 1
-        || occurrences(narrative, "Completely new variants —") != 1
+        || occurrences(narrative, "No prior ALT reads observed —") != 1
         || narrative.find("TP53") != std::string::npos) {
         std::cerr << narrative << '\n';
         return EXIT_FAILURE;
@@ -185,6 +187,7 @@ int main() {
 
     // Strong evidence must not be described as below a threshold or as noise.
     const auto strong_narrative = bamseek::comparison_narrative({
+        evidence(current_a, "current.bam", true, bamseek::VariantOrigin::current, 4, 36, 4),
         evidence(current_a, "old-C.bam", false, bamseek::VariantOrigin::current, 15, 25, 15),
         evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 15, 25, 15),
     });
@@ -201,24 +204,23 @@ int main() {
         evidence(current_b, "old-B.bam", false, bamseek::VariantOrigin::current, 0, 80, 0),
     });
     if (occurrences(multi_sample_narrative, "Current variants with prior ALT evidence —") != 1
-        || occurrences(multi_sample_narrative, "Completely new variants —") != 1
+        || occurrences(multi_sample_narrative, "No prior ALT reads observed —") != 1
         || multi_sample_narrative.find("0 ALT reads across 2 historical samples; 155 total REF reads") == std::string::npos) {
         std::cerr << "Category-level multi-sample aggregation failed\n" << multi_sample_narrative << '\n';
         return EXIT_FAILURE;
     }
 
-    // A current variant with ALT reads in an older sample but no grouped
-    // molecule was present before; it is not a completely new variant.
+    // Prior ALT reads are evidence even without a grouped ALT molecule.
     const auto reads_only_narrative = bamseek::comparison_narrative({
         evidence(current_b, "old-D.bam", false, bamseek::VariantOrigin::current, 2, 98, 0),
     });
-    if (reads_only_narrative.find("Completely new variants —") != std::string::npos
+    if (reads_only_narrative.find("No prior ALT reads observed —") != std::string::npos
         || reads_only_narrative.find("old-D.bam: NOTCH1 c.7330C>T (p.Q2444*, 2/100 consensus reads, 0 molecules) variant reported in the current sample.") == std::string::npos) {
         std::cerr << "Read-only prior evidence failed\n" << reads_only_narrative << '\n';
         return EXIT_FAILURE;
     }
 
-    // No reads at the position: neither "not identified" nor "completely new".
+    // Zero depth cannot establish REF support.
     const auto uncovered_narrative = bamseek::comparison_narrative({
         evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 0, 0),
         evidence(historical_second, "current.bam", true, bamseek::VariantOrigin::historical, 0, 50, 0),
@@ -226,7 +228,7 @@ int main() {
         evidence(current_b, "old-F.bam", false, bamseek::VariantOrigin::current, 0, 0, 0),
     });
     if (uncovered_narrative.find("An automated investigation in BAM-Seek does NOT identify the previously reported ASXL1 c.1934dupG (p.G646Wfs*12, 0/50 consensus reads) mutation. No reads in the current sample cover the previously reported TET2 c.5162T>G (p.L1721W) mutation, so it could not be assessed.") == std::string::npos
-        || uncovered_narrative.find("Completely new variants") != std::string::npos
+        || uncovered_narrative.find("No prior ALT reads observed") != std::string::npos
         || uncovered_narrative.find("Not assessable in previous samples — No reads in any previous sample from this patient cover the NOTCH1 c.7330C>T (p.Q2444*) variant reported in the current sample, so whether it was present previously could not be assessed.") == std::string::npos) {
         std::cerr << "Uncovered-position wording failed\n" << uncovered_narrative << '\n';
         return EXIT_FAILURE;
@@ -271,7 +273,7 @@ int main() {
     another_missing.bam_name = "old-I.bam";
     const auto unavailable = bamseek::comparison_narrative({missing, another_missing});
     if (unavailable.find("No previous sample could be evaluated for the NOTCH1 c.7330C>T (not evaluated in old-H.bam and old-I.bam)") == std::string::npos
-        || unavailable.find("No read") != std::string::npos || unavailable.find("Completely new") != std::string::npos) {
+        || unavailable.find("No read") != std::string::npos || unavailable.find("No prior ALT reads observed") != std::string::npos) {
         std::cerr << "Missing lookups were treated as read evidence\n" << unavailable << '\n';
         return EXIT_FAILURE;
     }
@@ -285,8 +287,8 @@ int main() {
         evidence(current_b, "old-I.bam", false, bamseek::VariantOrigin::current, 0, 800, 0)});
     if (unsupported != "Historical variants not currently called — On automated investigation in BAM-Seek, the reads in the current sample support neither REF nor ALT for the previously reported TET2 c.5162T>G (p.L1721W) mutation, so it could not be assessed. The previously reported ASXL1 c.1934dupG (p.G646Wfs*12) mutation could not be evaluated in the current sample.\n\n"
             "Not assessable in previous samples — No read in the evaluated previous samples supports REF or ALT for the NOTCH1 c.7330C>T (20 reads supporting neither allele; not evaluated in old-H.bam) variant reported in the current sample, so whether it was present previously could not be assessed."
-        || partial.find("NOTCH1 c.7330C>T (0 ALT reads across 2 of 4 historical samples; 1300 total REF reads; not assessable in old-G.bam and old-H.bam) variant reported in the current sample. Because not every previous sample could be assessed, whether it is a new mutation for this patient could not be determined.") == std::string::npos
-        || partial.find("Completely new") != std::string::npos) {
+        || partial.find("NOTCH1 c.7330C>T (0 ALT reads across 2 of 4 historical samples; 1300 total REF reads; not assessable in old-G.bam and old-H.bam).") == std::string::npos
+        || partial.find("No prior ALT reads observed") != std::string::npos) {
         std::cerr << "Incomplete evidence wording failed\n" << unsupported << "\n\n" << partial << '\n';
         return EXIT_FAILURE;
     }

@@ -17,6 +17,7 @@ a repeat than the query does, and (except shift_hom and shift_nomd) 20 REF reads
                so that only the MD tag gives the deleted reference base
   shift_nomd - the same without MD tags: the reads cannot be resolved
   not_shift  - the "ALT" reads delete 6 different bases just left of the site
+The chr9 records cover an insertion boundary and a shifted panel deletion.
 Usage: python3 tests/generate_indel_sam.py tests/data/indel_clips.sam"""
 import random, sys
 
@@ -117,6 +118,22 @@ def main():
         out.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
     shifted_header, shifted = shifted_reads()
     out += shifted_header
+    out.append("@SQ\tSN:chr9\tLN:139391000")
+    # A>AT at 100 requires the right flank for REF. For the shifted NOTCH1
+    # deletion, only the MD tag supplies the deleted AG after filtering.
+    out.extend([
+        "anchor_end\t0\tchr9\t97\t60\t4M\t*\t0\t0\tAAAA\tIIII",
+        "anchor_clip\t0\tchr9\t97\t60\t4M1S\t*\t0\t0\tAAAAT\tIIIII",
+        "anchor_ref\t0\tchr9\t97\t60\t5M\t*\t0\t0\tAAAAA\tIIIII",
+        "anchor_alt\t0\tchr9\t97\t60\t4M1I1M\t*\t0\t0\tAAAATA\tIIIIII",
+        "anchor_low\t0\tchr9\t97\t60\t5M\t*\t0\t0\tAAAAA\tIIII!",
+        "shifted_notch\t0\tchr9\t139390648\t60\t3M2D3M\t*\t0\t0\tCAGTTT\tIIIIII\tMD:Z:3^AG3",
+        "duplicate\t1024\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\tII",
+        "secondary\t256\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\tII",
+        "supplementary\t2048\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\tII",
+        "low_mapq\t0\tchr9\t139390651\t5\t2M\t*\t0\t0\tCC\tII",
+        "low_baseq\t0\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\t00",
+    ])
     for name, ref, ins, alt, rng, shift in scenarios:
         truth = {"alt": 0, "ref": 0}
         for i in range(N):

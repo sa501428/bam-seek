@@ -407,13 +407,15 @@ AlleleCall call_allele(const igv::Alignment& alignment, const VariantQuery& quer
     if (query.alternate.size() > query.reference.size()) {
         const auto insertion = layout.insertions_after.find(anchor);
         const auto expected = query.alternate.substr(query.reference.size());
-        const bool deletion_at_boundary = std::any_of(layout.deletions.begin(), layout.deletions.end(), [anchor](const auto& deletion) {
-            return deletion.interval.start <= anchor + 1 && anchor + 1 < deletion.interval.end;
-        });
         if (ref_match && insertion != layout.insertions_after.end() && insertion->second.sequence == expected) {
             return {Allele::alternate, std::min(*ref_match, insertion->second.minimum_quality)};
         }
-        if (ref_match && insertion == layout.insertions_after.end() && !deletion_at_boundary) return {Allele::reference, *ref_match};
+        if (ref_match && insertion == layout.insertions_after.end() && !deleted_at(layout, anchor + 1)) {
+            // REF support requires aligned bases on both sides of the junction.
+            const auto right = layout.bases.find(anchor + 1);
+            if (right == layout.bases.end()) return {Allele::no_call, 0};
+            return {Allele::reference, std::min(*ref_match, right->second.second)};
+        }
         const auto other_quality = insertion == layout.insertions_after.end()
             ? ref_match.value_or(anchor_quality)
             : std::min(ref_match.value_or(anchor_quality), insertion->second.minimum_quality);
@@ -514,7 +516,8 @@ std::vector<std::string> deleted_bases(const igv::Alignment& alignment) {
     return next == runs.size() ? runs : std::vector<std::string>{};
 }
 
-std::optional<IndelHaplotypes> indel_haplotypes(const VariantQuery& query, const std::vector<igv::Alignment>& alignments) {
+std::optional<IndelHaplotypes> indel_haplotypes(const VariantQuery& query, const std::vector<igv::Alignment>& alignments,
+                                               const FilterSettings& filters) {
     const bool insertion = query.alternate.size() > query.reference.size() && query.alternate.starts_with(query.reference);
     const bool deletion = query.reference.size() > query.alternate.size() && !query.alternate.empty()
         && query.reference.starts_with(query.alternate);
@@ -532,8 +535,9 @@ std::optional<IndelHaplotypes> indel_haplotypes(const VariantQuery& query, const
     // Bases that reads delete, for positions no read has an aligned base at
     // (every read carries the deletion).
     std::string deleted_reference(width, 'N');
+    const int minimum_vote_quality = std::max(10, filters.minimum_base_quality);
     for (const auto& alignment : alignments) {
-        if ((alignment.flags & flag_unmapped) != 0) continue;
+        if (!include_alignment(alignment, filters)) continue;
         const auto deleted = deleted_bases(alignment);
         std::size_t next_deleted = 0;
         auto reference_position = alignment.interval.start;
@@ -545,7 +549,7 @@ std::optional<IndelHaplotypes> indel_haplotypes(const VariantQuery& query, const
                     for (std::size_t i = 0; i < length && read_position + i < alignment.sequence.size(); ++i) {
                         const auto position = reference_position + static_cast<std::int64_t>(i);
                         if (position < haplotypes.window_start || position >= window_end) continue;
-                        if (base_quality_at(alignment, read_position + i) < 10) continue;
+                        if (base_quality_at(alignment, read_position + i) < minimum_vote_quality) continue;
                         const auto slot = static_cast<std::size_t>(position - haplotypes.window_start);
                         switch (std::toupper(static_cast<unsigned char>(alignment.sequence[read_position + i]))) {
                             case 'A': ++votes[slot][0]; break;
@@ -763,7 +767,7 @@ HaplotypeVerdict fit_indel_haplotypes(const igv::Alignment& alignment, const Ind
 // Calls one variant's allele in each read. Everything is called from the
 // CIGAR by call_allele. An anchored indel that the CIGAR places elsewhere in a
 // repeat is also ALT. For anchored indels of 3 bp or more the haplotype fit
-// (built from every read fetched for the variant) then refines the call:
+// (built from alignments passing the filters) then refines the call:
 // - a CIGAR ALT stands, and so does a CIGAR OTHER from a read with its own
 //   insertion or deletion at the site: the exact indel, or a different one,
 //   is decisive;
@@ -773,11 +777,11 @@ HaplotypeVerdict fit_indel_haplotypes(const igv::Alignment& alignment, const Ind
 // - a CIGAR REF that fits both haplotypes equally becomes a no-call, since
 //   the read does not reach past the bases the two share (as in a read that
 //   ends inside a tandem duplication);
-// - a no-call whose bases clearly fit only the reference becomes REF.
+// - a deletion no-call whose bases clearly fit only the reference becomes REF.
 class AlleleCaller {
 public:
-    AlleleCaller(VariantQuery query, const std::vector<igv::Alignment>& alignments)
-        : query_(std::move(query)), indel_(indel_haplotypes(query_, alignments)) {}
+    AlleleCaller(VariantQuery query, const std::vector<igv::Alignment>& alignments, const FilterSettings& filters)
+        : query_(std::move(query)), indel_(indel_haplotypes(query_, alignments, filters)) {}
     AlleleCall operator()(const igv::Alignment& alignment) const {
         const auto cigar_call = call_allele(alignment, query_);
         if (!indel_ || cigar_call.allele == Allele::alternate) return cigar_call;
@@ -789,7 +793,9 @@ public:
         switch (verdict.fit) {
             case HaplotypeFit::alternate: return {Allele::alternate, verdict.minimum_base_quality};
             case HaplotypeFit::reference:
-                return cigar_call.allele == Allele::reference ? cigar_call : AlleleCall{Allele::reference, verdict.minimum_base_quality};
+                // A fitted reference cannot supply a missing insertion flank.
+                if (indel_->inserted > 0 || cigar_call.allele == Allele::reference) return cigar_call;
+                return {Allele::reference, verdict.minimum_base_quality};
             case HaplotypeFit::tie: return {Allele::no_call, 0};
             case HaplotypeFit::poor: return cigar_call;
         }
@@ -966,7 +972,7 @@ VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const Varia
     VariantEvidence evidence;
     evidence.query = variant;
     const auto alignments = reader.get(variant.query_window());
-    const AlleleCaller call(variant, alignments);
+    const AlleleCaller call(variant, alignments, filters);
     struct CalledRead {
         const igv::Alignment* alignment{};
         AlleleCall call{};
@@ -1191,7 +1197,7 @@ PhaseEvidence EvidenceEngine::phase_pair(
     std::vector<CalledAlignment> called_alignments;
     std::vector<const igv::Alignment*> callable_alignments;
     const auto collect_calls = [&](const auto& alignments, const VariantQuery& variant, const int locus) {
-        const AlleleCaller caller(variant, alignments);
+        const AlleleCaller caller(variant, alignments, filters);
         for (const auto& alignment : alignments) {
             if (!include_alignment(alignment, filters)) continue;
             const auto call = caller(alignment);
@@ -1540,7 +1546,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     };
     std::vector<AlleleCaller> callers;
     callers.reserve(resolved.size());
-    for (const auto& target : resolved) callers.emplace_back(target, alignments);
+    for (const auto& target : resolved) callers.emplace_back(target, alignments, filters);
     std::vector<MoleculeObservations> molecules;
     molecules.reserve(grouped_alignments.size());
     for (const auto& [identifier, records] : grouped_alignments) {

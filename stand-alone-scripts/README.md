@@ -108,7 +108,7 @@ A line that cannot be parsed, such as a multiallelic VCF record or a clinical na
 
 The TSV includes REF, ALT, and OTHER read and molecule counts, total and informative depths, REF and ALT strand counts, and alignment-filter counts. VAFs are fractions from 0 to 1, with `NA` for zero informative depth. The `bam` column identifies the supplied path or URL.
 
-The narrative groups current-only variants by prior ALT evidence, zero observed prior ALT reads, or lack of prior callable reads. It calls a variant completely new only when every historical BAM has REF reads and no ALT reads for it. When some BAMs have no reads, only OTHER reads, or could not be evaluated, it names them and draws no conclusion about whether the variant is new. If every historical lookup for a variant fails, the narrative names the affected BAMs and says that no previous sample could be evaluated. Any ALT read or molecule is stated as ALT evidence with its read counts; the narrative applies no VAF cutoff and does not judge whether that evidence is noise. If a current BAM is supplied, it also summarizes evidence for historical-only variants in that BAM.
+The narrative reports prior ALT evidence for current-only variants. It reports zero ALT reads across all historical samples only when every historical BAM has REF support and no ALT reads. When coverage is incomplete, the report identifies unassessable BAMs. If every historical lookup fails, it says that no previous sample could be evaluated. With a current BAM, it also summarizes evidence for historical-only variants in that BAM. The report makes no claim about assay noise, calling thresholds, VAF changes or when a variant arose.
 
 For example, show the columns for alternate read and molecule counts alongside the BAM and locus.
 
@@ -234,6 +234,8 @@ subset(hotspots, status == "alt_reads_observed",
 ## Filters for either workflow
 
 All four scripts use the same flags. Add these to any of the commands above as needed.
+
+The alignment flag and mapping quality filters apply before the scripts build the local reference for indel calls. Only retained reads supply `MD` tags, and aligned bases must meet the higher of Q10 and `--min-baseq` to contribute to the local reference. For insertion REF support, a read must align across the junction with both flanking bases passing `--min-baseq`. Reads ending at the anchor alone cannot establish REF support.
 
 | Option | Default | Example |
 | --- | --- | --- |

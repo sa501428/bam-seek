@@ -262,7 +262,11 @@ def call_cigar(read, variant):
             if insertion and insertion[0] == alt[len(ref):]:
                 return "alt", min(quality, insertion[1])
             if insertion is None and not boundary:
-                return "ref", quality
+                # REF support requires aligned bases on both sides of the junction.
+                right = read.bases.get(anchor + 1)
+                if right is None:
+                    return None, 0
+                return "ref", min(quality, read.qualities[right])
         quality = quality if sequence == ref else first_quality
         return "other", min(quality, insertion[1]) if insertion else quality
 
@@ -307,7 +311,7 @@ def shifted_indel_call(read, variant, haplotypes):
     return unresolved
 
 
-def indel_haplotypes(variant, reads):
+def indel_haplotypes(variant, reads, min_baseq):
     # Build the local reference from aligned bases, then apply the submitted alleles.
     ref, alt = variant.ref, variant.alt
     change = len(alt) - len(ref)
@@ -317,11 +321,10 @@ def indel_haplotypes(variant, reads):
     end = variant.start + len(ref) + 400
     votes = defaultdict(Counter)
     deleted = {}
+    minimum_vote_quality = max(10, min_baseq)
     for read in reads:
-        if read.flag & 4:
-            continue
         for pos, index in read.bases.items():
-            if start <= pos < end and read.qualities[index] >= 10 and read.sequence[index] in "ACGT":
+            if start <= pos < end and read.qualities[index] >= minimum_vote_quality and read.sequence[index] in "ACGT":
                 votes[pos][read.sequence[index]] += 1
         for pos, base in read.deleted_bases().items():
             if start <= pos < end and base in "ACGT":
@@ -395,24 +398,24 @@ def call_read(read, variant, haplotypes):
         ):
             return allele, quality
     fitted, fit_quality = fit_indel(read, haplotypes)
-    if fitted == "poor" or fitted == allele == "ref":
+    # A fitted reference cannot supply a missing insertion flank.
+    if fitted == "poor" or (fitted == "ref" and (haplotypes[2] > 0 or allele == "ref")):
         return allele, quality
     return fitted, fit_quality
 
 
 def count_variant(reads, variant, options):
     counts = Counter(overlapping_alignments=len(reads))
-    haplotypes = indel_haplotypes(variant, reads)
     excluded_flags = 4
     for flag, include in ((1024, options.include_duplicates), (256, options.include_secondary),
                           (2048, options.include_supplementary)):
         if not include:
             excluded_flags |= flag
+    retained = [read for read in reads if not (read.flag & excluded_flags) and read.mapq >= options.min_mapq]
+    counts["filtered_alignments"] = len(reads) - len(retained)
+    haplotypes = indel_haplotypes(variant, retained, options.min_baseq)
     callable_reads = []
-    for read in reads:
-        if read.flag & excluded_flags or read.mapq < options.min_mapq:
-            counts["filtered_alignments"] += 1
-            continue
+    for read in retained:
         allele, quality = call_read(read, variant, haplotypes)
         if allele is None:
             counts["uncallable_alignments"] += 1
