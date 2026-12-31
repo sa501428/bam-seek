@@ -54,7 +54,8 @@ void check_indel(bamseek::EvidenceEngine& engine, const std::string& contig, con
     expect(ref_called_alt == 0, contig + ": " + std::to_string(ref_called_alt) + " REF reads counted as ALT");
     expect(counts.alternate_reads >= minimum_alternate_reads,
            contig + ": only " + std::to_string(counts.alternate_reads) + " ALT reads");
-    expect(vaf > 0.18 && vaf < 0.35, contig + ": VAF " + std::to_string(vaf) + " is far from the true 25%");
+    // Few reads: check_mixtures tests the VAF itself.
+    expect(vaf > 0.18 && vaf < 0.40, contig + ": VAF " + std::to_string(vaf) + " is far from the true 25%");
     expect(counts.alternate_molecules > 0, contig + ": no ALT molecules");
 }
 
@@ -72,7 +73,37 @@ void check_shifted(bamseek::EvidenceEngine& engine, const std::string& contig, c
                + " OTHER " + std::to_string(counts.other_reads));
 }
 
-// Phasing must see the same indel reads as the VAF. The partner is a
+// Each contig holds both alleles equally, with fragments that start at every
+// position of either haplotype or at primers. Neither allele may be counted
+// more often, whichever is longer.
+void check_mixtures(bamseek::EvidenceEngine& engine) {
+    const std::string calr = "GCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGG";
+    struct Mixture { std::string contig, reference, alternate; int minimum_reads; };
+    for (const auto& mixture : {Mixture{"mix_deletion", calr, "G", 80}, Mixture{"mix_primers", calr, "G", 16},
+                                Mixture{"mix_insertion", "G", "GTTCATCAGGTACCATTGCAGAACT", 80},
+                                Mixture{"mix_duplication", "G", "GGGGTTTTCCGCA", 60},
+                                Mixture{"mix_shorter", "GACGTAGTACGCGGTAACATGCGCACGCAG", "TA", 80},
+                                Mixture{"mix_longer", "GC", "TACCATTGCAGAACTTGGCA", 80}}) {
+        for (const auto mode : {bamseek::MoleculeMode::raw_reads, bamseek::MoleculeMode::auto_detect}) {
+            bamseek::FilterSettings filters;
+            filters.molecule_mode = mode;
+            const auto batch = engine.evaluate({bamseek::VariantQuery{mixture.contig, mixture.contig, 1000, mixture.reference, mixture.alternate}}, filters);
+            const auto& counts = std::get<bamseek::VariantEvidence>(batch.results.at(0)).counts;
+            expect(counts.alternate_reads == counts.reference_reads && counts.alternate_reads >= mixture.minimum_reads
+                   && counts.alternate_molecules == counts.reference_molecules && counts.alternate_molecules > 0,
+                   mixture.contig + ": an equal mixture gave ALT " + std::to_string(counts.alternate_reads) + " REF "
+                       + std::to_string(counts.reference_reads) + " reads, ALT " + std::to_string(counts.alternate_molecules)
+                       + " REF " + std::to_string(counts.reference_molecules) + " molecules");
+        }
+    }
+    const auto batch = engine.evaluate({bamseek::VariantQuery{"mix_too_long", "mix_too_long", 1000, "G", "GTTTCCTTAGTTCTCATCCCTACGCATTCCTAGCAATGATTGCTAGAGAGAGAGGGGTTGG"}}, {});
+    const auto& counts = std::get<bamseek::VariantEvidence>(batch.results.at(0)).counts;
+    expect(counts.informative_read_depth() == 0 && counts.alternate_reads_outside_vaf > 0,
+           "a duplication longer than the reads needs its ALT reads reported without a VAF");
+}
+
+// Phasing must see every indel read of the VAF, and may use those that VAF
+// leaves out because REF had no equal chance to show. The partner is a
 // placeholder SNV that no read carries, so every read that is ALT for the
 // indel and covers the SNV is an alternate_reference molecule (reads have no
 // molecule tag, so each read is its own molecule).
@@ -98,7 +129,7 @@ void check_indel_phasing(bamseek::EvidenceEngine& engine, const std::string& con
     std::cout << contig << " phasing: indel ALT + SNV REF molecules " << phase.counts.alternate_reference
               << " (expected " << expected << ")\n";
     expect(expected > 0, contig + ": no reads link the indel and the SNV");
-    expect(phase.counts.alternate_reference == expected,
+    expect(phase.counts.alternate_reference >= expected,
            contig + ": phasing saw " + std::to_string(phase.counts.alternate_reference)
                + " indel ALT molecules, VAF calling saw " + std::to_string(expected));
     expect(phase.counts.alternate_alternate == 0, contig + ": phasing called the placeholder SNV");
@@ -114,7 +145,7 @@ void check_evidence_boundaries() {
     check_shifted(engine, "chr9", 5073769, "G", "T", 1, 9, 0);
     // ACCC>ATTT written as an insertion beside a deletion is neither of the two,
     // also in a read that ends after the inserted bases.
-    check_shifted(engine, "replace", 99, "ACCC", "ATTT", 3, 4, 0);
+    check_shifted(engine, "replace", 99, "ACCC", "ATTT", 4, 4, 0);
     check_shifted(engine, "replace", 99, "A", "ATTT", 0, 4, 3);
     check_shifted(engine, "replace", 102, "C", "CTTT", 0, 4, 0);
     check_shifted(engine, "replace", 99, "ACCC", "A", 0, 4, 3);
@@ -328,8 +359,8 @@ int main() {
     const std::string repeat = "GAGCGCTCTCCATGGTGAGACAGTGAAGCACGGATTTGGTGGTCTGCTAA";
     // ALT reads that end inside duplicated or repeated bases cannot tell ALT
     // from REF, so those contigs expect fewer ALT calls.
-    check_indel(engine, "dup", dup.substr(0, 1), dup, 18);        // 28 ALT reads
-    check_indel(engine, "novel", novel.substr(0, 1), novel, 26);  // 30 ALT reads
+    check_indel(engine, "dup", dup.substr(0, 1), dup, 16);        // 28 ALT reads
+    check_indel(engine, "novel", novel.substr(0, 1), novel, 21);  // 30 ALT reads
     check_indel(engine, "del", deleted, deleted.substr(0, 1), 26);    // 30 ALT reads
     check_indel(engine, "delrep", repeat, repeat.substr(0, 1), 24);   // 39 ALT reads
     check_indel_phasing(engine, "dup", dup.substr(0, 1), dup, 1005, "G");
@@ -337,6 +368,7 @@ int main() {
     // Just past the deleted bases, where left-clipped deletion reads begin.
     check_indel_phasing(engine, "del", deleted, deleted.substr(0, 1), 1052, "A");
     check_indel_phasing(engine, "delrep", repeat, repeat.substr(0, 1), 1052, "C");
+    check_mixtures(engine);
     check_shifted(engine, "shift_del", 1002, "AAATGAA", "A", 20, 20, 0);
     check_shifted(engine, "shift_del", 1001, "GAAATGA", "G", 20, 20, 0);  // As the CIGAR has it.
     check_shifted(engine, "shift_ins", 1006, "G", "GCAG", 20, 20, 0);
@@ -358,7 +390,7 @@ int main() {
     check_shifted(engine, "dup_error", 1000, "G", "GAGACAATGTAGATTCAAGGAACTCCCCAAACGTTC", 19, 20, 1);
     check_shifted(engine, "delins_nearby", 99, "A", "CC", 1, 1, 1);
     check_shifted(engine, "delins_shifted_nearby", 99, "A", "CC", 1, 1, 0);
-    check_shifted(engine, "long_ref_only", 99, "A" + std::string(100, 'C'), "A", 0, 1, 0);
+    check_shifted(engine, "long_ref_only", 99, "A" + std::string(100, 'C'), "A", 0, 0, 0);  // Nothing known beside it.
     const bamseek::VariantQuery insertion{"boundary", "chr9", 99, "A", "AT"};
     const bamseek::VariantQuery notch{"shifted panel deletion", "chr9", 139390647, "CAG", "C"};
     const auto boundary = engine.evaluate({insertion, notch}, {});

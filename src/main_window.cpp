@@ -256,8 +256,12 @@ QString variant_origin_label(const VariantOrigin origin) {
 }
 
 bool evidence_present(const VariantEvidence& evidence) {
-    return evidence.counts.alternate_reads > 0
+    return evidence.counts.alternate_reads > 0 || evidence.counts.alternate_reads_outside_vaf > 0
         || (evidence.molecule_counts_available && evidence.counts.alternate_molecules > 0);
+}
+
+QString outside_vaf_label(const EvidenceCounts& counts) {
+    return QString("%1 more ALT read(s) not comparable with REF, so not in VAF").arg(counts.alternate_reads_outside_vaf);
 }
 
 QString compact_label(const QString& label, const QFont& font) {
@@ -2118,7 +2122,7 @@ void MainWindow::start_run(const RunKind kind) {
         }
         // Names the BAM: another one may be designated as current after the run.
         const auto skip_reason = [&](const VariantEvidence& current) -> QString {
-            if (!skip_minimum || current.counts.alternate_molecules >= *skip_minimum) return {};
+            if (!skip_minimum || current.counts.alternate_molecules >= *skip_minimum || current.counts.alternate_reads_outside_vaf > 0) return {};
             if (current.counts.depth() == 0) {
                 return QString("Skipped: no usable reads cover this position in %1, the current BAM of this run (fewer than %2 ALT "
                                "molecules; see Settings)").arg(current_label, QString::number(*skip_minimum));
@@ -3194,6 +3198,7 @@ void MainWindow::fill_card_sample(VariantCardSample& sample, const VariantEviden
     sample.alternate_reads = count.alternate_reads;
     sample.reference_reads = count.reference_reads;
     sample.other_reads = count.other_reads;
+    if (count.depth() == 0 && count.alternate_reads_outside_vaf > 0) sample.note = outside_vaf_label(count);
     sample.read_vaf = count.allele_fraction();
     sample.alternate_forward = count.alternate_forward_reads;
     sample.alternate_reverse = count.alternate_reverse_reads;
@@ -3210,6 +3215,7 @@ void MainWindow::fill_card_sample(VariantCardSample& sample, const VariantEviden
         .arg(evidence.low_base_quality_alignments)
         .arg(last_filters_.minimum_base_quality)
         .arg(count.depth());
+    if (count.alternate_reads_outside_vaf > 0) sample.diagnostic += "\n" + outside_vaf_label(count);
     if (!evidence.molecule_tag_used.empty()) sample.diagnostic += "\n" + QString::fromStdString(evidence.molecule_tag_used);
 }
 
@@ -3365,7 +3371,7 @@ void MainWindow::render_results() {
             QString::number(count.other_reads),
             evidence->molecule_counts_available ? QString::number(count.other_molecules) : "N/A",
             QString("%1 / %2").arg(count.alternate_forward_reads).arg(count.alternate_reverse_reads)};
-        const auto diagnostic = QString("%1 overlapping alignment(s)\n%2 excluded by mapping quality or alignment flags\n"
+        auto diagnostic = QString("%1 overlapping alignment(s)\n%2 excluded by mapping quality or alignment flags\n"
                                         "%3 without a callable allele\n%4 below baseQ %5\n%6 counted as REF, ALT, or OTHER/N")
             .arg(evidence->overlapping_alignments)
             .arg(evidence->filtered_alignments)
@@ -3373,6 +3379,7 @@ void MainWindow::render_results() {
             .arg(evidence->low_base_quality_alignments)
             .arg(last_filters_.minimum_base_quality)
             .arg(count.depth());
+        if (count.alternate_reads_outside_vaf > 0) diagnostic += "\n" + outside_vaf_label(count);
         for (int column = 0; column < values.size(); ++column) {
             auto* item = new QTableWidgetItem(values[column]);
             item->setTextAlignment(column >= 2 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);

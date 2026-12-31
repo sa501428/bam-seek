@@ -25,6 +25,9 @@ need the bases around the site to be told apart:
   neighbor    - EGFR p.S768_D770dup, one base away from p.A767_V769dup
   other_gap   - an unrelated 5 bp deletion just left of an ATA repeat
   hom_repeat  - as long_repeat in every read, one of them misaligned by a base
+The mix_ contigs hold equal numbers of both alleles, so every VAF must be exactly 50%: pairs
+from fragments that start at every position of either haplotype (mix_primers: at primers).
+mix_too_long is a duplication longer than the reads, whose VAF they cannot give.
 The chr9 records cover an insertion boundary and a shifted panel deletion.
 The final synthetic cases exercise nearby unrelated gaps and a missing ALT fit.
 Usage: python3 tests/generate_indel_sam.py tests/data/indel_clips.sam"""
@@ -212,6 +215,62 @@ def aligned_reads():
             add("dup_error", "alt", P + 1, f"{clip}S{150 - clip}M", unit[-clip:] + ref[P + 1:P + 151 - clip])
     return header, reads
 
+CALR = "GCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGG"
+MIXTURES = {}  # Contig: REF and ALT at position 1001.
+
+def mixture_reads(read_length=50, fragment=76):
+    rng = random.Random(16)
+    dna = lambda length: "".join(rng.choice("ACGT") for _ in range(length))
+    header, reads = [], []
+    for name in ("mix_deletion", "mix_insertion", "mix_duplication", "mix_shorter", "mix_longer", "mix_primers", "mix_too_long"):
+        ref = dna(P) + "G" + dna(CONTIG_LEN - P - 1)
+        if name in ("mix_deletion", "mix_primers"):  # The CALR exon 9 deletion of the disease panel.
+            ref, before, after = ref[:P] + CALR + ref[P + len(CALR):], CALR, "G"
+        elif name == "mix_insertion":
+            before, after = "G", "GTTCATCAGGTACCATTGCAGAACT"
+        elif name == "mix_duplication":
+            before, after = "G", ref[P:P + 13]
+        elif name == "mix_too_long":  # No read spans a copy, so none can be told to be REF.
+            before, after = "G", ref[P:P + 61]
+        elif name == "mix_shorter":
+            before, after = ref[P:P + 30], "TA"
+        else:
+            before, after = ref[P:P + 2], "TACCATTGCAGAACTTGGCA"
+        MIXTURES[name] = before, after
+        header.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
+        shared = 1 if before[0] == after[0] else 0
+        left = P + shared                               # Bases before the change.
+        gone, new = len(before) - shared, len(after) - shared
+        alt = ref[:P] + after + ref[P + len(before):]
+        for allele, haplotype, change in (("ref", ref, 0), ("alt", alt, new - gone)):
+            if name == "mix_primers":
+                fragments = [(P - 30, P + len(CALR) + 15 + change)] * 8
+            else:
+                fragments = [(start, start + fragment) for start in range(P - 80, P + (len(after) if allele == "alt" else len(before)) + 5)]
+            for number, (start, end) in enumerate(fragments):
+                placed = []
+                for first in (start, end - read_length):
+                    bases, last = haplotype[first:first + read_length], first + read_length
+                    before_change, after_change = left - first, last - left - new
+                    # The last: within the added copy of a long duplication.
+                    if allele == "ref" or before_change >= read_length or (before_change <= 0 and after_change <= 0):
+                        position, cigar = first, f"{read_length}M"
+                    elif before_change <= 0 and first >= left + new:
+                        position, cigar = first - change, f"{read_length}M"
+                    elif before_change >= 15 and after_change >= 15:
+                        gaps = (f"{new}I" if new else "") + (f"{gone}D" if gone else "")
+                        position, cigar = first, f"{before_change}M{gaps}{after_change}M"
+                    elif before_change >= after_change:
+                        position, cigar = first, f"{before_change}M{read_length - before_change}S"
+                    else:
+                        position, cigar = left + gone, f"{read_length - after_change}S{after_change}M"
+                    placed.append((position, cigar, bases))
+                for mate, (position, cigar, bases) in enumerate(placed):
+                    if P - 90 < position < P + 90:
+                        reads.append(f"{allele}{number}\t{147 if mate else 99}\t{name}\t{position + 1}\t60\t{cigar}\t=\t"
+                                     f"{placed[1 - mate][0] + 1}\t{(start - end) if mate else end - start}\t{bases}\t{'I' * read_length}")
+    return header, reads
+
 def main():
     out = ["@HD\tVN:1.6\tSO:unsorted"]
     scenarios = [scenario("dup", 11, True), scenario("novel", 12, False),
@@ -221,18 +280,19 @@ def main():
     shifted_header, shifted = shifted_reads()
     context_header, context = context_reads()
     aligned_header, aligned = aligned_reads()
-    out += shifted_header + context_header + aligned_header
+    mixture_header, mixture = mixture_reads()
+    out += shifted_header + context_header + aligned_header + mixture_header
     out.extend(f"@SQ\tSN:{name}\tLN:1000" for name in ("delins_nearby", "delins_shifted_nearby", "long_ref_only"))
     out.append("@SQ\tSN:chr9\tLN:141213431")
     # A>AT at 100 requires the right flank for REF. For the shifted NOTCH1
     # deletion, only the MD tag supplies the deleted AG after filtering.
     out.extend([
-        "anchor_end\t0\tchr9\t97\t60\t4M\t*\t0\t0\tAAAA\tIIII",
-        "anchor_clip\t0\tchr9\t97\t60\t4M1S\t*\t0\t0\tAAAAT\tIIIII",
-        "anchor_ref\t0\tchr9\t97\t60\t5M\t*\t0\t0\tAAAAA\tIIIII",
-        "anchor_alt\t0\tchr9\t97\t60\t4M1I1M\t*\t0\t0\tAAAATA\tIIIIII",
-        "anchor_low\t0\tchr9\t97\t60\t5M\t*\t0\t0\tAAAAA\tIIII!",
-        "shifted_notch\t0\tchr9\t139390648\t60\t3M2D3M\t*\t0\t0\tCAGTTT\tIIIIII\tMD:Z:3^AG3",
+        "anchor_end\t0\tchr9\t91\t60\t10M\t*\t0\t0\tCGTGCTGCTA\tIIIIIIIIII",
+        "anchor_clip\t0\tchr9\t91\t60\t10M1S\t*\t0\t0\tCGTGCTGCTAT\tIIIIIIIIIII",
+        "anchor_ref\t0\tchr9\t91\t60\t14M\t*\t0\t0\tCGTGCTGCTAGCTG\tIIIIIIIIIIIIII",
+        "anchor_alt\t0\tchr9\t91\t60\t10M1I4M\t*\t0\t0\tCGTGCTGCTATGCTG\tIIIIIIIIIIIIIII",
+        "anchor_low\t0\tchr9\t91\t60\t14M\t*\t0\t0\tCGTGCTGCTAGCTG\tIIIIIIIIII!III",
+        "shifted_notch\t0\tchr9\t139390642\t60\t9M2D6M\t*\t0\t0\tTCACTCCAGTTTGCA\tIIIIIIIIIIIIIII\tMD:Z:9^AG6",
         "duplicate\t1024\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\tII",
         "secondary\t256\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\tII",
         "supplementary\t2048\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\tII",
@@ -259,7 +319,9 @@ def main():
             out.append(f"{name}_{'alt' if is_alt else 'ref'}_{i}\t{flag}\t{name}\t{ref_start + 1}\t60\t{cigar}\t*\t0\t0\t{read}\t{'I' * len(read)}")
         change = f"{ref[P]}>{ref[P]}{ins}" if shift > 0 else f"{ref[P]}{ins}>{ref[P]}"
         print(f"{name}: anchor {name}:{P + 1} {change}  reads alt={truth['alt']} ref={truth['ref']}")
-    out += shifted + context + aligned
+    out += shifted + context + aligned + mixture
+    for name, alleles in MIXTURES.items():
+        print(f"{name}: {name}:{P + 1} {'>'.join(alleles)}")
     # Exact and shifted A>CC alleles remain identifiable despite an unrelated nearby gap.
     for contig, cigar, ref, alt in (
         ("delins_nearby", "10M1I6M1I14M", "GTAATGGTTAACATACCAATGGCCTTGTAC", "GTAATGGTTCCACATACGCAATGGCCTTGTAC"),

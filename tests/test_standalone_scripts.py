@@ -60,7 +60,7 @@ def check_alleles():
     Path("replace.txt").write_text("replace 100 ACCC ATTT\nreplace 100 A ATTT\nreplace 103 C CTTT\nreplace 100 ACCC A\n")
     _, replaced, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "replace.txt")
     found = {(row["ref"], row["alt"]): (row["alt_reads"], row["ref_reads"], row["other_reads"]) for row in replaced}
-    assert found == {("ACCC", "ATTT"): ("3", "4", "0"), ("A", "ATTT"): ("0", "4", "3"),
+    assert found == {("ACCC", "ATTT"): ("4", "4", "0"), ("A", "ATTT"): ("0", "4", "3"),
                      ("C", "CTTT"): ("0", "4", "0"), ("ACCC", "A"): ("0", "4", "3")}, found
     # Two read groups reuse the same read names, one with REF and one with ALT.
     Path("shared.txt").write_text("shared 100 A T\n")
@@ -161,7 +161,7 @@ def main():
         "dup_error 1001 G GAGACAATGTAGATTCAAGGAACTCCCCAAACGTTC": (19, 20, 1),
         "delins_nearby 100 A CC": (1, 1, 1),
         "delins_shifted_nearby 100 A CC": (1, 1, 0),
-        f"long_ref_only 100 A{'C' * 100} A": (0, 1, 0),
+        f"long_ref_only 100 A{'C' * 100} A": (0, 0, 0),  # Nothing known beside it.
     }
     # The first two are one variant, so they go in separate lists to count both spellings.
     for spellings in (list(shifted)[:1], list(shifted)[1:]):
@@ -169,6 +169,23 @@ def main():
         _, rows, _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "shifted.txt")
         found = [tuple(int(row[f"{allele}_reads"]) for allele in ("alt", "ref", "other")) for row in rows]
         assert found == [shifted[spelling] for spelling in spellings], f"shifted indels: {found}"
+
+    # Each contig holds both alleles equally, with fragments that start at every position of
+    # either haplotype or at primers. Neither allele may be counted more often.
+    calr = "GCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGG"
+    Path("mixtures.txt").write_text(
+        f"mix_deletion 1001 {calr} G\nmix_primers 1001 {calr} G\nmix_insertion 1001 G GTTCATCAGGTACCATTGCAGAACT\n"
+        "mix_duplication 1001 G GGGGTTTTCCGCA\nmix_shorter 1001 GACGTAGTACGCGGTAACATGCGCACGCAG TA\n"
+        "mix_longer 1001 GC TACCATTGCAGAACTTGGCA\n")
+    _, mixtures, _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "mixtures.txt")
+    for row in mixtures:
+        assert int(row["alt_reads"]) >= 16 and row["read_vaf"] == row["molecule_vaf"] == "0.5", row
+    # Reads cannot give the VAF of a duplication longer than they are, but must not deny it.
+    Path("long.txt").write_text("mix_too_long 1001 G GTTTCCTTAGTTCTCATCCCTACGCATTCCTAGCAATGATTGCTAGAGAGAGAGGGGTTGG\n")
+    for role, variants in (("--bam", "--current-variants"), ("--current-bam", "--historical-variants")):
+        _, (long,), narrative, _ = run("bam_seek_report", role, INDEL_BAM, variants, "long.txt")
+        assert long["read_vaf"] == "NA" and int(long["alt_reads_outside_vaf"]) > 0, long
+        assert "ALT evidence" in narrative and "ALT reads not comparable with REF" in narrative, narrative
 
     # End-of-read, clipped, spanning, explicit ALT and low-quality right flanks.
     Path("boundary.txt").write_text("chr9 100 A AT\nchr9 139390648 CAG C\n")

@@ -16,7 +16,7 @@ table_fields <- c(
   "ref_forward_reads", "ref_reverse_reads", "alt_forward_reads", "alt_reverse_reads",
   "ref_molecules", "alt_molecules", "other_molecules", "total_molecule_depth",
   "informative_molecule_depth", "molecule_vaf", "overlapping_alignments", "filtered_alignments",
-  "uncallable_alignments", "low_base_quality_alignments", "molecule_tag", "reads_missing_molecule_tag"
+  "uncallable_alignments", "alt_reads_outside_vaf", "low_base_quality_alignments", "molecule_tag", "reads_missing_molecule_tag"
 )
 
 parse_variant <- function(line, allow_annotation = TRUE) {
@@ -356,6 +356,7 @@ parse_alignment <- function(line) {
        end = start + max(1, sum(ref_sizes)), mapq = as.integer(fields[5L]),
        mate_start = if (fields[7L] %in% c("=", fields[3L]) && mate >= 0) mate else start,
        template_length = abs(as.numeric(fields[9L])), sequence = sequence, quality = quality,
+       block_start = ref_pos[aligned], block_index = read_pos[aligned] - 1L,
        positions = positions, indices = indices, insertion_anchors = ref_pos[insertions] - 1,
        inserted = inserted, insertion_positions = ref_pos[insertion_events], insertion_sizes = sizes[insertion_events],
        delete_start = ref_pos[deletion], delete_end = ref_pos[deletion] + sizes[deletion],
@@ -769,7 +770,7 @@ same_event <- function(left, right) {
 # because it is clipped there, as from indel_events. Bases beyond the read's end are N.
 fitted_insertion <- function(read, haplotypes) {
   change <- haplotypes$change
-  if (change < 3) return(list())
+  if (change < 1) return(list())
   site <- haplotypes$start + haplotypes$anchor + c(-25, 25)
   # Most reads align straight through the site and need no fit.
   if (all(site %in% read$positions) && !any(read$indel_start > site[1L] & read$indel_start <= site[2L])) return(list())
@@ -901,8 +902,7 @@ local_haplotypes <- function(query, reads, min_baseq) {
                      reference = reference, alternate = alternate, min_baseq = min_baseq)
   haplotypes$rivals <- if (!anchored(query)) {
     rival_alleles(reads, query, haplotypes)
-  } else if (abs(change) >= 3 || change == 2) {
-    # One inserted base is always judged on its quality, but the second of two is not.
+  } else {
     rival_haplotypes(reads, haplotypes)
   }
   haplotypes
@@ -1010,6 +1010,110 @@ needed_bases <- function(read, query) {
   c(min(start - margin, gap_start - 1), max(start + max(nchar(query$ref), nchar(query$alt)) + margin, gap_end + 1))
 }
 
+# The call of a read that is clipped at, or ends within, a delins or a substitution of several
+# bases. As in call_complex, the variant's own bases must match.
+fit_complex <- function(read, query, haplotypes) {
+  first <- query$position - 1 - haplotypes$start
+  haplotypes$rivals <- lapply(haplotypes$rivals, function(rival) {
+    list(bases = c(head(haplotypes$reference, first), rival, tail(haplotypes$reference, -(first + nchar(query$ref)))),
+         net = haplotypes$change, commoner = FALSE, as_common = TRUE)
+  })
+  fitted <- fit_indel(read, haplotypes)
+  if (!fitted$allele %in% c("ref", "alt")) return(call(""))
+  if (fitted$allele == "alt") {
+    slots <- first + seq_len(nchar(query$alt))
+    indices <- slots - fitted$offset
+    inside <- indices >= 1 & indices <= length(read$sequence)
+    known <- read$quality[indices[inside]] >= haplotypes$min_baseq
+    if (any(read$sequence[indices[inside]][known] != haplotypes$alternate[slots[inside]][known])) return(call(""))
+  }
+  fitted
+}
+
+# Where REF differs from ALT and ALT from REF when both are aligned at their left ends, and the
+# same at their right ends. No read may show the other allele's base, as just outside an
+# amplicon: it counts as different.
+distinguishing_sites <- function(haplotypes) {
+  if (is.null(haplotypes)) return(NULL)
+  differ <- function(left, right, shift) {
+    positions <- seq_along(left)
+    other <- right[ifelse(positions + shift >= 1, positions + shift, NA)]
+    positions[which(left != other & left != "N")] - 1
+  }
+  reference <- haplotypes$reference
+  alternate <- haplotypes$alternate
+  list(left_reference = differ(reference, alternate, 0), left_alternate = differ(alternate, reference, 0),
+       right_reference = differ(reference, alternate, haplotypes$change),
+       right_alternate = differ(alternate, reference, -haplotypes$change))
+}
+
+# Whether reads start at primers rather than anywhere: at least 3 of them, and one in five,
+# share the position of their first sequenced base.
+fixed_starts <- function(reads) {
+  starts <- unlist(lapply(reads, function(read) {
+    blocks <- length(read$block_start)
+    if (!blocks) return(NULL)
+    reverse <- bitwAnd(read$flag, 16L) != 0L
+    start <- if (reverse) read$block_start[blocks] - read$block_index[blocks] + length(read$sequence)
+             else read$block_start[1L] - read$block_index[1L]
+    paste(reverse, sprintf("%.0f", start))
+  }))
+  commonest <- if (length(starts)) max(table(starts)) else 0
+  commonest >= 3 && commonest * 5 >= length(reads)
+}
+
+# Whether a read of either allele would be told apart from the other allele here. A long
+# deletion leaves REF two junctions to show and ALT only one, and an insertion the reverse, so
+# counting every read that shows its allele would favor one of them. A read counts for VAF only
+# if the same read of the other allele would count too: one of the same length with the same
+# first sequenced base or, for a pair from random fragments, from a fragment with the same start
+# and length. Each needs two known bases that differ from the other allele, whether that is
+# aligned with its left or its right end.
+comparable <- function(read, allele, haplotypes, sites, fixed) {
+  change <- haplotypes$change
+  size <- length(read$sequence)
+  usable <- read$sequence %in% c("A", "C", "G", "T", "=") & read$quality >= haplotypes$min_baseq
+  before <- sum(read$block_start <= haplotypes$start + haplotypes$anchor)
+  blocks <- intersect(c(before, before + 1L), seq_along(read$block_start))
+  offsets <- read$block_start[blocks] - read$block_index[blocks] - haplotypes$start
+  haplotype <- haplotypes$reference
+  if (allele == "alt") {
+    haplotype <- haplotypes$alternate
+    offsets <- c(offsets, offsets + change)
+  }
+  offsets <- sort(unique(offsets))
+  own <- offsets[1L]
+  if (length(offsets) > 1L) {
+    own <- offsets[which.max(vapply(offsets, function(offset) {
+      first <- max(0, offset)
+      last <- min(length(haplotype), offset + size)
+      slots <- first + seq_len(max(0, last - first))
+      sum(haplotype[slots] == read$sequence[slots - offset])
+    }, numeric(1L)))]
+  }
+  # The first sequenced base of a reverse read is its last one here.
+  moved <- if (bitwAnd(read$flag, 16L) != 0L && (fixed || bitwAnd(read$flag, 1L) == 0L)) change else 0
+  in_reference <- if (allele == "ref") own else own - moved
+  in_alternate <- if (allele == "ref") own + moved else own
+  told_apart <- function(positions, offset) {
+    indices <- positions - offset + 1
+    sum(usable[indices[indices >= 1 & indices <= size]]) >= 2L
+  }
+  # At least half of the bases beside the variant where a read lies, on each side of it:
+  # fit_indel cannot place a read that is clipped there otherwise.
+  known_flanks <- function(haplotype, size_of_change, offset) {
+    all(vapply(haplotypes$anchor + c(-24, 1 + size_of_change), function(start) {
+      first <- max(0, offset, start)
+      last <- min(length(haplotype), offset + size, start + 25)
+      first >= last || sum(haplotype[first + seq_len(last - first)] == "N") * 2 <= last - first
+    }, logical(1L)))
+  }
+  known_flanks(haplotypes$reference, max(0, -change), in_reference) &&
+    known_flanks(haplotypes$alternate, max(0, change), in_alternate) &&
+    told_apart(sites$left_reference, in_reference) && told_apart(sites$left_alternate, in_alternate) &&
+    told_apart(sites$right_reference, in_reference) && told_apart(sites$right_alternate, in_alternate)
+}
+
 call_read <- function(read, query, haplotypes) {
   start <- query$position - 1
   end <- start + nchar(query$ref)
@@ -1030,7 +1134,10 @@ call_read <- function(read, query, haplotypes) {
     if (any(bases == "N" & positions >= needed[1L] & positions < needed[2L] & (positions < start | positions >= end))) return(call(""))
     read$sequence[read$indices[match_ref]] <- bases
   }
-  if (!is.null(haplotypes) && !anchored(query)) return(call_complex(read, query, haplotypes))
+  if (!is.null(haplotypes) && !anchored(query)) {
+    called <- call_complex(read, query, haplotypes)
+    return(if (nzchar(called$allele)) called else fit_complex(read, query, haplotypes))
+  }
   cigar <- call_cigar(read, query)
   if (!is.null(haplotypes) && cigar$allele == "alt" && may_be_rival(read, haplotypes)) return(call(""))
   if (is.null(haplotypes) || cigar$allele == "alt") return(cigar)
@@ -1038,7 +1145,6 @@ call_read <- function(read, query, haplotypes) {
   if (!is.null(shifted) && (shifted$allele == "alt" || cigar$allele == "ref")) {
     return(if (shifted$allele == "alt" && may_be_rival(read, haplotypes)) call("") else shifted)
   }
-  if (abs(haplotypes$change) < 3) return(cigar)
   if (cigar$allele == "other") {
     if (any(read$insertion_anchors >= start & read$insertion_anchors < end) ||
         any(read$delete_op == "D" & read$delete_start <= end & read$delete_end > start)) {
@@ -1158,6 +1264,8 @@ count_variant <- function(reads, query, options) {
   counts["filtered_alignments"] <- sum(!retained)
   reads <- reads[retained]
   haplotypes <- local_haplotypes(query, reads, options$min_baseq)
+  sites <- distinguishing_sites(haplotypes)
+  fixed <- !is.null(sites) && fixed_starts(reads)
   calls <- character(length(reads))
   for (index in seq_along(reads)) {
     read <- reads[[index]]
@@ -1167,6 +1275,9 @@ count_variant <- function(reads, query, options) {
       counts["uncallable_alignments"] <- counts["uncallable_alignments"] + 1L
     } else if (called$quality < options$min_baseq) {
       counts["low_base_quality_alignments"] <- counts["low_base_quality_alignments"] + 1L
+    } else if (!is.null(sites) && allele != "other" && !comparable(read, allele, haplotypes, sites, fixed)) {
+      counts["uncallable_alignments"] <- counts["uncallable_alignments"] + 1L
+      if (allele == "alt") counts["alt_reads_outside_vaf"] <- counts["alt_reads_outside_vaf"] + 1L
     } else {
       calls[index] <- allele
       field <- paste0(allele, "_reads")
@@ -1250,6 +1361,10 @@ evidence_item <- function(query, counts) {
   if (alt > 0L) {
     molecules <- counts$alt_molecules
     details <- c(details, paste(molecules, if (molecules == 1L) "molecule" else "molecules"))
+  } else if (counts$alt_reads_outside_vaf > 0L) {
+    # Such as a duplication about as long as the reads, which no read can show to be absent.
+    outside <- counts$alt_reads_outside_vaf
+    details <- c(details, paste(outside, "ALT", if (outside == 1L) "read" else "reads", "not comparable with REF"))
   }
   sprintf("%s (%s)", annotated_name(query), paste(details, collapse = ", "))
 }
@@ -1257,7 +1372,9 @@ evidence_item <- function(query, counts) {
 # OTHER reads support neither allele, so they cannot show that a variant is absent.
 informative <- function(counts) !is.null(counts) && counts$informative_read_depth > 0L
 
-alternate_seen <- function(counts) counts$alt_reads > 0L || counts$alt_molecules > 0L
+alternate_seen <- function(counts) {
+  counts$alt_reads > 0L || counts$alt_molecules > 0L || counts$alt_reads_outside_vaf > 0L
+}
 
 historical_paragraph <- function(groups) {
   absent <- detected <- uncovered <- unsupported <- unevaluated <- character()
@@ -1266,7 +1383,7 @@ historical_paragraph <- function(groups) {
     counts <- group$counts
     if (is.null(counts)) {
       unevaluated <- c(unevaluated, variant_label(query))
-    } else if (counts$total_read_depth == 0L) {
+    } else if (counts$total_read_depth == 0L && !alternate_seen(counts)) {
       uncovered <- c(uncovered, variant_label(query))
     } else if (alternate_seen(counts)) {
       detected <- c(detected, evidence_item(query, counts))

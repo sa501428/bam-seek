@@ -161,6 +161,10 @@ std::string evidence_item(const VariantEvidence& evidence, const bool force_zero
         const auto molecules = evidence.molecule_counts_available
             ? std::to_string(counts.alternate_molecules) : std::string("N/A");
         details.push_back(molecules + (molecules == "1" ? " molecule" : " molecules"));
+    } else if (!alternate_evidence && counts.alternate_reads_outside_vaf > 0) {
+        // Such as a duplication about as long as the reads, which no read can show to be absent.
+        const auto outside = counts.alternate_reads_outside_vaf;
+        details.push_back(std::to_string(outside) + " ALT read" + (outside == 1 ? "" : "s") + " not comparable with REF");
     }
     std::string detail_text;
     for (const auto& detail : details) {
@@ -173,7 +177,7 @@ std::string evidence_item(const VariantEvidence& evidence, const bool force_zero
 bool alternate_seen(const VariantEvidence& evidence) {
     // A variant is "not seen" only with truly zero ALT reads; any ALT read (or
     // grouped ALT molecule) counts as low-level evidence.
-    return evidence.counts.alternate_reads > 0
+    return evidence.counts.alternate_reads > 0 || evidence.counts.alternate_reads_outside_vaf > 0
         || (evidence.molecule_counts_available && evidence.counts.alternate_molecules > 0);
 }
 
@@ -322,7 +326,7 @@ std::string lost_paragraph(const std::vector<const ComparativeEvidence*>& varian
     for (const auto* item : variants) {
         const auto& variant = item->evidence;
         if (!item->evaluated) unevaluated_labels.push_back(variant_label(variant.query));
-        else if (variant.counts.depth() == 0) uncovered_labels.push_back(variant_label(variant.query));
+        else if (variant.counts.depth() == 0 && !alternate_seen(variant)) uncovered_labels.push_back(variant_label(variant.query));
         else if (alternate_seen(variant)) detected_labels.push_back(evidence_item(variant, false, true));
         else if (!informative(*item)) unsupported_labels.push_back(variant_label(variant.query));
         else absent_labels.push_back(evidence_item(variant, false, true));

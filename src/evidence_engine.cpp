@@ -437,21 +437,16 @@ int base_quality_at(const igv::Alignment& alignment, const std::size_t read_posi
 // is the majority of the reads' aligned bases; soft-clipped bases never vote,
 // nor do the bases of a read that writes its matches as SEQ '=': those that it
 // spells out are its mismatches.
-// Indels of 1-2 bp are not fitted: aligners almost always write them in the
-// CIGAR, and in a homopolymer the two haplotypes are too alike to judge. Their
-// haplotypes only serve to recognize the same indel placed elsewhere in a
-// repeat (see shifted_indel_call). Of a delins or a substitution of several
-// bases, only the reference is used (see call_complex_allele).
-constexpr std::size_t minimum_fitted_indel = 3;
+// A delins or a substitution of several bases is fitted only where the read
+// does not align on both sides of it (see call_complex_allele).
 struct LocalHaplotypes {
     std::int64_t window_start{};  // Reference position of reference[0].
     std::string reference;        // 'N' where no read covers the position.
-    std::string alternate;        // reference with an anchored indel applied; otherwise empty.
+    std::string alternate;        // reference with the variant applied.
     std::int64_t anchor_index{};  // Index of the anchor (last shared base) in both.
-    std::int64_t inserted{};      // Number of inserted bases (0 for a deletion).
-    std::int64_t deleted{};       // Number of deleted bases (0 for an insertion).
+    std::int64_t inserted{};      // Number of bases that ALT is longer (0 for a deletion).
+    std::int64_t deleted{};       // Number of bases that ALT is shorter (0 for an insertion).
     int minimum_base_quality{};
-    bool fit_reads = false;       // Long enough to compare whole reads with both haplotypes.
     // The reference with each other insertion (or deletion) that the reads carry.
     // Neighboring duplications, say, can differ from each other by a single base,
     // so a read of one fits the other far better than REF.
@@ -462,6 +457,8 @@ struct LocalHaplotypes {
     // For a delins with a longer ALT: other alleles of its length that at least as
     // many reads spell out.
     std::vector<std::string> rival_alleles;
+
+    std::int64_t change() const { return inserted - deleted; }
 };
 
 // The reference bases deleted by each D operation, from the MD tag ("10^AC5").
@@ -593,7 +590,7 @@ struct CountedEvent {
 // The read's events of the query's kind, as long as the query's or long enough to be fitted.
 std::vector<IndelEvent> indel_events(const igv::Alignment& alignment, const LocalHaplotypes& haplotypes) {
     const bool insertion = haplotypes.inserted > 0;
-    const auto minimum_size = std::min(static_cast<std::int64_t>(minimum_fitted_indel), std::max(haplotypes.inserted, haplotypes.deleted));
+    const auto minimum_size = std::min<std::int64_t>(3, std::max(haplotypes.inserted, haplotypes.deleted));
     const auto width = static_cast<std::int64_t>(haplotypes.reference.size());
     const auto read_length = static_cast<std::int64_t>(alignment.sequence.size());
     auto reference_position = alignment.interval.start;
@@ -656,7 +653,7 @@ HaplotypeVerdict fit_indel_haplotypes(const igv::Alignment& alignment, const Loc
 // The insertion of a read that fits ALT but whose own alignment does not show
 // it, mostly because it is clipped there. Bases beyond the read's end are N.
 std::optional<IndelEvent> fitted_insertion(const igv::Alignment& alignment, const LocalHaplotypes& haplotypes) {
-    if (!haplotypes.fit_reads || haplotypes.inserted == 0) return std::nullopt;
+    if (haplotypes.inserted == 0) return std::nullopt;
     // Most reads align straight through the site and need no fit.
     constexpr std::int64_t margin = 25;
     const auto anchor = haplotypes.window_start + haplotypes.anchor_index;
@@ -798,15 +795,12 @@ void add_rival_alleles(LocalHaplotypes& haplotypes, const VariantQuery& query,
 std::optional<LocalHaplotypes> local_haplotypes(const VariantQuery& query, const std::vector<igv::Alignment>& alignments,
                                                const FilterSettings& filters) {
     if (query.reference.size() == 1 && query.alternate.size() == 1) return std::nullopt;
-    const bool insertion = query.alternate.starts_with(query.reference);
     const bool anchored = anchored_or_single_base(query);
-    const auto length = std::max(query.reference.size(), query.alternate.size()) - std::min(query.reference.size(), query.alternate.size());
     constexpr std::int64_t flank = 400;
     const auto shared = std::min(query.reference.size(), query.alternate.size());
     const auto anchor = query.position + static_cast<std::int64_t>(shared) - 1;
     LocalHaplotypes haplotypes;
     haplotypes.minimum_base_quality = filters.minimum_base_quality;
-    haplotypes.fit_reads = length >= minimum_fitted_indel;
     haplotypes.window_start = std::max<std::int64_t>(0, query.position - flank);
     const auto window_end = query.position + static_cast<std::int64_t>(query.reference.size()) + flank;
     const auto width = static_cast<std::size_t>(window_end - haplotypes.window_start);
@@ -879,22 +873,15 @@ std::optional<LocalHaplotypes> local_haplotypes(const VariantQuery& query, const
         }
     }
     haplotypes.anchor_index = anchor - haplotypes.window_start;
-    if (!anchored) {
-        add_rival_alleles(haplotypes, query, alignments, filters);
-        return haplotypes;
-    }
+    const auto net = static_cast<std::int64_t>(query.alternate.size()) - static_cast<std::int64_t>(query.reference.size());
+    haplotypes.inserted = std::max<std::int64_t>(0, net);
+    haplotypes.deleted = std::max<std::int64_t>(0, -net);
+    auto allele = query.alternate;
+    std::transform(allele.begin(), allele.end(), allele.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     haplotypes.alternate = haplotypes.reference;
-    if (insertion) {
-        auto inserted = query.alternate.substr(query.reference.size());
-        std::transform(inserted.begin(), inserted.end(), inserted.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-        haplotypes.inserted = static_cast<std::int64_t>(inserted.size());
-        haplotypes.alternate.insert(static_cast<std::size_t>(haplotypes.anchor_index + 1), inserted);
-    } else {
-        haplotypes.deleted = static_cast<std::int64_t>(query.reference.size() - query.alternate.size());
-        haplotypes.alternate.erase(static_cast<std::size_t>(haplotypes.anchor_index + 1), static_cast<std::size_t>(haplotypes.deleted));
-    }
-    // One inserted base is always judged on its quality, but the second of two is not.
-    if (haplotypes.fit_reads || haplotypes.inserted == 2) add_rivals(haplotypes, alignments, filters);
+    haplotypes.alternate.replace(static_cast<std::size_t>(query.position - haplotypes.window_start), query.reference.size(), allele);
+    if (anchored) add_rivals(haplotypes, alignments, filters);
+    else add_rival_alleles(haplotypes, query, alignments, filters);
     return haplotypes;
 }
 
@@ -1306,6 +1293,156 @@ HaplotypeVerdict fit_indel_haplotypes(
     return near ? fit_indel_haplotypes(alignment, haplotypes, false) : HaplotypeVerdict{HaplotypeFit::tie, 0};
 }
 
+// Decides which reads count for VAF. A long deletion leaves REF two junctions
+// to show and ALT only one, and an insertion the reverse, so counting every
+// read that shows its allele would favor one of them. A read counts only if the
+// same read of the other allele would count too: one of the same length with
+// the same first sequenced base or, for a pair from random fragments, from a
+// fragment with the same start and length. Each needs two known bases that
+// differ from the other allele, whether that is aligned with its left or its
+// right end.
+class ComparableReads {
+public:
+    ComparableReads(const LocalHaplotypes& haplotypes, const std::vector<igv::Alignment>& alignments, const FilterSettings& filters)
+        : haplotypes_(haplotypes), fixed_starts_(fixed_starts(alignments, filters)),
+          left_reference_(differences(haplotypes.reference, haplotypes.alternate, 0)),
+          left_alternate_(differences(haplotypes.alternate, haplotypes.reference, 0)),
+          right_reference_(differences(haplotypes.reference, haplotypes.alternate, haplotypes.change())),
+          right_alternate_(differences(haplotypes.alternate, haplotypes.reference, -haplotypes.change())) {}
+
+    bool operator()(const igv::Alignment& alignment, const Allele allele) const {
+        const bool reference = allele == Allele::reference;
+        const auto own = haplotype_offset(alignment, reference);
+        // The first sequenced base of a reverse read is its last one here.
+        const bool reverse = (alignment.flags & flag_reverse) != 0;
+        const bool paired = (alignment.flags & flag_paired) != 0;
+        const auto moved = reverse && (fixed_starts_ || !paired) ? haplotypes_.change() : 0;
+        const auto in_reference = reference ? own : own - moved;
+        const auto in_alternate = reference ? own + moved : own;
+        const auto read_length = std::ssize(alignment.sequence);
+        return known_flanks(haplotypes_.reference, haplotypes_.deleted, in_reference, read_length)
+            && known_flanks(haplotypes_.alternate, haplotypes_.inserted, in_alternate, read_length)
+            && told_apart(alignment, left_reference_, in_reference) && told_apart(alignment, left_alternate_, in_alternate)
+            && told_apart(alignment, right_reference_, in_reference) && told_apart(alignment, right_alternate_, in_alternate);
+    }
+
+private:
+    using Positions = std::vector<std::int64_t>;
+
+    // Where a run of aligned bases starts.
+    struct Block { std::int64_t reference_start{}, read_index{}; };
+    static std::vector<Block> aligned_blocks(const igv::Alignment& alignment) {
+        std::vector<Block> blocks;
+        auto reference_position = alignment.interval.start;
+        std::int64_t read_position = 0;
+        for (const auto& operation : alignment.cigar) {
+            const auto length = static_cast<std::int64_t>(operation.length);
+            const char kind = operation.operation;
+            const bool aligned = kind == 'M' || kind == '=' || kind == 'X';
+            if (aligned) blocks.push_back({reference_position, read_position});
+            if (aligned || kind == 'D' || kind == 'N') reference_position += length;
+            if (aligned || kind == 'I' || kind == 'S') read_position += length;
+        }
+        return blocks;
+    }
+
+    // Whether reads start at primers rather than anywhere: at least 3 of them,
+    // and one in five, share the position of their first sequenced base.
+    static bool fixed_starts(const std::vector<igv::Alignment>& alignments, const FilterSettings& filters) {
+        std::map<std::pair<bool, std::int64_t>, std::int64_t> starts;
+        std::int64_t reads = 0;
+        std::int64_t commonest = 0;
+        for (const auto& alignment : alignments) {
+            if (!include_alignment(alignment, filters)) continue;
+            ++reads;
+            const auto blocks = aligned_blocks(alignment);
+            if (blocks.empty()) continue;
+            const bool reverse = (alignment.flags & flag_reverse) != 0;
+            const auto start = reverse ? blocks.back().reference_start - blocks.back().read_index + std::ssize(alignment.sequence)
+                                       : blocks.front().reference_start - blocks.front().read_index;
+            commonest = std::max(commonest, ++starts[{reverse, start}]);
+        }
+        return commonest >= 3 && commonest * 5 >= reads;
+    }
+
+    // Where one haplotype differs from the other, moved by `shift`. No read may
+    // show the other's base, as just outside an amplicon: it counts as different.
+    static Positions differences(const std::string& left, const std::string& right, const std::int64_t shift) {
+        Positions positions;
+        for (auto position = std::max<std::int64_t>(0, -shift); position < std::min<std::int64_t>(std::ssize(left), std::ssize(right) - shift); ++position) {
+            const char base = left[static_cast<std::size_t>(position)];
+            const char other = right[static_cast<std::size_t>(position + shift)];
+            if (base != other && base != 'N') positions.push_back(position);
+        }
+        return positions;
+    }
+
+    // Index in the read's haplotype of its first base. An ALT read is aligned
+    // on one side of the variant, and that side can be either.
+    std::int64_t haplotype_offset(const igv::Alignment& alignment, const bool reference) const {
+        const auto& haplotype = reference ? haplotypes_.reference : haplotypes_.alternate;
+        const auto anchor = haplotypes_.window_start + haplotypes_.anchor_index;
+        const auto blocks = aligned_blocks(alignment);
+        const auto after = std::find_if(blocks.begin(), blocks.end(), [anchor](const Block& block) { return block.reference_start > anchor; });
+        std::set<std::int64_t> offsets;
+        const auto add = [&](const Block& block) {
+            const auto offset = block.reference_start - block.read_index - haplotypes_.window_start;
+            offsets.insert(offset);
+            if (!reference) offsets.insert(offset + haplotypes_.change());
+        };
+        if (after != blocks.begin()) add(*std::prev(after));
+        if (after != blocks.end()) add(*after);
+        std::int64_t best = 0;
+        std::int64_t most = -1;
+        for (const auto offset : offsets) {
+            const auto first = std::max<std::int64_t>(0, offset);
+            const auto last = std::min<std::int64_t>(std::ssize(haplotype), offset + std::ssize(alignment.sequence));
+            std::int64_t matches = 0;
+            for (auto position = first; position < last; ++position) {
+                matches += std::toupper(static_cast<unsigned char>(alignment.sequence[static_cast<std::size_t>(position - offset)]))
+                    == haplotype[static_cast<std::size_t>(position)];
+            }
+            if (matches > most) { most = matches; best = offset; }
+        }
+        return best;
+    }
+
+    // Whether at least half of the bases beside the variant are known where a
+    // read lies, on each side of it: fit_indel_haplotypes cannot place a read
+    // that is clipped there otherwise.
+    bool known_flanks(const std::string& haplotype, const std::int64_t length, const std::int64_t offset, const std::int64_t read_length) const {
+        constexpr std::int64_t margin = 25;
+        const auto known = [&](const std::int64_t from, const std::int64_t to) {
+            const auto first = std::max({std::int64_t{0}, offset, from});
+            const auto last = std::min<std::int64_t>({std::ssize(haplotype), offset + read_length, to});
+            return first >= last || std::count(haplotype.begin() + first, haplotype.begin() + last, 'N') * 2 <= last - first;
+        };
+        const auto start = haplotypes_.anchor_index + 1;
+        return known(start - margin, start) && known(start + length, start + length + margin);
+    }
+
+    // Whether the read has known bases at two of these positions.
+    bool told_apart(const igv::Alignment& alignment, const Positions& positions, const std::int64_t offset) const {
+        int found = 0;
+        for (auto position = std::lower_bound(positions.begin(), positions.end(), offset); position != positions.end() && found < 2; ++position) {
+            const auto index = *position - offset;
+            if (index >= std::ssize(alignment.sequence)) break;
+            const auto base = std::toupper(static_cast<unsigned char>(alignment.sequence[static_cast<std::size_t>(index)]));
+            // SEQ '=' stands for a reference base, which is known.
+            if ((base == 'A' || base == 'C' || base == 'G' || base == 'T' || base == '=')
+                && base_quality_at(alignment, static_cast<std::size_t>(index)) >= haplotypes_.minimum_base_quality) ++found;
+        }
+        return found == 2;
+    }
+
+    const LocalHaplotypes& haplotypes_;
+    bool fixed_starts_;
+    Positions left_reference_;
+    Positions left_alternate_;
+    Positions right_reference_;
+    Positions right_alternate_;
+};
+
 // Calls one variant's allele in each read. A delins or a substitution of
 // several bases is called by call_complex_allele and everything else from the
 // CIGAR by call_allele. An anchored indel that the CIGAR places elsewhere in a
@@ -1327,6 +1464,7 @@ class AlleleCaller {
 public:
     AlleleCaller(VariantQuery query, const std::vector<igv::Alignment>& alignments, const FilterSettings& filters)
         : query_(std::move(query)), haplotypes_(local_haplotypes(query_, alignments, filters)) {}
+    const std::optional<LocalHaplotypes>& haplotypes() const { return haplotypes_; }
     AlleleCall operator()(const igv::Alignment& alignment) const {
         // A reference skip is not observation of a genomic junction. SAM SEQ '='
         // stands for the reference base at its aligned position. The query
@@ -1394,7 +1532,10 @@ private:
     }
 
     AlleleCall call(const igv::Alignment& alignment) const {
-        if (!anchored_or_single_base(query_)) return call_complex_allele(alignment, query_, *haplotypes_);
+        if (!anchored_or_single_base(query_)) {
+            const auto called = call_complex_allele(alignment, query_, *haplotypes_);
+            return called.allele == Allele::no_call ? fit_complex_allele(alignment) : called;
+        }
         const auto cigar_call = call_allele(alignment, query_);
         if (cigar_call.allele == Allele::alternate && haplotypes_ && may_be_rival(alignment)) return {Allele::no_call, 0};
         if (!haplotypes_ || cigar_call.allele == Allele::alternate) return cigar_call;
@@ -1402,7 +1543,6 @@ private:
             shifted && (shifted->allele == Allele::alternate || cigar_call.allele == Allele::reference)) {
             return shifted->allele == Allele::alternate && may_be_rival(alignment) ? AlleleCall{Allele::no_call, 0} : *shifted;
         }
-        if (!haplotypes_->fit_reads) return cigar_call;
         if (cigar_call.allele == Allele::other && indel_at_site(alignment)) {
             return low_quality_alternate(alignment).value_or(cigar_call);
         }
@@ -1418,6 +1558,32 @@ private:
             case HaplotypeFit::poor: return cigar_call;
         }
         return cigar_call;
+    }
+
+    // The call of a read that is clipped at, or ends within, a delins or a
+    // substitution of several bases. As in call_complex_allele, the variant's
+    // own bases must match.
+    AlleleCall fit_complex_allele(const igv::Alignment& alignment) const {
+        auto haplotypes = *haplotypes_;
+        const auto first = query_.position - haplotypes.window_start;
+        for (const auto& allele : haplotypes.rival_alleles) {
+            auto rival = haplotypes.reference;
+            rival.replace(static_cast<std::size_t>(first), query_.reference.size(), allele);
+            haplotypes.rivals.push_back({std::move(rival), haplotypes.change(), false, true});
+        }
+        const auto verdict = fit_indel_haplotypes(alignment, haplotypes);
+        if (verdict.fit == HaplotypeFit::reference) return {Allele::reference, verdict.minimum_base_quality};
+        if (verdict.fit != HaplotypeFit::alternate) return {Allele::no_call, 0};
+        const auto offset = verdict.alternate_offset;
+        const auto last = std::min(first + std::ssize(query_.alternate), offset + std::ssize(alignment.sequence));
+        for (auto position = std::max(first, offset); position < last; ++position) {
+            const auto index = static_cast<std::size_t>(position - offset);
+            if (base_quality_at(alignment, index) >= haplotypes.minimum_base_quality
+                && std::toupper(static_cast<unsigned char>(alignment.sequence[index])) != haplotypes.alternate[static_cast<std::size_t>(position)]) {
+                return {Allele::no_call, 0};
+            }
+        }
+        return {Allele::alternate, verdict.minimum_base_quality};
     }
 
     // Whether the read's insertion may as well be another one that at least as
@@ -1732,6 +1898,8 @@ VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const Varia
     evidence.query = variant;
     const auto alignments = reader.get(variant.query_window());
     const AlleleCaller call(variant, alignments, filters);
+    std::optional<ComparableReads> comparable;
+    if (call.haplotypes()) comparable.emplace(*call.haplotypes(), alignments, filters);
     struct CalledRead {
         const igv::Alignment* alignment{};
         AlleleCall call{};
@@ -1751,6 +1919,11 @@ VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const Varia
         }
         if (called.minimum_base_quality < filters.minimum_base_quality) {
             ++evidence.low_base_quality_alignments;
+            continue;
+        }
+        if (comparable && called.allele != Allele::other && !(*comparable)(alignment, called.allele)) {
+            ++evidence.uncallable_alignments;
+            if (called.allele == Allele::alternate) ++evidence.counts.alternate_reads_outside_vaf;
             continue;
         }
         called_reads.push_back({&alignment, called});

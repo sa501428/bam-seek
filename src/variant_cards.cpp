@@ -262,7 +262,7 @@ void VariantCard::set_sample(const int index, VariantCardSample sample) {
         return;
     }
     if (!covered) {
-        row.note->setText("No reads cover this position");
+        row.note->setText(value.note.isEmpty() ? "No usable reads cover this position" : value.note);
         row.note->setToolTip(value.diagnostic);
         return;
     }

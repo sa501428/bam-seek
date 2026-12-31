@@ -174,6 +174,18 @@ int main() {
         return EXIT_FAILURE;
     }
 
+    // ALT reads that VAF leaves out still count as seen, also when no other read is usable.
+    for (const int reference_reads : {0, 50}) {
+        auto outside = evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, reference_reads, 0);
+        outside.evidence.counts.alternate_reads_outside_vaf = 7;
+        const auto outside_narrative = bamseek::comparison_narrative({outside});
+        if (outside_narrative.find("NOT identify") != std::string::npos || outside_narrative.find("could not be assessed") != std::string::npos
+            || outside_narrative.find("7 ALT reads not comparable with REF) mutation has ALT evidence in the current sample.") == std::string::npos) {
+            std::cerr << "ALT reads outside VAF were not reported\n" << outside_narrative << '\n';
+            return EXIT_FAILURE;
+        }
+    }
+
     // ALT reads without a grouped molecule still count as seen, not absent.
     const auto detected_narrative = bamseek::comparison_narrative({
         evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 2, 118, 0),

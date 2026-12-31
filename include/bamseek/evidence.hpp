@@ -64,6 +64,9 @@ struct EvidenceCounts {
     int reference_molecules{};
     int alternate_molecules{};
     int other_molecules{};
+    // Reads that show ALT where a read of the other allele could not be told
+    // apart, which would bias VAF. They are not in the counts above.
+    int alternate_reads_outside_vaf{};
 
     [[nodiscard]] int depth() const noexcept { return reference_reads + alternate_reads + other_reads; }
     [[nodiscard]] int informative_read_depth() const noexcept { return reference_reads + alternate_reads; }

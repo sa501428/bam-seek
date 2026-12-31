@@ -2,6 +2,7 @@
 """Scan all 15 BAM Seek disease-panel hotspots on GRCh37/hg19."""
 
 import argparse
+from bisect import bisect_left
 from collections import Counter, defaultdict
 import csv
 from contextlib import contextmanager
@@ -25,7 +26,7 @@ TABLE_FIELDS = (
     "read_vaf", "ref_forward_reads", "ref_reverse_reads", "alt_forward_reads", "alt_reverse_reads",
     "ref_molecules", "alt_molecules", "other_molecules", "total_molecule_depth",
     "informative_molecule_depth", "molecule_vaf", "overlapping_alignments", "filtered_alignments",
-    "uncallable_alignments", "low_base_quality_alignments", "molecule_tag", "reads_missing_molecule_tag",
+    "uncallable_alignments", "alt_reads_outside_vaf", "low_base_quality_alignments", "molecule_tag", "reads_missing_molecule_tag",
 )
 
 
@@ -168,6 +169,7 @@ class Alignment:
         self.bases, self.insertions, self.deletions = {}, {}, []
         self.insertion_events = []
         self.indels = []  # Operation, reference position, length, read position.
+        self.blocks = []  # Reference and read position of each run of aligned bases.
         ref_pos, read_pos = self.start, 0
         self.leading_clip = 0
         operations = [(int(length), op) for length, op in CIGAR.findall(cigar)]
@@ -178,6 +180,7 @@ class Alignment:
             if op in "DN" or op == "I" and ref_pos > self.start:
                 self.indels.append((op, ref_pos, length, read_pos))
             if op in "M=X":
+                self.blocks.append((ref_pos, read_pos))
                 for offset in range(min(length, len(self.sequence) - read_pos)):
                     self.bases[ref_pos + offset] = read_pos + offset
             elif op == "I" and length:
@@ -628,7 +631,7 @@ def fitted_insertion(read, haplotypes, min_baseq):
     start, anchor, change, *_ = haplotypes
     first, last = start + anchor - 25, start + anchor + 25
     # Most reads align straight through the site and need no fit.
-    if change < 3 or (first in read.bases and last in read.bases
+    if change < 1 or (first in read.bases and last in read.bases
                       and not any(first < pos <= last for _, pos, _, _ in read.indels)):
         return []
     offsets = []
@@ -723,11 +726,8 @@ def local_haplotypes(variant, reads, min_baseq):
     haplotypes = (start, index + min(len(ref), len(alt)) - 1, change, reference, alternate, [])
     if not anchored(variant):
         rivals = rival_alleles(reads, variant, haplotypes, min_baseq)
-    # One inserted base is always judged on its quality, but the second of two is not.
-    elif abs(change) >= 3 or change == 2:
-        rivals = rival_haplotypes(reads, haplotypes, min_baseq)
     else:
-        rivals = []
+        rivals = rival_haplotypes(reads, haplotypes, min_baseq)
     return *haplotypes[:-1], rivals
 
 
@@ -835,6 +835,109 @@ def needed_bases(read, variant):
     return first, last
 
 
+def fit_complex(read, variant, haplotypes, min_baseq):
+    """The call of a read that is clipped at, or ends within, a delins or a substitution of
+    several bases. As in call_complex, the variant's own bases must match."""
+    start, _, change, reference, alternate, rivals = haplotypes
+    first = variant.start - start
+    last, end = first + len(variant.alt), first + len(variant.ref)
+    others = [(reference[:first] + rival + reference[end:], change, False, True) for rival in rivals]
+    offsets = []
+    allele, quality = fit_indel(read, (*haplotypes[:-1], others), min_baseq, offsets=offsets)
+    if allele not in ("ref", "alt"):
+        return None, 0
+    if allele == "alt" and any(
+            read.qualities[pos - offsets[0]] >= min_baseq and read.sequence[pos - offsets[0]] != alternate[pos]
+            for pos in range(max(first, offsets[0]), min(last, offsets[0] + len(read.sequence)))):
+        return None, 0
+    return allele, quality
+
+
+def distinguishing_sites(haplotypes):
+    """Where REF differs from ALT and ALT from REF when both are aligned at their left ends, and
+    the same at their right ends. No read may show the other allele's base, as just outside an
+    amplicon: it counts as different."""
+    if haplotypes is None:
+        return None
+    _, _, change, reference, alternate, _ = haplotypes
+
+    def differ(left, right, shift):
+        first = max(0, -shift)
+        return [pos for pos, (base, other) in enumerate(zip(left[first:], right[first + shift:]), first)
+                if base != other and base != "N"]
+
+    return (differ(reference, alternate, 0), differ(alternate, reference, 0),
+            differ(reference, alternate, change), differ(alternate, reference, -change))
+
+
+def fixed_starts(reads):
+    """Whether reads start at primers rather than anywhere: at least 3 of them, and one in five,
+    share the position of their first sequenced base."""
+    starts = Counter()
+    for read in reads:
+        if read.blocks:
+            reverse = bool(read.flag & 16)
+            (first, first_index), (last, last_index) = read.blocks[0], read.blocks[-1]
+            starts[reverse, last - last_index + len(read.sequence) if reverse else first - first_index] += 1
+    commonest = max(starts.values(), default=0)
+    return commonest >= 3 and commonest * 5 >= len(reads)
+
+
+def comparable(read, allele, haplotypes, sites, fixed, min_baseq):
+    """Whether a read of either allele would be told apart from the other allele here.
+
+    A long deletion leaves REF two junctions to show and ALT only one, and an insertion the
+    reverse, so counting every read that shows its allele would favor one of them. A read
+    counts for VAF only if the same read of the other allele would count too: one of the same
+    length with the same first sequenced base or, for a pair from random fragments, from a
+    fragment with the same start and length. Each needs two known bases that differ from the
+    other allele, whether that is aligned with its left or its right end.
+    """
+    start, anchor, change, reference, alternate, _ = haplotypes
+    size = len(read.sequence)
+    usable = [base in "ACGT=" and quality >= min_baseq for base, quality in zip(read.sequence, read.qualities)]
+    before = [block for block in read.blocks if block[0] <= start + anchor][-1:]
+    after = [block for block in read.blocks if block[0] > start + anchor][:1]
+    offsets = {pos - index - start for pos, index in before + after}
+    haplotype = reference
+    if allele == "alt":
+        haplotype = alternate
+        offsets |= {offset + change for offset in offsets}
+
+    def matches(offset):
+        first, last = max(0, offset), max(0, min(len(haplotype), offset + size))
+        return sum(map(str.__eq__, haplotype[first:last], read.sequence[first - offset:last - offset]))
+
+    own = max(sorted(offsets), key=matches) if len(offsets) > 1 else min(offsets)
+    # The first sequenced base of a reverse read is its last one here.
+    moved = change if read.flag & 16 and (fixed or not read.flag & 1) else 0
+    in_reference, in_alternate = (own, own + moved) if allele == "ref" else (own - moved, own)
+
+    def told_apart(positions, offset):
+        found = 0
+        for slot in range(bisect_left(positions, offset), len(positions)):
+            index = positions[slot] - offset
+            if index >= size or found == 2:
+                break
+            found += usable[index]
+        return found == 2
+
+    def known_flanks(haplotype, length, offset):
+        # At least half of the bases beside the variant where a read lies, on each side of it:
+        # fit_indel cannot place a read that is clipped there otherwise.
+        for start in (anchor - 24, anchor + 1 + length):
+            flank = haplotype[max(0, offset, start):max(0, min(offset + size, start + 25))]
+            if flank.count("N") * 2 > len(flank):
+                return False
+        return True
+
+    left_reference, left_alternate, right_reference, right_alternate = sites
+    return (known_flanks(reference, max(0, -change), in_reference)
+            and known_flanks(alternate, max(0, change), in_alternate)
+            and told_apart(left_reference, in_reference) and told_apart(left_alternate, in_alternate)
+            and told_apart(right_reference, in_reference) and told_apart(right_alternate, in_alternate))
+
+
 def call_read(read, variant, haplotypes, min_baseq):
     end = variant.start + len(variant.ref)
     required_end = end + int(variant.alt.startswith(variant.ref))
@@ -856,7 +959,8 @@ def call_read(read, variant, haplotypes, min_baseq):
                     return None, 0
         read.sequence = "".join(sequence)
     if haplotypes is not None and not anchored(variant):
-        return call_complex(read, variant, haplotypes, min_baseq)
+        allele, quality = call_complex(read, variant, haplotypes, min_baseq)
+        return (allele, quality) if allele else fit_complex(read, variant, haplotypes, min_baseq)
     allele, quality = call_cigar(read, variant)
     if haplotypes is not None and allele == "alt" and may_be_rival(read, haplotypes, min_baseq):
         return None, 0
@@ -865,8 +969,6 @@ def call_read(read, variant, haplotypes, min_baseq):
     shifted = shifted_indel_call(read, variant, haplotypes)
     if shifted and (shifted[0] == "alt" or allele == "ref"):
         return (None, 0) if shifted[0] == "alt" and may_be_rival(read, haplotypes, min_baseq) else shifted
-    if abs(haplotypes[2]) < 3:
-        return allele, quality
     if allele == "other":
         start, end = variant.start, variant.start + len(variant.ref)
         if any(start <= pos < end for pos in read.insertions) or any(
@@ -890,6 +992,8 @@ def count_variant(reads, variant, options):
     retained = [read for read in reads if not (read.flag & excluded_flags) and read.mapq >= options.min_mapq]
     counts["filtered_alignments"] = len(reads) - len(retained)
     haplotypes = local_haplotypes(variant, retained, options.min_baseq)
+    sites = distinguishing_sites(haplotypes)
+    fixed = sites is not None and fixed_starts(retained)
     callable_reads = []
     for read in retained:
         allele, quality = call_read(read, variant, haplotypes, options.min_baseq)
@@ -897,6 +1001,9 @@ def count_variant(reads, variant, options):
             counts["uncallable_alignments"] += 1
         elif quality < options.min_baseq:
             counts["low_base_quality_alignments"] += 1
+        elif sites and allele != "other" and not comparable(read, allele, haplotypes, sites, fixed, options.min_baseq):
+            counts["uncallable_alignments"] += 1
+            counts["alt_reads_outside_vaf"] += allele == "alt"
         else:
             callable_reads.append((read, allele))
             counts[f"{allele}_reads"] += 1
@@ -961,6 +1068,10 @@ def evidence_item(variant, counts):
     if alt:
         molecules = counts["alt_molecules"]
         details.append(f"{molecules} " + ("molecule" if molecules == 1 else "molecules"))
+    elif counts["alt_reads_outside_vaf"]:
+        # Such as a duplication about as long as the reads, which no read can show to be absent.
+        outside = counts["alt_reads_outside_vaf"]
+        details.append(f"{outside} ALT read{'' if outside == 1 else 's'} not comparable with REF")
     return f"{annotated_name(variant)} ({', '.join(details)})"
 
 
@@ -1062,7 +1173,7 @@ def parse_options():
 
 
 def hotspot_status(counts):
-    if counts["alt_reads"]:
+    if counts["alt_reads"] or counts["alt_reads_outside_vaf"]:
         return "alt_reads_observed"
     if counts["ref_reads"]:
         return "no_alt_reads"
