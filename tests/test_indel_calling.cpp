@@ -111,6 +111,12 @@ void check_evidence_boundaries() {
     }
     check_shifted(engine, "chr9", 5070033, "AAATGAA", "A", 0, 0, 0);
     check_shifted(engine, "chr9", 5073769, "G", "T", 1, 9, 0);
+    // ACCC>ATTT written as an insertion beside a deletion is neither of the two,
+    // also in a read that ends after the inserted bases.
+    check_shifted(engine, "replace", 99, "ACCC", "ATTT", 3, 4, 0);
+    check_shifted(engine, "replace", 99, "A", "ATTT", 0, 4, 3);
+    check_shifted(engine, "replace", 102, "C", "CTTT", 0, 4, 0);
+    check_shifted(engine, "replace", 99, "ACCC", "A", 0, 4, 3);
     const auto bases = engine.base_counts("chr9", 5073769, 5073770, {});
     expect(bases.reference_matches[0] == 9 && bases.t[0] == 1 && bases.n[0] == 0, "SEQ = counted as N");
 
@@ -155,6 +161,17 @@ void check_evidence_boundaries() {
             expect(phase.counts.alternate_alternate == expected && phase.direct_phasing_possible == valid,
                    contig + ": tags changed the physical linkage requirement");
         }
+        // In each "family" tag one fragment is ALT/REF and the other REF/ALT, with
+        // overlapping mates at its ALT locus: no fragment supports cis.
+        const auto family = engine.phase_pair({"first", "family", 99, "A", "T"}, {"second", "family", 199, "A", "T"}, filters);
+        expect(family.counts.alternate_alternate == 0 && family.direct_phasing_possible
+               && family.counts.alternate_reference == (raw ? 2 : 0) && family.counts.reference_alternate == (raw ? 2 : 0)
+               && family.counts.noninformative_molecules == (raw ? 0 : 2)
+               && family.classification == (raw ? bamseek::PhaseClassification::trans : bamseek::PhaseClassification::indeterminate),
+               "fragments sharing a tag were joined into a cis molecule");
+        const auto majority = engine.phase_pair({"first", "majority", 99, "A", "T"}, {"second", "majority", 199, "A", "T"}, filters);
+        expect(majority.counts.alternate_alternate == (raw ? 4 : 2) && majority.counts.reference_reference == (raw ? 2 : 0),
+               "most fragments of a tag must decide its phase");
     }
 }
 

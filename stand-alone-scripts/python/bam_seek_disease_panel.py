@@ -306,11 +306,12 @@ def call_cigar(read, variant):
 
     if len(alt) > len(ref):
         insertion = read.insertions.get(anchor)
-        boundary = any(a <= anchor + 1 < b for a, b, _ in read.deletions)
-        if sequence == ref:
+        # An insertion beside a deletion replaces bases: a delins, not this insertion.
+        replaced = any(a <= anchor + 1 < b for a, b, _ in read.deletions)
+        if sequence == ref and not replaced:
             if insertion and insertion[0] == alt[len(ref):]:
                 return "alt", min(quality, insertion[1])
-            if insertion is None and not boundary:
+            if insertion is None:
                 # REF support requires aligned bases on both sides of the junction.
                 right = read.bases.get(anchor + 1)
                 if right is None:
@@ -366,19 +367,27 @@ def rival_haplotypes(reads, start, change, reference, alternate):
 
     Neighboring duplications, say, can differ from each other by a single base, so a
     read of one fits the other far better than REF. Much rarer ones may be errors.
+    An insertion beside a deletion is one event: neither is ALT by itself.
     """
     events = Counter()
     for read in reads:
+        gaps = []  # Reference position, deleted length, read position, inserted length.
         for op, pos, length, index in read.indels:
-            if op == ("I" if change > 0 else "D") and length >= 3:
-                net = length if change > 0 else -length
-                inserted = read.sequence[index:index + max(0, net)]
-                if 0 < pos - start < len(reference) + min(0, net) and len(inserted) == max(0, net):
-                    events[pos - start, net, inserted] += 1
+            if op == "N":
+                continue
+            if not gaps or (pos, index) != (gaps[-1][0] + gaps[-1][1], gaps[-1][2] + gaps[-1][3]):
+                gaps.append([pos, 0, index, 0])
+            gaps[-1][3 if op == "I" else 1] += length
+        for pos, deleted, index, size in gaps:
+            inserted = read.sequence[index:index + size]
+            if ((size if change > 0 else deleted) >= 3 and len(inserted) == size
+                    and 0 < pos - start < len(reference) - deleted):
+                events[pos - start, deleted, inserted] += 1
     commonest = max(events.values(), default=0)
     alternate_count, rivals = 0, []
-    for (index, net, inserted), count in events.items():
-        rival = reference[:index] + inserted + reference[index + max(0, -net):]
+    for (index, deleted, inserted), count in events.items():
+        net = len(inserted) - deleted
+        rival = reference[:index] + inserted + reference[index + deleted:]
         if net == change and all(a == b or "N" in (a, b) for a, b in zip(rival, alternate)):
             alternate_count += count
         elif count * 10 >= commonest:

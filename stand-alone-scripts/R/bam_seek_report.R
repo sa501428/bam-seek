@@ -467,11 +467,12 @@ call_cigar <- function(read, query) {
 
   if (alt_size > ref_size) {
     index <- match(anchor, read$insertion_anchors)
-    if (bases$sequence == ref) {
+    # An insertion beside a deletion replaces bases: a delins, not this insertion.
+    if (bases$sequence == ref && !deleted_at(anchor + 1)) {
       if (!is.na(index) && read$inserted[[index]]$sequence == substring(alt, ref_size + 1L)) {
         return(call("alt", min(bases$quality, read$inserted[[index]]$quality)))
       }
-      if (is.na(index) && !deleted_at(anchor + 1)) {
+      if (is.na(index)) {
         # REF support requires aligned bases on both sides of the junction.
         right <- match(anchor + 1, read$positions)
         if (is.na(right)) return(call(""))
@@ -541,27 +542,35 @@ deleted_bases <- function(read) {
 # The local reference with each other insertion (or deletion) that the reads carry, its net
 # length, and whether more reads spell it out than ALT. Neighboring duplications, say, can
 # differ from each other by a single base, so a read of one fits the other far better than
-# REF. Much rarer ones may be errors.
+# REF. Much rarer ones may be errors. An insertion beside a deletion is one event: neither
+# is ALT by itself.
 rival_haplotypes <- function(reads, start, change, reference, alternate) {
-  op <- if (change > 0) "I" else "D"
   events <- unlist(lapply(reads, function(read) {
-    chosen <- which(read$indel_op == op & read$indel_size >= 3L)
-    net <- read$indel_size[chosen] * (if (change > 0) 1 else -1)
-    position <- read$indel_start[chosen] - start
-    keep <- position > 0 & position < length(reference) + pmin(0, net) &
-      read$indel_index[chosen] + pmax(0, net) <= length(read$sequence)
-    inserted <- vapply(chosen[keep], function(i) {
-      if (change < 0) "" else paste(read$sequence[read$indel_index[i] + seq_len(read$indel_size[i])], collapse = "")
-    }, character(1L))
-    if (any(keep)) sprintf("%.0f|%.0f|%s", position[keep], net[keep], inserted)
+    gaps <- which(read$indel_op != "N")
+    if (!length(gaps)) return(NULL)
+    position <- read$indel_start[gaps] - start
+    index <- read$indel_index[gaps]
+    size <- read$indel_size[gaps] * (read$indel_op[gaps] == "I")
+    deleted <- read$indel_size[gaps] - size
+    n <- length(gaps)
+    first <- c(TRUE, position[-1L] != (position + deleted)[-n] | index[-1L] != (index + size)[-n])
+    size <- as.vector(rowsum(size, cumsum(first)))
+    deleted <- as.vector(rowsum(deleted, cumsum(first)))
+    position <- position[first]
+    index <- index[first]
+    keep <- which((if (change > 0) size else deleted) >= 3 & index + size <= length(read$sequence) &
+                    position > 0 & position < length(reference) - deleted)
+    inserted <- vapply(keep, function(i) paste(read$sequence[index[i] + seq_len(size[i])], collapse = ""), character(1L))
+    if (length(keep)) sprintf("%.0f|%.0f|%s", position[keep], deleted[keep], inserted)
   }))
   if (!length(events)) return(list())
   counts <- table(events)
   haplotypes <- Map(function(event, count) {
     index <- as.numeric(event[1L])
-    net <- as.numeric(event[2L])
-    inserted <- if (net > 0) strsplit(event[3L], "", fixed = TRUE)[[1L]]
-    list(net = net, count = count, bases = c(head(reference, index), inserted, tail(reference, -(index + max(0, -net)))))
+    deleted <- as.numeric(event[2L])
+    inserted <- if (!is.na(event[3L])) strsplit(event[3L], "", fixed = TRUE)[[1L]]
+    list(net = length(inserted) - deleted, count = count,
+         bases = c(head(reference, index), inserted, tail(reference, -(index + deleted))))
   }, strsplit(names(counts), "|", fixed = TRUE), as.vector(counts))
   is_alternate <- vapply(haplotypes, function(rival) {
     rival$net == change && all(rival$bases == alternate | rival$bases == "N" | alternate == "N")

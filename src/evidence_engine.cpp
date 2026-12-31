@@ -334,10 +334,12 @@ AlleleCall call_allele(const igv::Alignment& alignment, const VariantQuery& quer
     if (query.alternate.size() > query.reference.size()) {
         const auto insertion = layout.insertions_after.find(anchor);
         const auto expected = query.alternate.substr(query.reference.size());
-        if (ref_match && insertion != layout.insertions_after.end() && insertion->second.sequence == expected) {
+        // An insertion beside a deletion replaces bases: a delins, not this insertion.
+        const bool replaced = deleted_at(layout, anchor + 1);
+        if (ref_match && !replaced && insertion != layout.insertions_after.end() && insertion->second.sequence == expected) {
             return {Allele::alternate, std::min(*ref_match, insertion->second.minimum_quality)};
         }
-        if (ref_match && insertion == layout.insertions_after.end() && !deleted_at(layout, anchor + 1)) {
+        if (ref_match && !replaced && insertion == layout.insertions_after.end()) {
             // REF support requires aligned bases on both sides of the junction.
             const auto right = layout.bases.find(anchor + 1);
             if (right == layout.bases.end()) return {Allele::no_call, 0};
@@ -453,39 +455,49 @@ std::vector<std::string> deleted_bases(const igv::Alignment& alignment) {
 
 // Adds the other indels that the reads carry, of the query's kind and long
 // enough to be fitted. Those much rarer than the commonest one may be errors.
+// An insertion beside a deletion is one event: neither is ALT by itself.
 void add_rivals(LocalHaplotypes& haplotypes, const std::vector<igv::Alignment>& alignments, const FilterSettings& filters) {
     const bool insertion = haplotypes.inserted > 0;
     const auto width = static_cast<std::int64_t>(haplotypes.reference.size());
-    std::map<std::tuple<std::int64_t, std::int64_t, std::string>, std::int64_t> events;  // Index, net length, inserted bases.
+    std::map<std::tuple<std::int64_t, std::int64_t, std::string>, std::int64_t> events;  // Index, deleted length, inserted bases.
     for (const auto& alignment : alignments) {
         if (!include_alignment(alignment, filters)) continue;
         auto reference_position = alignment.interval.start;
         std::size_t read_position = 0;
+        struct Gap { std::int64_t position{}, deleted{}; std::size_t read_index{}, inserted{}; };
+        std::vector<Gap> gaps;
         for (const auto& operation : alignment.cigar) {
             const auto length = static_cast<std::int64_t>(operation.length);
             const char kind = operation.operation;
-            const auto index = reference_position - haplotypes.window_start;
-            if (length >= static_cast<std::int64_t>(minimum_fitted_indel) && index > 0) {
-                if (insertion && kind == 'I' && index < width && reference_position > alignment.interval.start
-                    && read_position + static_cast<std::size_t>(length) <= alignment.sequence.size()) {
-                    auto bases = alignment.sequence.substr(read_position, static_cast<std::size_t>(length));
-                    std::transform(bases.begin(), bases.end(), bases.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-                    ++events[{index, length, std::move(bases)}];
-                } else if (!insertion && kind == 'D' && index < width - length) {
-                    ++events[{index, -length, std::string{}}];
+            if (kind == 'D' || (kind == 'I' && reference_position > alignment.interval.start)) {
+                if (gaps.empty() || gaps.back().position + gaps.back().deleted != reference_position
+                    || gaps.back().read_index + gaps.back().inserted != read_position) {
+                    gaps.push_back({reference_position, 0, read_position, 0});
                 }
+                if (kind == 'D') gaps.back().deleted += length;
+                else gaps.back().inserted += static_cast<std::size_t>(length);
             }
             if (kind == 'M' || kind == '=' || kind == 'X' || kind == 'D' || kind == 'N') reference_position += length;
             if (kind == 'M' || kind == '=' || kind == 'X' || kind == 'I' || kind == 'S') read_position += static_cast<std::size_t>(length);
+        }
+        for (const auto& gap : gaps) {
+            const auto index = gap.position - haplotypes.window_start;
+            const auto size = insertion ? gap.inserted : static_cast<std::size_t>(gap.deleted);
+            if (size < minimum_fitted_indel || index <= 0 || index >= width - gap.deleted
+                || gap.read_index + gap.inserted > alignment.sequence.size()) continue;
+            auto bases = alignment.sequence.substr(gap.read_index, gap.inserted);
+            std::transform(bases.begin(), bases.end(), bases.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            ++events[{index, gap.deleted, std::move(bases)}];
         }
     }
     std::int64_t commonest = 0;
     for (const auto& [event, count] : events) commonest = std::max(commonest, count);
     std::int64_t alternate_count = 0;
     for (const auto& [event, count] : events) {
-        const auto& [index, net, inserted] = event;
+        const auto& [index, deleted, inserted] = event;
+        const auto net = static_cast<std::int64_t>(inserted.size()) - deleted;
         auto bases = haplotypes.reference;
-        bases.replace(static_cast<std::size_t>(index), static_cast<std::size_t>(std::max<std::int64_t>(0, -net)), inserted);
+        bases.replace(static_cast<std::size_t>(index), static_cast<std::size_t>(deleted), inserted);
         const bool same = net == haplotypes.inserted - haplotypes.deleted
             && std::equal(bases.begin(), bases.end(), haplotypes.alternate.begin(), haplotypes.alternate.end(),
                           [](const char a, const char b) { return a == b || a == 'N' || b == 'N'; });
@@ -1495,29 +1507,54 @@ PhaseEvidence EvidenceEngine::phase_pair(
     const auto is_informative_allele = [](const Allele allele) {
         return allele == Allele::reference || allele == Allele::alternate;
     };
+    bool fragments_disagree = false;
     for (const auto& [identifier, calls] : molecule_calls) {
         (void)identifier;
-        // Tags collapse observations only after a physical link has been
-        // established. A different template sharing the tag cannot vote at
-        // just one locus and change a linked fragment's consensus.
+        // Call both loci in each physically linked fragment first, and only then
+        // let the fragments that share a tag vote, each with its pair of alleles.
+        // Votes at one locus at a time could join alleles of different fragments.
         const auto linked = [](const PhaseCall& a, const PhaseCall& b) {
             return a.alignment_record == b.alignment_record || proper_mates(*a.alignment, *b.alignment);
         };
-        const auto phase_consensus = [&](const auto& observations, const auto& partners) {
-            std::vector<Allele> alleles;
+        std::map<std::string, std::array<std::vector<Allele>, 2>> fragments;
+        const auto add_linked = [&](const auto& observations, const auto& partners, const std::size_t locus) {
             for (const auto& observation : observations) {
-                if (std::any_of(partners.begin(), partners.end(), [&](const auto& partner) {
+                if (std::none_of(partners.begin(), partners.end(), [&](const auto& partner) {
                         return linked(observation, partner);
-                    })) alleles.push_back(observation.allele);
+                    })) continue;
+                const auto fragment = has_read_name(*observation.alignment)
+                    ? "pair|" + observation.alignment->name : "record|" + observation.alignment_record;
+                fragments[fragment][locus].push_back(observation.allele);
             }
-            return consensus_allele(alleles);
         };
-        const auto first_call = phase_consensus(calls.first, calls.second);
-        const auto second_call = phase_consensus(calls.second, calls.first);
-        if (!is_informative_allele(first_call) || !is_informative_allele(second_call)) {
+        add_linked(calls.first, calls.second, 0);
+        add_linked(calls.second, calls.first, 1);
+        using AllelePair = std::pair<Allele, Allele>;
+        constexpr AllelePair uninformative{Allele::other, Allele::other};
+        std::map<AllelePair, int> votes;
+        for (const auto& [fragment, alleles] : fragments) {
+            (void)fragment;
+            const AllelePair pair{consensus_allele(alleles[0]), consensus_allele(alleles[1])};
+            ++votes[is_informative_allele(pair.first) && is_informative_allele(pair.second) ? pair : uninformative];
+        }
+        auto winner = uninformative;
+        int most = 0;
+        bool tied = false;
+        for (const auto& [pair, count] : votes) {
+            if (count > most) {
+                winner = pair;
+                most = count;
+                tied = false;
+            } else if (count == most) {
+                tied = true;
+            }
+        }
+        if (tied || winner == uninformative) {
+            fragments_disagree = fragments_disagree || tied;
             ++evidence.counts.noninformative_molecules;
             continue;
         }
+        const auto [first_call, second_call] = winner;
         if (first_call == Allele::alternate && second_call == Allele::alternate) {
             ++evidence.counts.alternate_alternate;
         } else if (first_call == Allele::alternate) {
@@ -1532,6 +1569,12 @@ PhaseEvidence EvidenceEngine::phase_pair(
     const auto informative = evidence.counts.informative_molecules();
     evidence.direct_phasing_possible = informative > 0;
     if (!evidence.direct_phasing_possible) {
+        if (fragments_disagree) {
+            evidence.direct_phasing_possible = true;
+            evidence.classification = PhaseClassification::indeterminate;
+            evidence.reason = "Linked fragments that share a molecule tag disagree about the phase.";
+            return evidence;
+        }
         evidence.classification = PhaseClassification::too_far_apart;
         evidence.reason = "No high-quality molecule directly observed both variant positions.";
         return evidence;

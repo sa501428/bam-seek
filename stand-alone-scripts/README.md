@@ -234,7 +234,7 @@ subset(hotspots, status == "alt_reads_observed",
 
 All four scripts use the same flags. Add these to any of the commands above as needed.
 
-The alignment flag and mapping quality filters apply before the scripts build the local reference for indel calls. Only retained reads supply `MD` tags, and aligned bases must meet the higher of Q10 and `--min-baseq` to contribute to the local reference. For insertion REF support, a read must align across the junction with both flanking bases passing `--min-baseq`. Reads ending at the anchor alone cannot establish REF support.
+The alignment flag and mapping quality filters apply before the scripts build the local reference for indel calls. Only retained reads supply `MD` tags, and aligned bases must meet the higher of Q10 and `--min-baseq` to contribute to the local reference. For insertion REF support, a read must align across the junction with both flanking bases passing `--min-baseq`. Reads ending at the anchor alone cannot establish REF support. An insertion directly beside a deletion in a read's alignment replaces bases, so it does not count as either indel alone.
 
 | Option | Default | Example |
 | --- | --- | --- |

@@ -56,6 +56,12 @@ def check_alleles():
         assert row["ref_reads"] == ("1" if row["contig"] in ("skip", "quality") else "0"), row
     assert rows[5]["ref_molecules"] == "4" and rows[5]["alt_molecules"] == "2", rows[5]
     assert "unnamed reads" in rows[5]["molecule_tag"]
+    # ACCC>ATTT written as an insertion beside a deletion is neither of the two.
+    Path("replace.txt").write_text("replace 100 ACCC ATTT\nreplace 100 A ATTT\nreplace 103 C CTTT\nreplace 100 ACCC A\n")
+    _, replaced, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "replace.txt")
+    found = {(row["ref"], row["alt"]): (row["alt_reads"], row["ref_reads"], row["other_reads"]) for row in replaced}
+    assert found == {("ACCC", "ATTT"): ("3", "4", "0"), ("A", "ATTT"): ("0", "4", "3"),
+                     ("C", "CTTT"): ("0", "4", "0"), ("ACCC", "A"): ("0", "4", "3")}, found
     _, tagged, _, _ = run("bam_seek_report", *args, "--molecule-tag", "MI")
     assert tagged[5]["ref_molecules"] == tagged[5]["alt_molecules"] == "1", tagged[5]
     _, relaxed, _, _ = run("bam_seek_report", *args, "--min-baseq", "0")
