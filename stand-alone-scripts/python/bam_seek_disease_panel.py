@@ -196,6 +196,7 @@ class Alignment:
             if op in "M=XIS":
                 read_pos += length
         self.end = max(self.start + 1, ref_pos)
+        self.spliced = line if any(op == "N" for _, op in operations) else ""
 
     def segment(self, start, length):
         indices = [self.bases.get(pos) for pos in range(start, start + length)]
@@ -270,6 +271,28 @@ def shared_tags(reads, tag):
                 shared[name].setdefault(template, set()).add(value)
         shared["placement"][template] = min(shared["placement"].get(template, read.placement()), read.placement())
     return shared
+
+
+def without_introns(read, variant):
+    """The read placed as if the introns beside the variant did not exist, so that the bases near
+    it are those of the transcript. An intron over the variant stays: such a read does not show it."""
+    if not read.spliced:
+        return read
+    fields = read.spliced.split("\t")
+    end = variant.start + len(variant.ref) + int(variant.alt.startswith(variant.ref))
+    start = pos = read.start
+    kept = []
+    for length, op in CIGAR.findall(fields[5]):
+        size = int(length)
+        before = pos + size <= variant.start
+        if op != "N" or not before and pos < end:
+            kept.append(length + op)
+        elif before:
+            start += size
+        if op in "M=XDN":
+            pos += size
+    fields[3], fields[5] = str(start + 1), "".join(kept)
+    return Alignment("\t".join(fields))
 
 
 def anchored(variant):
@@ -871,16 +894,18 @@ def distinguishing_sites(haplotypes):
 
 
 def fixed_starts(reads):
-    """Whether reads start at primers rather than anywhere: at least 3 of them, and one in five,
-    share the position of their first sequenced base."""
+    """Whether reads start at primers rather than anywhere: at least 3 of them share the position
+    of their first sequenced base, and so do one in 50 of all pairs of reads. Up to about 50
+    primers, or offsets of primers, reach that; random fragments share far fewer starts."""
     starts = Counter()
     for read in reads:
         if read.blocks:
             reverse = bool(read.flag & 16)
             (first, first_index), (last, last_index) = read.blocks[0], read.blocks[-1]
             starts[reverse, last - last_index + len(read.sequence) if reverse else first - first_index] += 1
-    commonest = max(starts.values(), default=0)
-    return commonest >= 3 and commonest * 5 >= len(reads)
+    total = sum(starts.values())
+    pairs = sum(count * (count - 1) for count in starts.values())
+    return max(starts.values(), default=0) >= 3 and pairs * 50 >= total * (total - 1)
 
 
 def comparable(read, allele, haplotypes, sites, fixed, min_baseq):
@@ -991,17 +1016,18 @@ def count_variant(reads, variant, options):
             excluded_flags |= flag
     retained = [read for read in reads if not (read.flag & excluded_flags) and read.mapq >= options.min_mapq]
     counts["filtered_alignments"] = len(reads) - len(retained)
-    haplotypes = local_haplotypes(variant, retained, options.min_baseq)
+    placed = [without_introns(read, variant) for read in retained]
+    haplotypes = local_haplotypes(variant, [read for read in placed if not read.spliced], options.min_baseq)
     sites = distinguishing_sites(haplotypes)
     fixed = sites is not None and fixed_starts(retained)
     callable_reads = []
-    for read in retained:
-        allele, quality = call_read(read, variant, haplotypes, options.min_baseq)
+    for read, exons in zip(retained, placed):
+        allele, quality = call_read(exons, variant, haplotypes, options.min_baseq)
         if allele is None:
             counts["uncallable_alignments"] += 1
         elif quality < options.min_baseq:
             counts["low_base_quality_alignments"] += 1
-        elif sites and allele != "other" and not comparable(read, allele, haplotypes, sites, fixed, options.min_baseq):
+        elif sites and allele != "other" and not comparable(exons, allele, haplotypes, sites, fixed, options.min_baseq):
             counts["uncallable_alignments"] += 1
             counts["alt_reads_outside_vaf"] += allele == "alt"
         else:

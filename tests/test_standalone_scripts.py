@@ -174,12 +174,18 @@ def main():
     # either haplotype or at primers. Neither allele may be counted more often.
     calr = "GCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGG"
     Path("mixtures.txt").write_text(
-        f"mix_deletion 1001 {calr} G\nmix_primers 1001 {calr} G\nmix_insertion 1001 G GTTCATCAGGTACCATTGCAGAACT\n"
+        f"mix_deletion 1001 {calr} G\nmix_primers 1001 {calr} G\n"
+        f"mix_pooled 1001 {calr} G\nmix_spliced 1001 {calr} G\n"
+        "mix_insertion 1001 G GTTCATCAGGTACCATTGCAGAACT\n"
         "mix_duplication 1001 G GGGGTTTTCCGCA\nmix_shorter 1001 GACGTAGTACGCGGTAACATGCGCACGCAG TA\n"
         "mix_longer 1001 GC TACCATTGCAGAACTTGGCA\n")
     _, mixtures, _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "mixtures.txt")
     for row in mixtures:
         assert int(row["alt_reads"]) >= 16 and row["read_vaf"] == row["molecule_vaf"] == "0.5", row
+    # The intron beside the variant must not make a REF read look like ALT.
+    Path("spliced.txt").write_text("spliced_ref 1001 G GG\n")
+    _, (spliced,), _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "spliced.txt")
+    assert int(spliced["ref_reads"]) > 50 and spliced["alt_reads"] == spliced["alt_reads_outside_vaf"] == "0", spliced
     # Reads cannot give the VAF of a duplication longer than they are, but must not deny it.
     Path("long.txt").write_text("mix_too_long 1001 G GTTTCCTTAGTTCTCATCCCTACGCATTCCTAGCAATGATTGCTAGAGAGAGAGGGGTTGG\n")
     for role, variants in (("--bam", "--current-variants"), ("--current-bam", "--historical-variants")):

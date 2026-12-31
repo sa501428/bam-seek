@@ -27,11 +27,14 @@ need the bases around the site to be told apart:
   hom_repeat  - as long_repeat in every read, one of them misaligned by a base
 The mix_ contigs hold equal numbers of both alleles, so every VAF must be exactly 50%: pairs
 from fragments that start at every position of either haplotype (mix_primers: at primers).
-mix_too_long is a duplication longer than the reads, whose VAF they cannot give.
+mix_too_long is a duplication longer than the reads, whose VAF they cannot give. mix_pooled
+has 5 overlapping amplicons, and the exon of mix_spliced ends 5 bases after REF. The reads of
+spliced_ref are spliced likewise, but all are REF.
 The chr9 records cover an insertion boundary and a shifted panel deletion.
 The final synthetic cases exercise nearby unrelated gaps and a missing ALT fit.
 Usage: python3 tests/generate_indel_sam.py tests/data/indel_clips.sam"""
-import random, sys
+import random
+import re, sys
 
 L, P, CONTIG_LEN, READ_LEN, N, ALT_FRACTION = 49, 1000, 1600, 150, 120, 0.25
 FLANK_FOR_INSERTION = 50
@@ -218,13 +221,29 @@ def aligned_reads():
 CALR = "GCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGG"
 MIXTURES = {}  # Contig: REF and ALT at position 1001.
 
+def spliced(position, cigar, edge, intron):
+    """The placement of a read on a reference with an intron before position `edge`."""
+    placed, at = "", position
+    for length, op in re.findall(r"(\d+)(\D)", cigar):
+        size = int(length)
+        if op in "MD":
+            if at < edge < at + size:
+                length = f"{edge - at}{op}{intron}N{at + size - edge}"
+            elif at == edge > position:
+                length = f"{intron}N{length}"
+            at += size
+        placed += length + op
+    return position + (intron if position >= edge else 0), placed
+
+
 def mixture_reads(read_length=50, fragment=76):
     rng = random.Random(16)
     dna = lambda length: "".join(rng.choice("ACGT") for _ in range(length))
     header, reads = [], []
-    for name in ("mix_deletion", "mix_insertion", "mix_duplication", "mix_shorter", "mix_longer", "mix_primers", "mix_too_long"):
+    for name in ("mix_deletion", "mix_insertion", "mix_duplication", "mix_shorter", "mix_longer", "mix_primers", "mix_too_long",
+                 "mix_pooled", "mix_spliced", "spliced_ref"):
         ref = dna(P) + "G" + dna(CONTIG_LEN - P - 1)
-        if name in ("mix_deletion", "mix_primers"):  # The CALR exon 9 deletion of the disease panel.
+        if name in ("mix_deletion", "mix_primers", "mix_pooled", "mix_spliced"):  # The CALR exon 9 deletion of the disease panel.
             ref, before, after = ref[:P] + CALR + ref[P + len(CALR):], CALR, "G"
         elif name == "mix_insertion":
             before, after = "G", "GTTCATCAGGTACCATTGCAGAACT"
@@ -232,19 +251,26 @@ def mixture_reads(read_length=50, fragment=76):
             before, after = "G", ref[P:P + 13]
         elif name == "mix_too_long":  # No read spans a copy, so none can be told to be REF.
             before, after = "G", ref[P:P + 61]
+        elif name == "spliced_ref":
+            before = after = "G"
         elif name == "mix_shorter":
             before, after = ref[P:P + 30], "TA"
         else:
             before, after = ref[P:P + 2], "TACCATTGCAGAACTTGGCA"
         MIXTURES[name] = before, after
-        header.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
+        edge = P + len(before) + 5
+        intron = 200 if name in ("mix_spliced", "spliced_ref") else 0
+        header.append(f"@SQ\tSN:{name}\tLN:{len(ref) + intron}")
         shared = 1 if before[0] == after[0] else 0
         left = P + shared                               # Bases before the change.
         gone, new = len(before) - shared, len(after) - shared
         alt = ref[:P] + after + ref[P + len(before):]
-        for allele, haplotype, change in (("ref", ref, 0), ("alt", alt, new - gone)):
+        for allele, haplotype, change in (("ref", ref, 0), ("alt", alt, new - gone))[:1 if name == "spliced_ref" else 2]:
             if name == "mix_primers":
                 fragments = [(P - 30, P + len(CALR) + 15 + change)] * 8
+            elif name == "mix_pooled":
+                fragments = [(P - before_site, P + len(CALR) + after_site + change)
+                             for before_site, after_site in ((20, 40), (35, 25), (42, 33), (28, 47), (24, 18)) for _ in range(8)]
             else:
                 fragments = [(start, start + fragment) for start in range(P - 80, P + (len(after) if allele == "alt" else len(before)) + 5)]
             for number, (start, end) in enumerate(fragments):
@@ -264,9 +290,10 @@ def mixture_reads(read_length=50, fragment=76):
                         position, cigar = first, f"{before_change}M{read_length - before_change}S"
                     else:
                         position, cigar = left + gone, f"{read_length - after_change}S{after_change}M"
-                    placed.append((position, cigar, bases))
-                for mate, (position, cigar, bases) in enumerate(placed):
-                    if P - 90 < position < P + 90:
+                    near = P - 90 < position < P + 90
+                    placed.append((*(spliced(position, cigar, edge, intron) if intron else (position, cigar)), bases, near))
+                for mate, (position, cigar, bases, near) in enumerate(placed):
+                    if near:
                         reads.append(f"{allele}{number}\t{147 if mate else 99}\t{name}\t{position + 1}\t60\t{cigar}\t=\t"
                                      f"{placed[1 - mate][0] + 1}\t{(start - end) if mate else end - start}\t{bases}\t{'I' * read_length}")
     return header, reads

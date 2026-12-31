@@ -2,6 +2,8 @@
 
 Use the variant-report scripts for your own variant lists. Use the disease-panel scripts to scan the desktop panel’s **15 unique GRCh37/hg19 hotspots across 11 disease groups**.
 
+Like the desktop app, these scripts have so far been tested on bait-based (hybrid-capture) DNA data. RNA sequencing, amplicon panels, and other methods have not been evaluated beyond simulated reads.
+
 ## Setup
 
 Put `samtools` 1.10 or later on your `PATH` and use Python 3.10+ or R 4.0+ (`Rscript`). Each script is self-contained, so you can copy just the `.py` or `.R` file for the workflow you want. The Python scripts use the standard library, and the R scripts use base R. Neither workflow requires a BAM Seek build.
@@ -238,7 +240,7 @@ The alignment flag and mapping quality filters apply before the scripts build th
 
 For an indel or delins, REF and ALT are judged on the quality of the same number of bases, so that low-quality bases do not shift VAF with the length of the variant. For an insertion or deletion these are the last base that REF and ALT share and the base that follows it in the read: the first inserted base, the base after the deletion, or the next reference base. For a delins they are the bases on either side of it and as many of its own bases as the shorter allele has. An insertion of 3 bp or more, or a delins, may differ from the queried allele in low-quality bases as long as at least half of its bases pass the cutoff. It is not counted as ALT if it fits another allele of the same length just as well, unless ALT is the commoner of the two. Only reads that tell the two apart decide which is commoner. Where every read is low-quality at a base, the base that most of them show is taken. Soft-clipped reads take part in this comparison too, and a single read that differs from a commoner ALT is taken for a sequencing error.
 
-A long deletion shows REF at two junctions and ALT at only one, and a long insertion the reverse, so counting every read that shows its allele would skew VAF. For any variant other than a single-base change, a read therefore counts for VAF only if the same read of the other allele would have been recognized too: one of the same length that starts at the same place. This also covers indels and delins at the edge of a read, whose ALT reads are clipped while REF reads are not. Reads left out are uncallable. The `alt_reads_outside_vaf` column gives the number of ALT reads among them. A duplication about as long as the reads can have such ALT reads only: its VAF is then **N/A**, and the variant is still reported as having ALT evidence.
+A long deletion shows REF at two junctions and ALT at only one, and a long insertion the reverse, so counting every read that shows its allele would skew VAF. For any variant other than a single-base change, a read therefore counts for VAF only if the same read of the other allele would have been recognized too: one of the same length that starts at the same place. This also covers indels and delins at the edge of a read, whose ALT reads are clipped while REF reads are not. Reads count as coming from amplicons when many of them start at the same positions. In spliced reads, introns beside the variant are skipped, so the bases near it are those of the transcript. Reads left out are uncallable. The `alt_reads_outside_vaf` column gives the number of ALT reads among them. A duplication about as long as the reads can have such ALT reads only: its VAF is then **N/A**, and the variant is still reported as having ALT evidence.
 
 | Option | Default | Example |
 | --- | --- | --- |

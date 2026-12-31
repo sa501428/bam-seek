@@ -1,0 +1,61 @@
+BAM SEEK: KNOWN ISSUES TO INVESTIGATE
+Found in version 0.1.10, December 2026. Its errors in pooled or staggered
+amplicons and in spliced RNA have since been fixed.
+
+All of these affect the desktop app and the four stand-alone scripts alike.
+The figures come from simulated reads with a known VAF, not from patient BAMs.
+Single-base changes were correct in every situation tested.
+
+
+1. LONG INDEL WITHIN ABOUT 25 BP OF ANOTHER INDEL   (also in 0.1.9)
+
+When:    The sample carries a second insertion or deletion, such as a germline
+         one, within about 25 bp of the long indel. Correct again at 45 bp.
+Effect:  VAF can be far off, and a LOW-LEVEL VARIANT CAN BE MISSED.
+         - CALR 52 bp deletion, true 50%, other indel 12 bp away: 15-68%;
+           25 bp away: 40%.
+         - True 5% at about 200-250 reads, homozygous indel 12 bp away: no ALT
+           read in 3 of 10 samples, so it was reported as not observed. 0.1.9
+           missed it in 3 of 10 as well.
+         - A 21 bp duplication was missed in 1 of 10 such samples.
+         - Without the variant, 3 of 20 delins of 5 bp beside a homozygous
+           deletion showed 1 ALT read outside the VAF (new in 0.1.10).
+Cause:   Reads are compared with the reference plus the queried variant, without
+         the other indel. Clipped reads then fit neither allele.
+Idea:    Also compare reads with both alleles carrying the neighboring indel.
+Until then: look at the reads in IGV if another indel lies this close.
+Follow-up simulations of bait-based DNA capture detected the CALR 52 bp
+deletion at 2% and 5% VAF with a 5 bp deletion 12 bp away. Check whether
+the earlier false negatives also occur in clinical capture BAMs.
+
+
+2. DELINS WITH A LONGER ALT AT LOW BASE QUALITY   (0.1.9 was further off)
+
+When:    ALT is much longer than REF (tested: 5 bp replaced by 20 bp) and many
+         bases are below the quality cutoff.
+Effect:  VAF too high. True 50%: 53% with 5% low-quality bases, 64% with 15%, 79%
+         with 30%. True 5%, 30% low-quality bases: 17-21%. Presence or absence
+         is not affected.
+Cause:   Clipped ALT reads are judged on two bases, REF reads on seven.
+Idea:    Judge both alleles on the same number of bases.
+
+
+3. SINGLE ALT READS FROM UNTRIMMED ADAPTERS   (new in 0.1.10)
+
+When:    Fragments shorter or little longer than the reads (tested: 130 bp mean,
+         100 bp reads), with adapters left in the reads and soft-clipped.
+Effect:  In samples without the variant, 6 of 375 indels, delins and multi-base
+         changes showed one ALT read. None without adapters.
+Cause:   Not traced. Probably clipped adapter bases that fit ALT by chance.
+Idea:    Trim adapters first. Do not read one ALT read as proof of a variant.
+
+
+4. LONG INDEL BESIDE AN EXON EDGE WITH MANY UNSPLICED READS   (0.1.9 was further off)
+
+When:    RNA BAMs in which many reads retain the intron (tested: 30%), and a long
+         indel about 6 bp from the exon edge.
+Effect:  CALR 52 bp deletion, true 50%: 37% (21% in 0.1.9). A 21 bp duplication:
+         43%. Other types were close to 50%. Presence or absence is not affected.
+Cause:   Reads are compared with one sequence, the commonest one. Clipped reads of
+         the other form fit it badly.
+Idea:    Compare each read with both the spliced and the unspliced sequence.

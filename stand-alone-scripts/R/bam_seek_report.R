@@ -363,6 +363,7 @@ parse_alignment <- function(line) {
        delete_op = ops[deletion], indel_op = ops[indels], indel_start = ref_pos[indels],
        indel_size = sizes[indels], indel_index = read_pos[indels] - 1L,
        leading_clip = if (!is.na(first) && ops[first] == "S") sizes[first] else 0,
+       spliced = if (any(ops == "N")) line else "",
        tags = setNames(substring(tags, 6L), substring(tags, 1L, 2L)))
 }
 
@@ -373,6 +374,24 @@ segment <- function(read, start, size) {
 }
 
 call <- function(allele, quality = 0) list(allele = allele, quality = quality)
+
+# The read placed as if the introns beside the variant did not exist, so that the bases near it
+# are those of the transcript. An intron over the variant stays: such a read does not show it.
+without_introns <- function(read, query) {
+  if (!nzchar(read$spliced)) return(read)
+  fields <- strsplit(read$spliced, "\t", fixed = TRUE)[[1L]]
+  start <- query$position - 1
+  end <- start + nchar(query$ref) + startsWith(query$alt, query$ref)
+  cigar <- regmatches(fields[6L], gregexpr("[0-9]+[MIDNSHP=X]", fields[6L]))[[1L]]
+  ops <- substring(cigar, nchar(cigar))
+  sizes <- as.numeric(sub("[A-Z=]$", "", cigar))
+  after <- read$start + cumsum(sizes * (ops %in% c("M", "=", "X", "D", "N")))
+  before <- ops == "N" & after <= start
+  beyond <- ops == "N" & after - sizes >= end
+  fields[4L] <- sprintf("%.0f", read$start + sum(sizes[before]) + 1)
+  fields[6L] <- paste(cigar[!before & !beyond], collapse = "")
+  parse_alignment(paste(fields, collapse = "\t"))
+}
 
 anchored <- function(query) startsWith(query$ref, query$alt) || startsWith(query$alt, query$ref)
 
@@ -1047,8 +1066,9 @@ distinguishing_sites <- function(haplotypes) {
        right_alternate = differ(alternate, reference, -haplotypes$change))
 }
 
-# Whether reads start at primers rather than anywhere: at least 3 of them, and one in five,
-# share the position of their first sequenced base.
+# Whether reads start at primers rather than anywhere: at least 3 of them share the position of
+# their first sequenced base, and so do one in 50 of all pairs of reads. Up to about 50 primers,
+# or offsets of primers, reach that; random fragments share far fewer starts.
 fixed_starts <- function(reads) {
   starts <- unlist(lapply(reads, function(read) {
     blocks <- length(read$block_start)
@@ -1058,8 +1078,8 @@ fixed_starts <- function(reads) {
              else read$block_start[1L] - read$block_index[1L]
     paste(reverse, sprintf("%.0f", start))
   }))
-  commonest <- if (length(starts)) max(table(starts)) else 0
-  commonest >= 3 && commonest * 5 >= length(reads)
+  counts <- if (length(starts)) as.numeric(table(starts)) else 0
+  max(counts) >= 3 && sum(counts * (counts - 1)) * 50 >= length(starts) * (length(starts) - 1)
 }
 
 # Whether a read of either allele would be told apart from the other allele here. A long
@@ -1263,12 +1283,13 @@ count_variant <- function(reads, query, options) {
   }, logical(1L))
   counts["filtered_alignments"] <- sum(!retained)
   reads <- reads[retained]
-  haplotypes <- local_haplotypes(query, reads, options$min_baseq)
+  placed <- lapply(reads, without_introns, query)
+  haplotypes <- local_haplotypes(query, Filter(function(read) !nzchar(read$spliced), placed), options$min_baseq)
   sites <- distinguishing_sites(haplotypes)
   fixed <- !is.null(sites) && fixed_starts(reads)
   calls <- character(length(reads))
   for (index in seq_along(reads)) {
-    read <- reads[[index]]
+    read <- placed[[index]]
     called <- call_read(read, query, haplotypes)
     allele <- called$allele
     if (!nzchar(allele)) {

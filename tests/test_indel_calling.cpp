@@ -80,6 +80,7 @@ void check_mixtures(bamseek::EvidenceEngine& engine) {
     const std::string calr = "GCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGG";
     struct Mixture { std::string contig, reference, alternate; int minimum_reads; };
     for (const auto& mixture : {Mixture{"mix_deletion", calr, "G", 80}, Mixture{"mix_primers", calr, "G", 16},
+                                Mixture{"mix_pooled", calr, "G", 70}, Mixture{"mix_spliced", calr, "G", 80},
                                 Mixture{"mix_insertion", "G", "GTTCATCAGGTACCATTGCAGAACT", 80},
                                 Mixture{"mix_duplication", "G", "GGGGTTTTCCGCA", 60},
                                 Mixture{"mix_shorter", "GACGTAGTACGCGGTAACATGCGCACGCAG", "TA", 80},
@@ -100,6 +101,11 @@ void check_mixtures(bamseek::EvidenceEngine& engine) {
     const auto& counts = std::get<bamseek::VariantEvidence>(batch.results.at(0)).counts;
     expect(counts.informative_read_depth() == 0 && counts.alternate_reads_outside_vaf > 0,
            "a duplication longer than the reads needs its ALT reads reported without a VAF");
+    // The intron beside the variant must not make a REF read look like ALT.
+    const auto spliced = engine.evaluate({bamseek::VariantQuery{"spliced_ref", "spliced_ref", 1000, "G", "GG"}}, {});
+    const auto& spliced_counts = std::get<bamseek::VariantEvidence>(spliced.results.at(0)).counts;
+    expect(spliced_counts.reference_reads > 50 && spliced_counts.alternate_reads == 0 && spliced_counts.alternate_reads_outside_vaf == 0,
+           "spliced REF reads gave ALT evidence");
 }
 
 // Phasing must see every indel read of the VAF, and may use those that VAF
