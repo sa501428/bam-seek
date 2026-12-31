@@ -125,9 +125,11 @@ struct VisualizationPanel::Worker {
     std::string reference_uri;
 };
 
-QString VisualizationPanel::variant_key(const VariantQuery& query) {
+QString VisualizationPanel::variant_key(const VariantQuery& submitted) {
+    const auto query = trimmed_alleles(submitted);
     auto contig = upper(query.contig);
     if (contig.startsWith("CHR")) contig.remove(0, 3);
+    if (contig == "M") contig = "MT";
     return contig + ':' + QString::number(query.position + 1) + ':' + upper(query.reference) + '>' + upper(query.alternate);
 }
 
@@ -339,7 +341,7 @@ void VisualizationPanel::build_ui() {
     connect(copy_button, &QPushButton::clicked, this, [this] { copy_variants(); });
     connect(set_selector_, &QComboBox::currentIndexChanged, this, [this](const int index) {
         if (index < 0) return;
-        current_set_id_ = set_selector_->itemData(index).toString();
+        change_set(set_selector_->itemData(index).toString());
         rebuild_variant_list();
     });
     connect(histogram_bam_selector_, &QComboBox::currentIndexChanged, this, [this](const int index) {
@@ -425,7 +427,8 @@ void VisualizationPanel::activate() {
 void VisualizationPanel::set_bams(const QList<ViewerBam>& bams) {
     bool same = bams.size() == bams_.size();
     for (qsizetype i = 0; same && i < bams.size(); ++i) {
-        same = bams[i].path == bams_[i].path && bams[i].current == bams_[i].current;
+        same = bams[i].path == bams_[i].path && bams[i].index_path == bams_[i].index_path
+            && bams[i].current == bams_[i].current && bams[i].panel_error == bams_[i].panel_error;
     }
     if (same) return;
     const auto previous_histogram = bams_.value(histogram_bam_).path;
@@ -439,8 +442,7 @@ void VisualizationPanel::set_bams(const QList<ViewerBam>& bams) {
     tracks_->set_bams(names, current);
     loaded_.assign(static_cast<std::size_t>(bams_.size()), {});
     pending_.assign(static_cast<std::size_t>(bams_.size()), {});
-    serials_.resize(static_cast<std::size_t>(bams_.size()));
-    for (auto& serial : serials_) ++serial;
+    serials_.assign(static_cast<std::size_t>(bams_.size()), ++next_request_id_);
     views_.assign(static_cast<std::size_t>(bams_.size()), {});
     std::unordered_map<std::string, bool> keep;
     for (const auto& bam : bams_) keep[bam.path.toStdString()] = true;
@@ -485,7 +487,7 @@ void VisualizationPanel::set_variant_sets(const QList<ViewerVariantSet>& sets, c
 void VisualizationPanel::show_variant(const VariantQuery& query, const QString& set_id, const QString& bam_path) {
     initial_selection_done_ = true;
     if (std::any_of(sets_.begin(), sets_.end(), [&](const auto& set) { return set.id == set_id; })) {
-        current_set_id_ = set_id;
+        change_set(set_id);
         rebuild_set_selector();
     }
     for (qsizetype i = 0; i < bams_.size(); ++i) {
@@ -517,6 +519,29 @@ const ViewerVariant* VisualizationPanel::active_variant() const {
     return nullptr;
 }
 
+void VisualizationPanel::change_set(const QString& id) {
+    if (id == current_set_id_) return;
+    const bool was_panel = current_set_id_.startsWith("panel:");
+    current_set_id_ = id;
+    position_info_->clear();
+    if (was_panel != id.startsWith("panel:")) {
+        // A custom query may already have loaded the same numerical locus.
+        // Discard incompatible tracks and invalidate even queued completions.
+        for (qsizetype i = 0; i < bams_.size(); ++i) {
+            if (bams_[i].panel_error.isEmpty()) continue;
+            serials_[i] = ++next_request_id_;
+            loaded_[i] = {};
+            pending_[i] = {};
+            views_[i].reset();
+            tracks_->set_bam_view(static_cast<int>(i), nullptr);
+            if (!was_panel) tracks_->set_bam_message(static_cast<int>(i), bams_[i].panel_error);
+        }
+        request_data();
+        update_histogram();
+    }
+    update_evidence_strip();
+}
+
 void VisualizationPanel::rebuild_set_selector() {
     set_selector_->blockSignals(true);
     set_selector_->clear();
@@ -527,7 +552,7 @@ void VisualizationPanel::rebuild_set_selector() {
         if (set.id == current_set_id_) selected = static_cast<int>(i);
     }
     set_selector_->setCurrentIndex(sets_.isEmpty() ? -1 : selected);
-    if (!sets_.isEmpty()) current_set_id_ = sets_[selected].id;
+    if (!sets_.isEmpty()) change_set(sets_[selected].id);
     set_selector_->blockSignals(false);
 }
 
@@ -571,21 +596,26 @@ void VisualizationPanel::rebuild_variant_list() {
                 child->setData(0, Qt::UserRole, key);
                 child->setData(0, Qt::UserRole + 1, static_cast<int>(b));
                 const auto found = variant.evidence.constFind(bam.path);
-                if (found == variant.evidence.constEnd()) {
+                if (current_set_id_.startsWith("panel:") && !bam.panel_error.isEmpty()) {
+                    child->setText(2, "Wrong build");
+                    child->setToolTip(0, bam.panel_error);
+                    child->setToolTip(2, bam.panel_error);
+                } else if (found == variant.evidence.constEnd()) {
                     child->setText(1, QString(QChar(0x2014)));
                     child->setText(2, "not run");
                     child->setForeground(2, QColor(130, 136, 146));
                 } else {
                     const auto& e = *found;
                     child->setText(1, QString("%1/%2").arg(thousands(e.alternate), thousands(e.depth)));
-                    child->setText(2, percent(e.vaf));
+                    child->setText(2, e.depth > 0 ? percent(e.vaf) : "N/A");
                     child->setForeground(2, e.present ? QColor(0, 150, 100) : QColor(130, 136, 146));
                     child->setToolTip(0, QString("%1 · REF %2 · ALT %3 · OTHER/N %4 · ALT F/R %5/%6%7")
                         .arg(bam.name).arg(e.reference).arg(e.alternate).arg(e.other).arg(e.alternate_forward)
                         .arg(e.alternate_reverse)
                         .arg(e.molecules_available
                                  ? QString(" · ALT molecules %1/%2 · molecule VAF %3").arg(e.alternate_molecules)
-                                       .arg(e.alternate_molecules + e.reference_molecules).arg(percent(e.molecule_vaf))
+                                       .arg(e.alternate_molecules + e.reference_molecules)
+                                       .arg(e.alternate_molecules + e.reference_molecules > 0 ? percent(e.molecule_vaf) : "N/A")
                                  : QString()));
                 }
                 if (b == histogram_bam_ && key == active_key_) {
@@ -737,6 +767,12 @@ void VisualizationPanel::choose_reference() {
     request_data();
 }
 
+bool VisualizationPanel::covers_locus(const LoadedRange& range, const QString& filters, const QString& source) const {
+    const auto& locus = tracks_->locus();
+    return locus.valid() && range.covers(locus.contig, static_cast<std::int64_t>(std::floor(locus.start)),
+                                         static_cast<std::int64_t>(std::ceil(locus.end)), filters, source);
+}
+
 void VisualizationPanel::request_data() {
     if (!active_) return;
     const auto locus = tracks_->locus();
@@ -763,17 +799,27 @@ void VisualizationPanel::request_data() {
     }
 
     for (std::size_t i = 0; i < static_cast<std::size_t>(bams_.size()); ++i) {
-        if (loaded_[i].covers(locus.contig, view_start, view_end, filters_now, {})
-            || pending_[i].covers(locus.contig, view_start, view_end, filters_now, {})) {
+        const auto& panel_error = bams_[static_cast<qsizetype>(i)].panel_error;
+        if (current_set_id_.startsWith("panel:") && !panel_error.isEmpty()) {
+            tracks_->set_bam_message(static_cast<int>(i), panel_error);
             continue;
         }
-        pending_[i] = {locus.contig, load_start, load_end, filters_now, {}};
-        const int serial = ++serials_[i];
+        if (loaded_[i].covers(locus.contig, view_start, view_end, filters_now, {})) {
+            tracks_->set_bam_view(static_cast<int>(i), views_[i]);
+            continue;
+        }
+        if (pending_[i].covers(locus.contig, view_start, view_end, filters_now, {})) {
+            continue;
+        }
+        tracks_->set_bam_view(static_cast<int>(i), nullptr);
+        const LoadedRange requested{locus.contig, load_start, load_end, filters_now, {}};
+        pending_[i] = requested;
+        const auto serial = serials_[i] = ++next_request_id_;
         const auto bam = bams_[static_cast<qsizetype>(i)];
         const auto filters = filters_;
         const auto contig = locus.contig.toStdString();
         QPointer<VisualizationPanel> self(this);
-        (void)QtConcurrent::run(&pool_, [self, worker = worker_, bam, filters, contig, load_start, load_end, serial, i] {
+        (void)QtConcurrent::run(&pool_, [self, worker = worker_, bam, filters, contig, load_start, load_end, serial, i, requested] {
             std::shared_ptr<const AlignmentView> view;
             std::optional<std::int64_t> contig_length;
             QString error;
@@ -796,11 +842,21 @@ void VisualizationPanel::request_data() {
             } catch (const std::exception& exception) {
                 error = safe_error(QString::fromStdString(exception.what()), bam);
             }
-            QMetaObject::invokeMethod(qApp, [self, view, contig_length, error, serial, i] {
-                if (!self || i >= self->serials_.size() || self->serials_[i] != serial) return;
-                self->loaded_[i] = self->pending_[i];
+            QMetaObject::invokeMethod(qApp, [self, view, contig_length, error, serial, i, bam, requested] {
+                if (!self || i >= self->serials_.size() || self->serials_[i] != serial
+                    || self->bams_[static_cast<qsizetype>(i)].path != bam.path
+                    || self->bams_[static_cast<qsizetype>(i)].index_path != bam.index_path) return;
+                if (self->covers_locus(self->loaded_[i], self->filters_key(), {})) {
+                    // The user came back to reads that are already loaded. Keep them.
+                    self->pending_[i] = {};
+                    return;
+                }
+                self->loaded_[i] = view ? requested : LoadedRange{};
                 self->pending_[i] = {};
                 self->views_[i] = view;
+                // Navigation may precede the next debounced request. Retain
+                // this result as a cache entry, but never draw it at another contig.
+                if (self->tracks_->locus().contig != requested.contig) return;
                 if (!error.isEmpty()) {
                     self->tracks_->set_bam_view(static_cast<int>(i), nullptr);
                     self->tracks_->set_bam_message(static_cast<int>(i), "Could not read this BAM here: " + error);
@@ -836,6 +892,10 @@ void VisualizationPanel::load_reference(const QString& contig, const std::int64_
         }
         QMetaObject::invokeMethod(qApp, [self, contig, start, bases = std::move(bases), error, serial]() mutable {
             if (!self || serial != self->reference_serial_) return;
+            if (self->covers_locus(self->reference_loaded_, {}, self->reference_uri())) {
+                self->reference_pending_ = {};
+                return;
+            }
             self->reference_loaded_ = self->reference_pending_;
             self->reference_pending_ = {};
             if (!error.isEmpty()) {
@@ -901,7 +961,13 @@ void VisualizationPanel::set_histogram_bam(const int bam) {
 void VisualizationPanel::update_histogram() {
     histogram_->set_frame(tracks_->frame());
     if (bams_.isEmpty()) {
+        histogram_->set_counts(nullptr, tracks_);
         histogram_->set_message("Add BAMs in the VAF workspace to see per-base allele fractions.");
+        return;
+    }
+    if (current_set_id_.startsWith("panel:") && !bams_[histogram_bam_].panel_error.isEmpty()) {
+        histogram_->set_counts(nullptr, tracks_);
+        histogram_->set_message(bams_[histogram_bam_].panel_error);
         return;
     }
     const auto index = static_cast<std::size_t>(histogram_bam_);
@@ -910,8 +976,8 @@ void VisualizationPanel::update_histogram() {
     if (view && locus.valid() && view->contig.size() > 0) {
         const auto start = static_cast<std::int64_t>(std::floor(locus.start));
         const auto end = static_cast<std::int64_t>(std::ceil(locus.end));
-        const bool same_contig = loaded_[index].contig == locus.contig;
-        if (same_contig && view->filtered.start <= start && view->filtered.end >= std::min<std::int64_t>(end, view->filtered.end)) {
+        if (view->filtered.end > start && loaded_[index].covers(locus.contig, start,
+                std::min<std::int64_t>(end, view->filtered.end), filters_key(), {})) {
             histogram_->set_counts(view, tracks_);
             return;
         }
@@ -928,17 +994,20 @@ void VisualizationPanel::update_evidence_strip() {
     const auto& bam = bams_.value(histogram_bam_);
     QString html = QString("<b>%1</b> · %2 &nbsp;&nbsp;").arg(variant_title(variant->query).toHtmlEscaped(), bam.name.toHtmlEscaped());
     const auto found = variant->evidence.constFind(bam.path);
-    if (found == variant->evidence.constEnd()) {
+    if (current_set_id_.startsWith("panel:") && !bam.panel_error.isEmpty()) {
+        html += bam.panel_error.toHtmlEscaped();
+    } else if (found == variant->evidence.constEnd()) {
         html += "<span style='color:#6b7280'>VAF not calculated for this BAM. Click Calculate VAFs in the VAF workspace.</span>";
     } else {
         const auto& e = *found;
         html += QString("REF <b>%1</b> &nbsp; ALT <b>%2</b> &nbsp; OTHER/N <b>%3</b> &nbsp; ALT F/R %4/%5 &nbsp; "
                         "<b>read VAF %6</b>")
             .arg(thousands(e.reference), thousands(e.alternate), thousands(e.other))
-            .arg(e.alternate_forward).arg(e.alternate_reverse).arg(percent(e.vaf, 2));
+            .arg(e.alternate_forward).arg(e.alternate_reverse).arg(e.depth > 0 ? percent(e.vaf, 2) : "N/A");
         if (e.molecules_available) {
             html += QString(" &nbsp; molecules %1/%2 · %3").arg(thousands(e.alternate_molecules),
-                thousands(e.alternate_molecules + e.reference_molecules), percent(e.molecule_vaf, 2));
+                thousands(e.alternate_molecules + e.reference_molecules),
+                e.alternate_molecules + e.reference_molecules > 0 ? percent(e.molecule_vaf, 2) : "N/A");
         }
     }
     evidence_strip_->setText(html);

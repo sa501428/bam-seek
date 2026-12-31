@@ -36,6 +36,7 @@ protected:
     void paintEvent(QPaintEvent* event) override;
 
 private:
+    friend struct GuiRegressionTests;
     std::optional<double> fraction_;
     bool current_ = true;
     bool dark_ = true;
@@ -97,6 +98,7 @@ public:
     [[nodiscard]] int waiting_rows() const;
 
 private:
+    friend struct GuiRegressionTests;
     struct Row {
         VariantCardSample sample;
         QLabel* name{};

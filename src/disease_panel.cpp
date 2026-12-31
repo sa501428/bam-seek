@@ -1,5 +1,8 @@
 #include <bamseek/disease_panel.hpp>
+#include <bamseek/evidence.hpp>
 
+#include <algorithm>
+#include <array>
 #include <set>
 #include <tuple>
 
@@ -63,6 +66,24 @@ std::vector<VariantQuery> unique_disease_panel_variants() {
         }
     }
     return result;
+}
+
+std::optional<std::string> disease_panel_build_error(const std::vector<igv::SequenceInfo>& sequences) {
+    // Keep the panel chromosome lengths in sync with the standalone scripts.
+    static constexpr std::array<std::pair<const char*, std::int64_t>, 9> lengths{{
+        {"1", 249250621}, {"2", 243199373}, {"3", 198022430}, {"4", 191154276}, {"7", 159138663},
+        {"9", 141213431}, {"15", 102531392}, {"17", 81195210}, {"19", 59128983},
+    }};
+    for (const auto& [chromosome, expected] : lengths) {
+        const auto name = resolve_contig_name(sequences, chromosome);
+        if (!name) continue;
+        const auto sequence = std::find_if(sequences.begin(), sequences.end(), [&](const auto& entry) { return entry.name == *name; });
+        if (sequence != sequences.end() && sequence->length != expected) {
+            return "The disease panel requires a GRCh37/hg19 BAM, but " + *name + " is " + std::to_string(sequence->length)
+                + " bases long in this BAM and " + std::to_string(expected) + " in GRCh37.";
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace bamseek

@@ -177,7 +177,7 @@ void PileupView::paintEvent(QPaintEvent*) {
                         ? static_cast<int>(static_cast<unsigned char>(alignment.qualities[read_position + offset])) - 33
                         : 0;
                     const bool low_quality = quality < data_.minimum_base_quality;
-                    const bool mismatch = has_reference_at(data_, position) && base != reference_at(data_, position);
+                    const bool mismatch = base != '=' && has_reference_at(data_, position) && base != reference_at(data_, position);
                     painter.fillRect(x, y, cell_width - 1, row_height - 2,
                                      low_quality ? QColor(225, 225, 225) : mismatch ? QColor(255, 222, 89) : fill);
                     painter.setPen(low_quality ? QColor(130, 130, 130) : Qt::black);

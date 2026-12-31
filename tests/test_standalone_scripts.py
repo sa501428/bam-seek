@@ -40,7 +40,39 @@ def write_bam(name, text):
     subprocess.run(["samtools", "index", name], check=True)
 
 
+def check_alleles():
+    write_bam("alleles.bam", (SCRIPTS.parent / "tests/fixtures/alleles.sam").read_bytes())
+    Path("alleles.txt").write_text(
+        "edge 100 ACCGTGATGCA A\nedge 100 ACCGTG A\nedgeN 100 ACCGTGATGCA A\n"
+        "skip 100 ACCGTGATGCA A\nquality 100 ACCGTGATGCA A\nblank 100 A T\n"
+        "chr9 5070034 AAATGAA A\nchr9 5073770 G T\n")
+    args = ("--bam", "alleles.bam", "--variants", "alleles.txt")
+    status, rows, narrative, _ = run("bam_seek_report", *args)
+    assert status == 0 and len(rows) == 8, rows
+    # Neither random clips nor Ns supply a deletion junction. A reference skip
+    # and clips where only Q0 bases discriminate ALT must also stay uncalled.
+    for row in rows[:5]:
+        assert row["alt_reads"] == "0" and row["uncallable_alignments"] == "1", row
+        assert row["ref_reads"] == ("1" if row["contig"] in ("skip", "quality") else "0"), row
+    assert rows[5]["ref_molecules"] == "4" and rows[5]["alt_molecules"] == "2", rows[5]
+    assert "unnamed reads" in rows[5]["molecule_tag"]
+    _, tagged, _, _ = run("bam_seek_report", *args, "--molecule-tag", "MI")
+    assert tagged[5]["ref_molecules"] == tagged[5]["alt_molecules"] == "1", tagged[5]
+    _, relaxed, _, _ = run("bam_seek_report", *args, "--min-baseq", "0")
+    assert relaxed[4]["alt_reads"] == "1", relaxed[4]
+    status, panel, summary, _ = run("bam_seek_disease_panel", "--bam", "alleles.bam")
+    assert status == 0 and len(panel) == 15
+    hits = {row["position"]: row for row in panel}
+    for deletion, snv in ((rows[6], rows[7]), (hits["5070034"], hits["5073770"])):
+        assert deletion["alt_reads"] == "0" and deletion["read_vaf"] == "NA", deletion
+        assert (snv["ref_reads"], snv["alt_reads"], snv["other_reads"]) == ("9", "1", "0"), snv
+        assert snv["read_vaf"] == snv["molecule_vaf"] == "0.1", snv
+    assert hits["5070034"]["status"] == "no_callable_reads"
+    assert "1/10 consensus reads" in summary and "1/10 consensus reads" in narrative
+
+
 def main():
+    check_alleles()
     shifted = {
         "shift_del 1003 AAATGAA A": (20, 20, 0),
         "shift_del 1002 GAAATGA G": (20, 20, 0),
@@ -48,6 +80,22 @@ def main():
         "shift_hom 1006 TT T": (20, 0, 0),
         "shift_nomd 1006 TT T": (0, 0, 20),
         "not_shift 1003 TCATGAA T": (0, 20, 0),  # A different deletion; its anchor base is gone.
+        # The bases around the site decide these; see context_reads in generate_indel_sam.py.
+        "delins 1001 TTAAGAGAAG C": (20, 20, 0),
+        "long_dup 1036 T TGTTGTCTATGCCAGGGCGACGACATTGCGGGTAGTT": (20, 20, 0),
+        "long_repeat 1000 TCAG T": (20, 20, 0),
+        "neighbor 1003 C CAGCGTGGAC": (20, 20, 0),
+        "neighbor 1009 G GGCCAGCGTG": (0, 20, 20),  # Another duplication of the same size.
+        "other_gap 1000 G GATA": (0, 40, 0),
+        "hom_repeat 1042 GCAG G": (20, 0, 0),
+        # The alignment does not spell these out, or not in every read; see aligned_reads.
+        "block_sub 1001 AGAGTT TAGTAA": (20, 20, 0),
+        "block_sub 1001 AGAGTT TACTAA": (0, 20, 20),  # One base from the sample's variant.
+        "block_sub_snp 1001 AAGGTCCG CTTCATAC": (20, 20, 0),
+        "dup_error 1001 G GAGACAATGTAGATTCAAGGAACTCCCCAAACGTTC": (19, 20, 1),
+        "delins_nearby 100 A CC": (1, 1, 1),
+        "delins_shifted_nearby 100 A CC": (1, 1, 0),
+        f"long_ref_only 100 A{'C' * 100} A": (0, 1, 0),
     }
     # The first two are one variant, so they go in separate lists to count both spellings.
     for spellings in (list(shifted)[:1], list(shifted)[1:]):
@@ -56,18 +104,64 @@ def main():
         found = [tuple(int(row[f"{allele}_reads"]) for allele in ("alt", "ref", "other")) for row in rows]
         assert found == [shifted[spelling] for spelling in spellings], f"shifted indels: {found}"
 
-    header = b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr9\tLN:6000000\n@CO\tcaf\xe9\n"
+    # End-of-read, clipped, spanning, explicit ALT and low-quality right flanks.
+    Path("boundary.txt").write_text("chr9 100 A AT\nchr9 139390648 CAG C\n")
+    status, rows, _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "boundary.txt")
+    assert status == 0 and len(rows) == 2, rows
+    assert [rows[0][key] for key in ("ref_reads", "alt_reads", "uncallable_alignments",
+                                    "low_base_quality_alignments")] == ["1", "1", "2", "1"], rows[0]
+    # Only the retained deletion's MD tag should supply the two missing bases.
+    status, panel, _, _ = run("bam_seek_disease_panel", "--bam", INDEL_BAM)
+    assert status == 0 and len(panel) == 15, panel
+    notch = next(row for row in panel if row["gene"] == "NOTCH1")
+    assert notch["status"] == "alt_reads_observed", notch
+    for row in (rows[1], notch):
+        assert [row[key] for key in ("alt_reads", "ref_reads", "overlapping_alignments",
+                                     "filtered_alignments")] == ["1", "0", "6", "4"], row
+
+    # Strong ALT evidence is stated with its counts, never as noise or below a threshold.
+    for role, variants, expected in (
+            ("--bam", "--current-variants", "finds prior ALT evidence for the "),
+            ("--current-bam", "--historical-variants", " mutations have ALT evidence in the current sample.")):
+        _, _, narrative, _ = run("bam_seek_report", role, INDEL_BAM, variants, "shifted.txt")
+        assert expected in narrative and "20/40 consensus reads" in narrative, narrative
+        assert not any(claim in narrative for claim in ("noise", "threshold", "abundance", "de novo")), narrative
+
+    header = b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr9\tLN:141213431\n@CO\tcaf\xe9\n"
     read = b"r1\t0\tchr9\t101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\n"
     write_bam("small.bam", header + read)
 
+    # Failed vendor/platform QC is always excluded, including when all optional
+    # alignment categories are enabled. Reports and panel scans must agree.
+    qc_header = b"@SQ\tSN:chr9\tLN:141213431\n"
+    qc_reads = []
+    for index in range(4):
+        sequence = bytearray(b"A" * 50)
+        sequence[20] = ord("T" if index >= 2 else "G")
+        qc_reads.append(f"qc{index}\t{512 if index >= 2 else 0}\tchr9\t5073750\t60\t50M\t*\t0\t0\t".encode()
+                        + sequence + b"\t" + b"I" * 50 + b"\n")
+    write_bam("qc.bam", qc_header + b"".join(qc_reads))
+    Path("qc.txt").write_text("chr9 5073770 G T\nchr9 5073770 A C\nchr9 5000000 G T\n")
+    for flags in ((), ("--include-duplicates", "--include-secondary", "--include-supplementary")):
+        status, rows, _, _ = run("bam_seek_report", "--bam", "qc.bam", "--variants", "qc.txt", *flags)
+        assert status == 0 and len(rows) == 3, rows
+        assert [rows[0][key] for key in ("ref_reads", "alt_reads", "ref_molecules", "alt_molecules",
+                                        "filtered_alignments", "read_vaf")] == ["2", "0", "2", "0", "2", "0"], rows
+        assert all(rows[i][key] == "NA" for i in (1, 2) for key in ("read_vaf", "molecule_vaf")), rows
+        status, rows, _, _ = run("bam_seek_disease_panel", "--bam", "qc.bam", *flags)
+        jak2 = next(row for row in rows if row["gene"] == "JAK2")
+        assert status == 0 and [jak2[key] for key in ("ref_reads", "alt_reads", "filtered_alignments", "status")] == [
+            "2", "0", "2", "no_alt_reads"], jak2
+
     # Unusable inputs are reported and skipped; a shared protein label does not merge variants.
     Path("mixed.txt").write_text("chr9 105 . A G,T\nTP53 c.1+1G>A p.? 9:110 A>G\nTP53 c.9+1G>A p.? 9:120 A>G\n"
-                                 "chr9 110 A G\nchrX 5 A G\nchr9 7000000 A G\n")
+                                 "chr9 110 A G\nchrX 5 A G\nchr9 142000000 A G\n")
     for environment in ({}, {"LC_ALL": "C"}):
         status, rows, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "mixed.txt",
                                          env=environment)
         assert status == 0 and [row["position"] for row in rows] == ["110", "120"], rows
-        assert "Completely new variants — " in narrative and "Not evaluated — " in narrative, narrative
+        assert "No prior ALT reads observed — " in narrative and "Not evaluated — " in narrative, narrative
+        assert "new mutation" not in narrative and "were not present" not in narrative, narrative
         assert narrative.count("\n- ") == 3 and "mixed.txt:1: " in narrative, narrative
         status, rows, narrative, _ = run("bam_seek_disease_panel", "--bam", "small.bam", env=environment)
         assert status == 0 and len(rows) == 15 and "(GRCh37/hg19) — 15 hotspots" in narrative, narrative
@@ -108,20 +202,50 @@ def main():
     write_bam("other.bam", b"@SQ\tSN:chrZ\tLN:500\n")
     Path("one.txt").write_text("chr9 110 A G\nchr9 5000 A G\n")
     _, _, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--bam", "other.bam", "--variants", "one.txt")
-    assert "Completely new" not in narrative and "across 1 of 2 historical samples" in narrative, narrative
+    assert "No prior ALT reads observed" not in narrative and "across 1 of 2 historical samples" in narrative, narrative
     assert "not assessable in other.bam" in narrative and "chr9:5000 A>G (not evaluated in other.bam)" in narrative, narrative
     _, _, narrative, _ = run("bam_seek_report", "--current-bam", "small.bam", "--bam", "other.bam",
                              "--variants", "one.txt")
     assert "No previous sample could be evaluated" in narrative and "not evaluated in other.bam" in narrative, narrative
-    assert "No read" not in narrative and "Completely new" not in narrative, narrative
+    assert "No read" not in narrative and "No prior ALT reads observed" not in narrative, narrative
     Path("unresolved.txt").write_text("shift_nomd 1006 TT T\n")
     _, _, narrative, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "unresolved.txt")
-    assert "20 reads supporting neither allele" in narrative and "Completely new" not in narrative, narrative
+    assert "20 reads supporting neither allele" in narrative and "No prior ALT reads observed" not in narrative, narrative
     _, _, narrative, _ = run("bam_seek_report", "--current-bam", INDEL_BAM, "--historical-variants", "unresolved.txt")
     assert "support neither REF nor ALT" in narrative and "NOT identify" not in narrative, narrative
     _, _, narrative, _ = run("bam_seek_report", "--current-bam", "other.bam", "--bam", "small.bam",
                              "--historical-variants", "one.txt")
     assert "could not be evaluated in the current sample" in narrative, narrative
+
+    # The panel positions mean nothing on another genome build, whatever the reads there show.
+    grch38 = b"@SQ\tSN:7\tLN:159345973\n@SQ\tSN:9\tLN:138394717\n"
+    write_bam("grch38.bam", grch38 + b"r1\t0\t7\t140453101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\n")
+    for bams in (["--bam", "grch38.bam"], ["--current-bam", "small.bam", "--bam", "grch38.bam"]):
+        status, rows, _, stderr = run("bam_seek_disease_panel", *bams)
+        assert status == 1 and not rows and "grch38.bam: the disease panel requires a GRCh37/hg19 BAM" in stderr, stderr
+        assert "9 is 138394717 bases long" in stderr or "7 is 159345973 bases long" in stderr, stderr
+
+    # BAMs with the same file name are told apart by their folders.
+    for folder, text in (("p23", header + read), ("p24", header)):
+        for parent in (folder, f"{folder}/s"):
+            Path(parent).mkdir()
+            write_bam(f"{parent}/a.bam", text)
+    Path("single.txt").write_text("chr9 110 A G\n")
+    for bams, missing in ((["p23/a.bam", "p24/a.bam"], "p24/a.bam"), (["p23/s/a.bam", "p24/s/a.bam"], "p24/s/a.bam"),
+                          (["small.bam", "./p24/a.bam"], "a.bam"), (["p23/a.bam", os.path.abspath("p24/a.bam")], "p24/a.bam")):
+        flags = [part for bam in bams for part in ("--bam", bam)]
+        _, rows, narrative, _ = run("bam_seek_report", *flags, "--variants", "single.txt")
+        assert f"not assessable in {missing})" in narrative and [row["bam"] for row in rows] == bams, narrative
+        _, _, narrative, _ = run("bam_seek_disease_panel", *flags)
+        assert f"\n{missing} (historical)\n" in narrative, narrative
+
+    # A line that is not UTF-8 is skipped without losing the others.
+    Path("latin.txt").write_bytes(b"\xef\xbb\xbf# caf\xe9\nG\xe9ne c.1A>G chr9:105 A>G\n\xe9 nocall\nchr9 110 A G\r\nG\xc3\xa9ne c.2A>G chr9:112 A>G\n")
+    status, rows, narrative, _ = run("bam_seek_report", "--bam", "small.bam", "--variants", "latin.txt")
+    assert status == 0 and [(row["position"], row["gene"]) for row in rows] == [("110", ""), ("112", "G\u00e9ne")], rows
+    assert narrative.count("\n- ") == 1 and "\n- latin.txt:2: the line is not valid UTF-8 text" in narrative, narrative
+    Path("latin.txt").write_bytes(b"\xe9\n")
+    assert run("bam_seek_report", "--bam", "small.bam", "--variants", "latin.txt")[0] == 1
 
     # Cleaning up must not expand wildcards in the output prefix.
     for language, command in LANGUAGES.items():

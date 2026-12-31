@@ -4,7 +4,41 @@
 #include <cmath>
 #include <iostream>
 
+namespace {
+
+bool qc_failed_reads_are_excluded() {
+    bamseek::EvidenceEngine engine({.uri = BAM_SEEK_QC_BAM});
+    const bamseek::VariantQuery first{"first", "chr1", 109, "A", "G"};
+    const bamseek::VariantQuery second{"second", "chr1", 119, "A", "T"};
+    for (const bool include_optional_flags : {false, true}) {
+        bamseek::FilterSettings filters;
+        filters.include_duplicates = filters.include_secondary = filters.include_supplementary = include_optional_flags;
+        const auto batch = engine.evaluate({first}, filters);
+        if (!batch.errors.empty() || batch.results.size() != 1) return false;
+        const auto& evidence = std::get<bamseek::VariantEvidence>(batch.results.front());
+        const auto phase = engine.phase_pair(first, second, filters);
+        const auto bases = engine.base_counts("chr1", 100, 150, filters);
+        const auto view = engine.alignment_view("chr1", 100, 150, filters);
+        const auto pileup = engine.pileup(first, filters);
+        if (evidence.counts.reference_reads != 2 || evidence.counts.alternate_reads != 0
+            || evidence.filtered_alignments != 2 || evidence.counts.reference_molecules != 2
+            || evidence.counts.alternate_molecules != 0
+            || phase.classification != bamseek::PhaseClassification::indeterminate
+            || phase.counts.alternate_alternate != 0 || phase.counts.reference_reference != 2
+            || bases.a[9] != 2 || bases.g[9] != 0
+            || view.alignments.size() != 2 || view.coverage.g[9] != 0 || view.filtered.g[9] != 0
+            || view.coverage.a != view.filtered.a || pileup.alignments.size() != 2) {
+            std::cerr << "QC-failed reads affected VAF, phase, or viewer evidence\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 int main() {
+    if (!qc_failed_reads_are_excluded()) return EXIT_FAILURE;
     bamseek::EvidenceEngine engine({.uri = BAM_SEEK_TEST_BAM, .reference_uri = BAM_SEEK_TEST_REFERENCE});
     bamseek::FilterSettings filters;
     if (filters.molecule_mode != bamseek::MoleculeMode::raw_reads) {

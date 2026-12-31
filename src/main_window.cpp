@@ -155,13 +155,7 @@ QString phase_interpretation(const PhaseEvidence& phase) {
 }
 
 bool same_genomic_allele(const VariantQuery& left, const VariantQuery& right) {
-    auto left_contig = normalized_gene(left.contig);
-    auto right_contig = normalized_gene(right.contig);
-    if (left_contig.starts_with("CHR")) left_contig.erase(0, 3);
-    if (right_contig.starts_with("CHR")) right_contig.erase(0, 3);
-    return left_contig == right_contig && left.position == right.position
-        && normalized_gene(left.reference) == normalized_gene(right.reference)
-        && normalized_gene(left.alternate) == normalized_gene(right.alternate);
+    return VisualizationPanel::variant_key(left) == VisualizationPanel::variant_key(right);
 }
 
 QString sanitized_resource_uri(const QString& path) {
@@ -177,6 +171,40 @@ QString sanitized_resource_uri(const QString& path) {
 QString resource_label(const QString& path) {
     const auto name = path.startsWith("https://") ? QFileInfo(QUrl(path).path()).fileName() : QFileInfo(path).fileName();
     return name.isEmpty() ? sanitized_resource_uri(path) : name;
+}
+
+// A label for each BAM: its file name, with as many parent folders as it takes
+// to tell different BAMs apart (2023/tumor.bam and 2024/tumor.bam).
+QHash<QString, QString> resource_labels(const QStringList& paths) {
+    QHash<QString, QStringList> parts;
+    QHash<QString, int> names;
+    for (const auto& path : paths) {
+        if (parts.contains(path)) continue;
+        const QUrl url(path);
+        auto pieces = (path.startsWith("https://") ? url.host() + url.path() : QDir::fromNativeSeparators(path)).split('/');
+        for (qsizetype i = pieces.size() - 1; i >= 0; --i) {
+            if (pieces[i] == "." || (i > 0 && pieces[i].isEmpty())) pieces.removeAt(i);
+        }
+        parts.insert(path, pieces);
+        ++names[resource_label(path)];
+    }
+    QHash<QString, QString> labels;
+    for (auto item = parts.cbegin(); item != parts.cend(); ++item) {
+        auto label = resource_label(item.key());
+        if (names.value(label) > 1) {
+            const auto& own = item.value();
+            const auto shared_with_another = [&](const qsizetype size) {
+                return std::any_of(parts.cbegin(), parts.cend(), [&](const QStringList& other) {
+                    return other != own && other.last(std::min(size, other.size())) == own.last(size);
+                });
+            };
+            qsizetype size = std::min<qsizetype>(1, own.size());
+            while (size < own.size() && shared_with_another(size)) ++size;
+            label = own.last(size).join('/');
+        }
+        labels.insert(item.key(), label);
+    }
+    return labels;
 }
 
 std::string sanitized_error(std::string message, const QString& resource) {
@@ -232,8 +260,8 @@ bool evidence_present(const VariantEvidence& evidence) {
         || (evidence.molecule_counts_available && evidence.counts.alternate_molecules > 0);
 }
 
-QString compact_resource_label(const QString& path, const QFont& font) {
-    return QFontMetrics(font).elidedText(resource_label(path), Qt::ElideMiddle, 176);
+QString compact_label(const QString& label, const QFont& font) {
+    return QFontMetrics(font).elidedText(label, Qt::ElideMiddle, 176);
 }
 
 QLabel* section_title(const QString& text, QWidget* parent) {
@@ -1629,8 +1657,9 @@ void MainWindow::start_bam_preparation(const QStringList& pending, const bool cl
         QThreadPool pool;
         pool.setMaxThreadCount(std::clamp(QThread::idealThreadCount(), 1, 8));
         QtConcurrent::blockingMap(&pool, order, [&](const qsizetype i) {
-            const auto& bam = candidates[i];
-            const auto& index = candidate_indexes[i];
+            // Not operator[]: it can detach the shared lists, which is a data race here.
+            const auto& bam = candidates.at(i);
+            const auto& index = candidate_indexes.at(i);
             auto& slot = opened[static_cast<std::size_t>(i)];
             try {
                 igv::Resource resource{.uri = bam.toStdString()};
@@ -1662,7 +1691,9 @@ void MainWindow::bams_loaded() {
         loaded_index_paths_.append(loaded.indexes[i]);
         loaded_engines_.push_back(loaded.engines[static_cast<std::size_t>(i)]);
     }
-    if (!loaded.bams.isEmpty()) {
+    // A BAM opened from IGV can arrive at any time, so finished results stay.
+    const bool keep_results = !clear_bam_input_after_load_ && has_results();
+    if (!loaded.bams.isEmpty() && !keep_results) {
         if (clear_bam_input_after_load_) bam_path_->clear();
         clear_results();
     }
@@ -1671,7 +1702,10 @@ void MainWindow::bams_loaded() {
     run_button_->setEnabled(true);
     loaded_bams_->setEnabled(true);
     refresh_loaded_bams();
-    status_->setText(QString("%1 BAM(s) ready. No VAF calculation has run yet.").arg(loaded_bam_paths_.size()));
+    // A new BAM with the same file name changes how the others are labeled.
+    if (keep_results) render_all_results();
+    status_->setText(QString("%1 BAM(s) ready. ").arg(loaded_bam_paths_.size())
+        + (keep_results ? "Existing results kept; run again to include every BAM." : "No VAF calculation has run yet."));
     if (!loaded.issues.isEmpty()) QMessageBox::warning(this, "BAM preparation notes", loaded.issues.join('\n'));
     clear_bam_input_after_load_ = false;
     if (!queued_receiver_bams_.isEmpty()) {
@@ -1733,6 +1767,7 @@ void MainWindow::clear_loaded_bams() {
 
 void MainWindow::refresh_loaded_bams() {
     if (!current_bam_path_.isEmpty() && !loaded_bam_paths_.contains(current_bam_path_)) current_bam_path_.clear();
+    bam_labels_ = resource_labels(loaded_bam_paths_);
     refreshing_bam_list_ = true;
     loaded_bams_->clear();
     for (qsizetype i = 0; i < loaded_bam_paths_.size(); ++i) {
@@ -1740,7 +1775,7 @@ void MainWindow::refresh_loaded_bams() {
         const bool remote = bam.startsWith("https://");
         const bool current = bam == current_bam_path_;
         auto* item = new QListWidgetItem(QString("%1\n%2 · %3 · Ready")
-            .arg(resource_label(bam), current ? "Current" : "Historical", remote ? "HTTPS" : "Local"), loaded_bams_);
+            .arg(bam_label(bam), current ? "Current" : "Historical", remote ? "HTTPS" : "Local"), loaded_bams_);
         item->setData(Qt::UserRole, bam);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(current ? Qt::Checked : Qt::Unchecked);
@@ -1760,6 +1795,11 @@ void MainWindow::refresh_loaded_bams() {
     schedule_viewer_update();
 }
 
+QString MainWindow::bam_label(const QString& path) const {
+    const auto found = bam_labels_.constFind(path);
+    return found != bam_labels_.cend() ? *found : resource_label(path);
+}
+
 void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
     if (refreshing_bam_list_ || changed_item == nullptr || busy()) return;
     const auto path = changed_item->data(Qt::UserRole).toString();
@@ -1775,22 +1815,27 @@ void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
         const bool remote = item_path.startsWith("https://");
         item->setCheckState(current ? Qt::Checked : Qt::Unchecked);
         item->setText(QString("%1\n%2 · %3 · Ready")
-            .arg(resource_label(item_path), current ? "Current" : "Historical", remote ? "HTTPS" : "Local"));
+            .arg(bam_label(item_path), current ? "Current" : "Historical", remote ? "HTTPS" : "Local"));
     }
     refreshing_bam_list_ = false;
     apply_theme_colors();
     schedule_viewer_update();
-    const bool has_results = !result_variants_.empty() || !last_batch_.results.empty() || !disease_panel_results_.empty()
-        || !phase_results_.empty() || !dev_local_phase_results_.empty();
-    if (has_results) {
-        render_results();
-        render_disease_panel();
-        render_phasing();
-    }
+    const QString reused = has_results() ? " Existing evidence reused." : "";
+    if (has_results()) render_all_results();
     status_->setText(current_bam_path_.isEmpty()
-        ? QString("No current BAM selected; all BAMs are historical.%1").arg(has_results ? " Existing evidence reused." : "")
-        : resource_label(current_bam_path_) + " designated as current."
-            + (has_results ? " Existing evidence reused." : ""));
+        ? "No current BAM selected; all BAMs are historical." + reused
+        : bam_label(current_bam_path_) + " designated as current." + reused);
+}
+
+bool MainWindow::has_results() const {
+    return !result_variants_.empty() || !last_batch_.results.empty() || !disease_panel_results_.empty()
+        || !phase_results_.empty() || !dev_local_phase_results_.empty();
+}
+
+void MainWindow::render_all_results() {
+    if (!result_variants_.empty() || !last_batch_.results.empty()) render_results();
+    render_disease_panel();
+    render_phasing();
 }
 
 void MainWindow::clear_results() {
@@ -2020,7 +2065,8 @@ void MainWindow::start_run(const RunKind kind) {
                                           dev_local_phasing_groups = std::move(dev_local_phasing_groups),
                                           filter_values = last_filters_, bams, engines,
                                           cache_snapshot = std::move(cache_snapshot),
-                                          skip_minimum, current_source, live = live_run_] {
+                                          skip_minimum, current_source, live = live_run_,
+                                          current_label = bam_label(current_bam_path_)] {
         MultiBamBatch combined;
         combined.batch.errors = errors;
         combined.bams = bams;
@@ -2062,11 +2108,20 @@ void MainWindow::start_run(const RunKind kind) {
         };
         const auto stopped = [&live] { return live->cancelled.load(); };
         const QString stopped_note = "calculation was stopped before this BAM was looked up";
+        std::vector<QString> panel_build_errors(source_count);
+        if (!panel_variants.empty()) {
+            for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
+                if (const auto error = disease_panel_build_error(engines[source_index]->sequences())) {
+                    panel_build_errors[source_index] = QString::fromStdString(*error);
+                }
+            }
+        }
+        // Names the BAM: another one may be designated as current after the run.
         const auto skip_reason = [&](const VariantEvidence& current) -> QString {
             if (!skip_minimum || current.counts.alternate_molecules >= *skip_minimum) return {};
             if (current.counts.depth() == 0) {
-                return QString("Skipped: no reads cover this position in the current BAM (fewer than %1 ALT molecules; see Settings)")
-                    .arg(*skip_minimum);
+                return QString("Skipped: no reads cover this position in %1, the current BAM of this run (fewer than %2 ALT "
+                               "molecules; see Settings)").arg(current_label, QString::number(*skip_minimum));
             }
             // Reads first, as everywhere else; molecules only beside ALT reads.
             const auto& counts = current.counts;
@@ -2075,8 +2130,8 @@ void MainWindow::start_run(const RunKind kind) {
                 have += QString(" and %1 ALT molecule%2").arg(counts.alternate_molecules)
                     .arg(counts.alternate_molecules == 1 ? "" : "s");
             }
-            return QString("Skipped: the current BAM has %1; historical BAMs are looked up at %2 or more ALT molecules "
-                           "(see Settings)").arg(have).arg(*skip_minimum);
+            return QString("Skipped: %1, the current BAM of this run, has %2; historical BAMs are looked up at %3 or more "
+                           "ALT molecules (see Settings)").arg(current_label, have, QString::number(*skip_minimum));
         };
 
         std::vector<EvidenceJob> evidence_jobs;
@@ -2125,9 +2180,13 @@ void MainWindow::start_run(const RunKind kind) {
             }
         }
         for (const auto& query : panel_variants) {
-            // Disease-panel hotspots are always looked up in every BAM.
             const auto key = evidence_cache_key(query, filter_values);
             for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
+                if (!panel_build_errors[source_index].isEmpty()) {
+                    post({source_index, VisualizationPanel::variant_key(query), std::nullopt, {}, true,
+                          panel_build_errors[source_index]});
+                    continue;
+                }
                 if (cached_evidence(source_index, key) != nullptr) continue;
                 if (const auto found = job_by_key[source_index].find(key); found != job_by_key[source_index].end()) {
                     auto& job = evidence_jobs[found->second];
@@ -2288,6 +2347,7 @@ void MainWindow::start_run(const RunKind kind) {
         pool.waitForDone();
 
         combined.stopped = stopped();
+        const auto labels = resource_labels(bams);
         const auto stopped_jobs = static_cast<std::size_t>(std::count_if(evidence_jobs.begin(), evidence_jobs.end(),
             [](const EvidenceJob& job) { return job.stopped; }));
         const auto stopped_phase = static_cast<std::size_t>(std::count_if(phase_slots.begin(), phase_slots.end(),
@@ -2303,7 +2363,7 @@ void MainWindow::start_run(const RunKind kind) {
         for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
             const auto& bam = bams[static_cast<qsizetype>(source_index)];
             const auto& bam_key = bam_keys[source_index];
-            const auto bam_label = "[" + resource_label(bam).toStdString() + "] ";
+            const auto bam_label = "[" + labels.value(bam).toStdString() + "] ";
             // Returns the evidence for a variant in this BAM, reporting a job's
             // errors the first time its result is used.
             const auto evidence_for = [&](const VariantQuery& query, const bool from_panel) -> std::optional<VariantEvidence> {
@@ -2350,12 +2410,20 @@ void MainWindow::start_run(const RunKind kind) {
                 combined.result_bams.append(bam);
                 combined.result_variant_origins.push_back(item.origin);
             }
-            for (const auto& query : panel_variants) {
-                auto evidence = evidence_for(query, true);
-                if (!evidence) continue;
-                evidence->query = query;
-                combined.disease_panel_results.push_back(std::move(*evidence));
-                combined.disease_panel_result_bams.append(bam);
+            const auto& build_error = panel_build_errors[source_index];
+            if (build_error.isEmpty()) {
+                for (const auto& query : panel_variants) {
+                    auto evidence = evidence_for(query, true);
+                    if (!evidence) continue;
+                    evidence->query = query;
+                    combined.disease_panel_results.push_back(std::move(*evidence));
+                    combined.disease_panel_result_bams.append(bam);
+                }
+            } else {
+                combined.batch.errors.push_back(bam_label + "[Disease panel] " + build_error.toStdString());
+                for (const auto& query : panel_variants) {
+                    combined.failures.insert(VisualizationPanel::variant_key(query) + '\t' + bam, build_error);
+                }
             }
             for (std::size_t pair = 0; pair < phasing_pairs.size(); ++pair) {
                 auto& slot = phase_slots[source_index * phasing_pairs.size() + pair];
@@ -2613,18 +2681,18 @@ void MainWindow::refresh_external_resource_rows() {
 }
 
 void MainWindow::select_external_variant(const VariantQuery& query) {
-    for (std::size_t index = 0; index < external_variants_.size(); ++index) {
-        if (!same_genomic_allele(external_variants_[index], query)) continue;
-        external_variant_selector_->setCurrentIndex(static_cast<int>(index));
-        tabs_->setCurrentIndex(external_tab_index_);
-        return;
+    const auto find = [&] {
+        return std::find_if(external_variants_.begin(), external_variants_.end(),
+                            [&](const VariantQuery& entry) { return same_genomic_allele(entry, query); });
+    };
+    if (find() == external_variants_.end()) render_external_resources();
+    if (find() == external_variants_.end()) {
+        // A hotspot, or a variant since edited out of the workspace or marked NOCALL.
+        external_variants_.push_back(query);
+        external_variant_selector_->addItem(display_query(query) + "  ·  Not in the VAF workspace");
+        external_variant_selector_->setEnabled(true);
     }
-    render_external_resources();
-    for (std::size_t index = 0; index < external_variants_.size(); ++index) {
-        if (!same_genomic_allele(external_variants_[index], query)) continue;
-        external_variant_selector_->setCurrentIndex(static_cast<int>(index));
-        break;
-    }
+    external_variant_selector_->setCurrentIndex(static_cast<int>(find() - external_variants_.begin()));
     tabs_->setCurrentIndex(external_tab_index_);
 }
 
@@ -2652,7 +2720,12 @@ void MainWindow::refresh_phasing_variants() {
     for (const auto& item : input.variants) keys << VisualizationPanel::variant_key(item.query);
     QStringList existing;
     for (const auto& choice : phasing_choices_) existing << choice.key;
-    if (keys == existing && !phasing_choices_.empty()) {
+    // Normalized keys preserve selection, but the display and submitted
+    // coordinates must still follow edits to padding or annotations.
+    if (keys == existing && !phasing_choices_.empty()
+        && std::equal(input.variants.begin(), input.variants.end(), phasing_choices_.begin(), [](const auto& item, const auto& choice) {
+            return item.query.source_text == choice.query.source_text && item.origin == choice.origin;
+        })) {
         update_phasing_selection();
         return;
     }
@@ -2749,7 +2822,7 @@ void MainWindow::render_phasing() {
     QStringList headers{"Variant pair"};
     for (const auto& bam : bams) {
         const bool current = !current_bam_path_.isEmpty() && bam == current_bam_path_;
-        headers << (current ? "Current · " : "Historical · ") + compact_resource_label(bam, phasing_matrix_->font());
+        headers << (current ? "Current · " : "Historical · ") + compact_label(bam_label(bam), phasing_matrix_->font());
     }
     phasing_matrix_->setColumnCount(static_cast<int>(headers.size()));
     phasing_matrix_->setHorizontalHeaderLabels(headers);
@@ -2809,8 +2882,8 @@ void MainWindow::render_phasing() {
         const bool left_current = !current_bam_path_.isEmpty() && left_path == current_bam_path_;
         const bool right_current = !current_bam_path_.isEmpty() && right_path == current_bam_path_;
         if (left_current != right_current) return left_current;
-        const auto left_bam = resource_label(left_path).toCaseFolded();
-        const auto right_bam = resource_label(right_path).toCaseFolded();
+        const auto left_bam = bam_label(left_path).toCaseFolded();
+        const auto right_bam = bam_label(right_path).toCaseFolded();
         if (left_bam != right_bam) return left_bam < right_bam;
         const auto& left_phase = phase_results_[left];
         const auto& right_phase = phase_results_[right];
@@ -2829,7 +2902,7 @@ void MainWindow::render_phasing() {
             ? QString("N/A") : QString::number(phase.genomic_distance) + " bp";
         const auto pair = display_query(phase.first) + "  ↔  " + display_query(phase.second);
         const QList<QString> values{current_bam ? "Current" : "Historical",
-            compact_resource_label(bam_path, phasing_results_->font()), QString::fromStdString(phase.gene), pair,
+            compact_label(bam_label(bam_path), phasing_results_->font()), QString::fromStdString(phase.gene), pair,
             distance, display_phase_name(phase.classification), QString::number(phase.counts.informative_molecules()),
             QString::number(phase.counts.alternate_alternate), QString::number(phase.counts.alternate_reference),
             QString::number(phase.counts.reference_alternate), QString::number(phase.counts.reference_reference)};
@@ -2864,8 +2937,8 @@ void MainWindow::render_phasing() {
         const bool left_current = !current_bam_path_.isEmpty() && left_path == current_bam_path_;
         const bool right_current = !current_bam_path_.isEmpty() && right_path == current_bam_path_;
         if (left_current != right_current) return left_current;
-        const auto left_bam = resource_label(left_path).toCaseFolded();
-        const auto right_bam = resource_label(right_path).toCaseFolded();
+        const auto left_bam = bam_label(left_path).toCaseFolded();
+        const auto right_bam = bam_label(right_path).toCaseFolded();
         if (left_bam != right_bam) return left_bam < right_bam;
         const auto& left_phase = dev_local_phase_results_[left];
         const auto& right_phase = dev_local_phase_results_[right];
@@ -2887,7 +2960,7 @@ void MainWindow::render_phasing() {
         dev_local_phasing_results_->insertRow(row);
         const auto pair = display_query(phase.first) + "  ↔  " + display_query(phase.second);
         const QList<QString> values{current_bam ? "Current" : "Historical",
-            compact_resource_label(bam_path, dev_local_phasing_results_->font()),
+            compact_label(bam_label(bam_path), dev_local_phasing_results_->font()),
             phase.gene.empty() ? "Unannotated" : QString::fromStdString(phase.gene), pair,
             display_dev_local_phase_name(phase.classification), QString::number(phase.discovered_snps),
             QString::number(phase.common_snps), QString::number(phase.supporting_chains),
@@ -3060,7 +3133,7 @@ QStringList MainWindow::display_bam_order(QStringList bams) const {
         const bool left_current = !current_bam_path_.isEmpty() && left == current_bam_path_;
         const bool right_current = !current_bam_path_.isEmpty() && right == current_bam_path_;
         if (left_current != right_current) return left_current;
-        return resource_label(left).toCaseFolded() < resource_label(right).toCaseFolded();
+        return bam_label(left).toCaseFolded() < bam_label(right).toCaseFolded();
     });
     return bams;
 }
@@ -3105,7 +3178,7 @@ VariantCardData MainWindow::variant_card_data(const VariantQuery& query, const V
     card.open_external = [this, query] { select_external_variant(query); };
     for (const auto& bam_path : bams) {
         VariantCardSample sample;
-        sample.bam_name = resource_label(bam_path);
+        sample.bam_name = bam_label(bam_path);
         sample.bam_tooltip = sanitized_resource_uri(bam_path);
         sample.current = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
         sample.open_igv = [this, query, bam_path, set_hint] { show_in_viewer(query, bam_path, set_hint); };
@@ -3137,6 +3210,7 @@ void MainWindow::fill_card_sample(VariantCardSample& sample, const VariantEviden
         .arg(evidence.low_base_quality_alignments)
         .arg(last_filters_.minimum_base_quality)
         .arg(count.depth());
+    if (!evidence.molecule_tag_used.empty()) sample.diagnostic += "\n" + QString::fromStdString(evidence.molecule_tag_used);
 }
 
 void MainWindow::render_variant_cards(QVBoxLayout* layout) {
@@ -3242,7 +3316,7 @@ void MainWindow::render_results() {
             sample_layout->setContentsMargins(12, 10, 12, 12);
             sample_layout->setSpacing(8);
             auto* sample_header = new QHBoxLayout();
-            auto* sample_name = new QLabel(resource_label(bam_path), sample_card);
+            auto* sample_name = new QLabel(bam_label(bam_path), sample_card);
             sample_name->setObjectName("SampleName");
             sample_name->setToolTip(sanitized_resource_uri(bam_path));
             sample_header->addWidget(sample_name);
@@ -3281,11 +3355,13 @@ void MainWindow::render_results() {
         active_table->insertRow(row);
         const auto& count = evidence->counts;
         const QList<QString> values{variant_origin_label(origin), display_query(evidence->query),
-            evidence_present(*evidence) ? "Present" : "Not detected",
-            QString::number(count.alternate_reads), QString::number(count.reference_reads), percent(count.allele_fraction()),
+            evidence_present(*evidence) ? "Present"
+                : count.informative_read_depth() > 0 ? "Not detected" : "No informative evidence",
+            QString::number(count.alternate_reads), QString::number(count.reference_reads),
+            count.informative_read_depth() > 0 ? percent(count.allele_fraction()) : "N/A",
             evidence->molecule_counts_available ? QString::number(count.alternate_molecules) : "N/A",
             evidence->molecule_counts_available ? QString::number(count.reference_molecules) : "N/A",
-            evidence->molecule_counts_available ? percent(count.molecule_allele_fraction()) : "N/A",
+            evidence->molecule_counts_available && count.molecule_depth() > 0 ? percent(count.molecule_allele_fraction()) : "N/A",
             QString::number(count.other_reads),
             evidence->molecule_counts_available ? QString::number(count.other_molecules) : "N/A",
             QString("%1 / %2").arg(count.alternate_forward_reads).arg(count.alternate_reverse_reads)};
@@ -3362,8 +3438,8 @@ std::vector<std::size_t> MainWindow::result_display_order() const {
         const bool left_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(left)] == current_bam_path_;
         const bool right_current = !current_bam_path_.isEmpty() && result_bam_paths_[static_cast<qsizetype>(right)] == current_bam_path_;
         if (left_current != right_current) return left_current;
-        const auto left_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(left)]).toCaseFolded();
-        const auto right_bam = resource_label(result_bam_paths_[static_cast<qsizetype>(right)]).toCaseFolded();
+        const auto left_bam = bam_label(result_bam_paths_[static_cast<qsizetype>(left)]).toCaseFolded();
+        const auto right_bam = bam_label(result_bam_paths_[static_cast<qsizetype>(right)]).toCaseFolded();
         if (left_bam != right_bam) return left_bam < right_bam;
         const auto* left_evidence = std::get_if<VariantEvidence>(&last_batch_.results[left]);
         const auto* right_evidence = std::get_if<VariantEvidence>(&last_batch_.results[right]);
@@ -3388,7 +3464,7 @@ void MainWindow::update_comparison_narrative() {
         }
         const auto& bam_path = result_bam_paths_[static_cast<qsizetype>(source_row)];
         const bool current_bam = !current_bam_path_.isEmpty() && bam_path == current_bam_path_;
-        narrative_evidence.push_back({resource_label(bam_path).toStdString(), current_bam,
+        narrative_evidence.push_back({bam_label(bam_path).toStdString(), current_bam,
                                       result_variant_origins_[source_row], *evidence});
         const auto key = VisualizationPanel::variant_key(evidence->query);
         evaluated.insert(key + '\t' + bam_path);
@@ -3400,13 +3476,15 @@ void MainWindow::update_comparison_narrative() {
     for (const auto& item : result_variants_) {
         if (is_no_call(item.query)) continue;
         const auto key = VisualizationPanel::variant_key(item.query);
-        for (const auto& bam_path : result_run_bams_) {
+        // IGV may have added historical samples since the last calculation.
+        // Include them as unevaluated until their results are available.
+        for (const auto& bam_path : loaded_bam_paths_) {
             const auto pair = key + '\t' + bam_path;
             if (evaluated.contains(pair)) continue;
             if (result_skips_.value(pair).startsWith("Skipped:") && !looked_up_historically.contains(key)) continue;
             VariantEvidence missing;
             missing.query = item.query;
-            narrative_evidence.push_back({resource_label(bam_path).toStdString(),
+            narrative_evidence.push_back({bam_label(bam_path).toStdString(),
                                           !current_bam_path_.isEmpty() && bam_path == current_bam_path_,
                                           item.origin, std::move(missing), false});
         }
@@ -3479,7 +3557,14 @@ void MainWindow::update_viewer_state() {
     for (const auto& path : order) {
         const auto loaded = loaded_bam_paths_.indexOf(path);
         const auto index = loaded >= 0 && loaded < loaded_index_paths_.size() ? loaded_index_paths_[loaded] : QString{};
-        bams.append(ViewerBam{path, index, resource_label(path), path == current_bam_path_});
+        QString panel_error;
+        if (loaded >= 0 && static_cast<std::size_t>(loaded) < loaded_engines_.size()) {
+            const auto& engine = loaded_engines_[static_cast<std::size_t>(loaded)];
+            if (const auto error = disease_panel_build_error(engine->sequences())) {
+                panel_error = QString::fromStdString(*error);
+            }
+        }
+        bams.append(ViewerBam{path, index, bam_label(path), path == current_bam_path_, panel_error});
     }
 
     using EvidenceSource = std::vector<std::pair<QString, const VariantEvidence*>>;
@@ -3551,7 +3636,7 @@ void MainWindow::show_in_viewer(const VariantQuery& query, const QString& bam_pa
     tabs_->setCurrentIndex(visualization_tab_index_);
     visualization_->activate();
     visualization_->show_variant(query, set_hint, bam_path);
-    status_->setText("Showing " + display_query(query) + " from " + resource_label(bam_path) + " in the Visualization tab.");
+    status_->setText("Showing " + display_query(query) + " from " + bam_label(bam_path) + " in the Visualization tab.");
 }
 
 }  // namespace bamseek

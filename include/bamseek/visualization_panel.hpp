@@ -11,6 +11,7 @@
 #include <QWidget>
 
 #include <memory>
+#include <cstdint>
 #include <vector>
 
 class QComboBox;
@@ -29,6 +30,7 @@ struct ViewerBam {
     QString index_path;
     QString name;
     bool current = false;
+    QString panel_error;
 };
 
 struct ViewerEvidence {
@@ -82,6 +84,7 @@ public:
     [[nodiscard]] static QString variant_key(const VariantQuery& query);
 
 private:
+    friend struct GuiRegressionTests;
     struct LoadedRange {
         QString contig;
         std::int64_t start{};
@@ -99,6 +102,8 @@ private:
 
     void build_ui();
     void install_shortcuts();
+    // Whether a loaded range holds everything the current locus shows.
+    [[nodiscard]] bool covers_locus(const LoadedRange& range, const QString& filters, const QString& source) const;
     void request_data();
     void load_reference(const QString& contig, std::int64_t start, std::int64_t end);
     void load_genes();
@@ -109,6 +114,7 @@ private:
     void update_locus_text();
     void update_histogram();
     void update_evidence_strip();
+    void change_set(const QString& id);
     void rebuild_set_selector();
     void rebuild_variant_list();
     void select_variant(const QString& key, bool navigate_to);
@@ -136,7 +142,9 @@ private:
 
     std::vector<LoadedRange> loaded_;
     std::vector<LoadedRange> pending_;
-    std::vector<int> serials_;
+    // Never reuse a request ID after BAMs are removed or reordered.
+    std::uint64_t next_request_id_ = 0;
+    std::vector<std::uint64_t> serials_;
     std::vector<std::shared_ptr<const AlignmentView>> views_;
     LoadedRange reference_loaded_;
     LoadedRange reference_pending_;

@@ -17,6 +17,16 @@ a repeat than the query does, and (except shift_hom and shift_nomd) 20 REF reads
                so that only the MD tag gives the deleted reference base
   shift_nomd - the same without MD tags: the reads cannot be resolved
   not_shift  - the "ALT" reads delete 6 different bases just left of the site
+Six more contigs hold 20 "alt" reads and (except hom_repeat) 20 REF reads that
+need the bases around the site to be told apart:
+  delins      - EGFR p.L747_A750delinsP; the CIGAR deletes the base before REF
+  long_dup    - a 36 bp tandem duplication, inserted at its first base
+  long_repeat - one CAG deleted from a repeat of 15
+  neighbor    - EGFR p.S768_D770dup, one base away from p.A767_V769dup
+  other_gap   - an unrelated 5 bp deletion just left of an ATA repeat
+  hom_repeat  - as long_repeat in every read, one of them misaligned by a base
+The chr9 records cover an insertion boundary and a shifted panel deletion.
+The final synthetic cases exercise nearby unrelated gaps and a missing ALT fit.
 Usage: python3 tests/generate_indel_sam.py tests/data/indel_clips.sam"""
 import random, sys
 
@@ -109,6 +119,99 @@ def shifted_reads():
                              f"{sequence}\t{'I' * len(sequence)}")
     return header, reads
 
+def context_reads():
+    """Header lines and reads for calls that depend on the bases around the site."""
+    rng = random.Random(16)
+    header, reads = [], []
+    random_bases = lambda count: "".join(rng.choice("ACGT") for _ in range(count))
+    unit = random_bases(36)
+    # contig, bases from position P, event offset and size (negative for a deletion), inserted
+    # bases, bases the read has in place of the reference right after the event, REF reads.
+    # The bases before P are random but for those given first.
+    cases = [
+        ("delins", "ATCAAGGAA", "TTAAGAGAAGCAACATCTCC", -1, -9, "", "AC", True),
+        ("long_dup", "", unit, 0, 36, unit, "", True),
+        ("long_repeat", "", "CAG" * 15 + "TTC", 0, -3, "", "", True),
+        ("neighbor", "GTGATG", "GCCAGCGTGGACAACCCCCACGTG", 3, 9, "AGCGTGGAC", "", True),
+        ("other_gap", "TGCCAGGACGCAAACTCGCCG", "ATA" * 11 + "TCCC", -18, -5, "", "", True),
+        ("hom_repeat", "TTT", "CAG" * 15 + "TTC", 0, -3, "", "", False),
+    ]
+    for name, before, site, event, size, inserted, replaced, with_reference in cases:
+        ref = random_bases(P - len(before)) + before + site
+        ref += random_bases(CONTIG_LEN - len(ref))
+        header.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
+        for i in range(20):
+            left, at = 30 + i, P + event
+            right = 150 - left - len(inserted)
+            if name == "hom_repeat" and i == 0:
+                at -= 2  # The gap two bases early, so that wrong bases align in the repeat.
+            start, after = P + event - left, at + max(0, -size)
+            sequence = ref[start:P + event] + inserted + replaced + ref[P + event + max(0, -size) + len(replaced):][:right - len(replaced)]
+            aligned = at - start
+            right = len(sequence) - aligned - len(inserted)
+            # The MD tag: matches, mismatched reference bases and deleted ones.
+            pairs = list(zip(sequence[:aligned], ref[start:at]))
+            tail = list(zip(sequence[aligned + len(inserted):], ref[after:after + right]))
+            md, run = "", 0
+            for part, deleted in ((pairs, ref[at:after]), (tail, "")):
+                for base, expected in part:
+                    if base == expected:
+                        run += 1
+                    else:
+                        md, run = md + f"{run}{expected}", 0
+                if deleted:
+                    md, run = md + f"{run}^{deleted}", 0
+            reads.append(f"{name}_alt_{i}\t{16 if i % 2 else 0}\t{name}\t{start + 1}\t60\t{aligned}M{abs(size)}"
+                         f"{'I' if size > 0 else 'D'}{right}M\t*\t0\t0\t{sequence}\t{'I' * len(sequence)}\tMD:Z:{md}{run}")
+            if with_reference:
+                sequence = ref[start:start + 150]
+                reads.append(f"{name}_ref_{i}\t{16 if i % 2 else 0}\t{name}\t{start + 1}\t60\t150M\t*\t0\t0\t"
+                             f"{sequence}\t{'I' * len(sequence)}\tMD:Z:150")
+    return header, reads
+
+def aligned_reads():
+    """Header lines and reads whose CIGAR does not spell out the queried allele, aligned as BWA-MEM would."""
+    rng = random.Random(17)
+    header, reads = [], []
+    random_bases = lambda count: "".join(rng.choice("ACGT") for _ in range(count))
+
+    def add(name, label, start, cigar, sequence):
+        index = len(reads)
+        reads.append(f"{name}_{label}_{index}\t{16 if index % 2 else 0}\t{name}\t{start + 1}\t60\t{cigar}\t*\t0\t0\t"
+                     f"{sequence}\t{'I' * len(sequence)}")
+
+    # Substitutions of several bases, written as a deletion and an insertion. In
+    # the second, the ALT copy also has a SNP (C>T) between the variant and the insertion.
+    for name, before, site, alt, after, alt_after, first, middle, last in (
+        ("block_sub", "GGGGTGAG", "AGAGTT", "TAGTAA", "CTGGACTT", "CTGGACTT", "1D", 4, "1I"),
+        ("block_sub_snp", "CAAACGAT", "AAGGTCCG", "CTTCATAC", "TTCCAGCT", "TTTCAGCT", "7D", 4, "7I"),
+    ):
+        left, right = random_bases(P - len(before)) + before, random_bases(800)
+        ref, haplotype = left + site + after + right, left + alt + alt_after + right
+        header.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
+        for i in range(20):
+            start, inserted = P - 40 - i, int(last[:-1])
+            add(name, "ref", start, "150M", ref[start:start + 150])
+            add(name, "alt", start, f"{40 + i}M{first}{middle}M{last}{110 - i - middle - inserted}M",
+                haplotype[start:start + 150])
+
+    # A duplication that two reads spell out, and a third with a wrong first base. The
+    # other reads start after that base, inside the first copy, so they are clipped there.
+    unit = "AGACAATGTAGATTCAAGGAACTCCCCAAACGTTC"
+    ref = random_bases(P) + "G" + unit + "T" + random_bases(800)
+    header.append(f"@SQ\tSN:dup_error\tLN:{len(ref)}")
+    for i in range(20):
+        start = P - 60 - i
+        add("dup_error", "ref", start, "150M", ref[start:start + 150])
+        if i < 3:
+            inserted = ("T" if i == 2 else "A") + unit[1:]
+            sequence = ref[start:P + 1] + inserted + ref[P + 1:]
+            add("dup_error", "alt", start, f"{61 + i}M{len(unit)}I{89 - i - len(unit)}M", sequence[:150])
+        else:
+            clip = 12 + i
+            add("dup_error", "alt", P + 1, f"{clip}S{150 - clip}M", unit[-clip:] + ref[P + 1:P + 151 - clip])
+    return header, reads
+
 def main():
     out = ["@HD\tVN:1.6\tSO:unsorted"]
     scenarios = [scenario("dup", 11, True), scenario("novel", 12, False),
@@ -116,7 +219,26 @@ def main():
     for name, ref, *_ in scenarios:
         out.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
     shifted_header, shifted = shifted_reads()
-    out += shifted_header
+    context_header, context = context_reads()
+    aligned_header, aligned = aligned_reads()
+    out += shifted_header + context_header + aligned_header
+    out.extend(f"@SQ\tSN:{name}\tLN:1000" for name in ("delins_nearby", "delins_shifted_nearby", "long_ref_only"))
+    out.append("@SQ\tSN:chr9\tLN:141213431")
+    # A>AT at 100 requires the right flank for REF. For the shifted NOTCH1
+    # deletion, only the MD tag supplies the deleted AG after filtering.
+    out.extend([
+        "anchor_end\t0\tchr9\t97\t60\t4M\t*\t0\t0\tAAAA\tIIII",
+        "anchor_clip\t0\tchr9\t97\t60\t4M1S\t*\t0\t0\tAAAAT\tIIIII",
+        "anchor_ref\t0\tchr9\t97\t60\t5M\t*\t0\t0\tAAAAA\tIIIII",
+        "anchor_alt\t0\tchr9\t97\t60\t4M1I1M\t*\t0\t0\tAAAATA\tIIIIII",
+        "anchor_low\t0\tchr9\t97\t60\t5M\t*\t0\t0\tAAAAA\tIIII!",
+        "shifted_notch\t0\tchr9\t139390648\t60\t3M2D3M\t*\t0\t0\tCAGTTT\tIIIIII\tMD:Z:3^AG3",
+        "duplicate\t1024\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\tII",
+        "secondary\t256\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\tII",
+        "supplementary\t2048\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\tII",
+        "low_mapq\t0\tchr9\t139390651\t5\t2M\t*\t0\t0\tCC\tII",
+        "low_baseq\t0\tchr9\t139390651\t60\t2M\t*\t0\t0\tCC\t00",
+    ])
     for name, ref, ins, alt, rng, shift in scenarios:
         truth = {"alt": 0, "ref": 0}
         for i in range(N):
@@ -137,7 +259,20 @@ def main():
             out.append(f"{name}_{'alt' if is_alt else 'ref'}_{i}\t{flag}\t{name}\t{ref_start + 1}\t60\t{cigar}\t*\t0\t0\t{read}\t{'I' * len(read)}")
         change = f"{ref[P]}>{ref[P]}{ins}" if shift > 0 else f"{ref[P]}{ins}>{ref[P]}"
         print(f"{name}: anchor {name}:{P + 1} {change}  reads alt={truth['alt']} ref={truth['ref']}")
-    out += shifted
+    out += shifted + context + aligned
+    # Exact and shifted A>CC alleles remain identifiable despite an unrelated nearby gap.
+    for contig, cigar, ref, alt in (
+        ("delins_nearby", "10M1I6M1I14M", "GTAATGGTTAACATACCAATGGCCTTGTAC", "GTAATGGTTCCACATACGCAATGGCCTTGTAC"),
+        ("delins_shifted_nearby", "7M1D6M1I16M", "TATACTACGACCCCCTCTGGGGCAGTTGCG", "TATACTAGCCCCCCCTCTGGGGCAGTTGCG"),
+    ):
+        out.append(f"{contig}_ref\t0\t{contig}\t91\t60\t30M\t*\t0\t0\t{ref}\t{'I' * len(ref)}")
+        out.append(f"{contig}_alt\t0\t{contig}\t91\t60\t{cigar}\t*\t0\t0\t{alt}\t{'I' * len(alt)}")
+        if contig == "delins_nearby":
+            # The isolated nearby insertion cannot prove REF or ALT for A>CC.
+            other = ref[:16] + "G" + ref[16:]
+            out.append(f"delins_nearby_other\t0\t{contig}\t91\t60\t16M1I14M\t*\t0\t0\t{other}\t{'I' * len(other)}")
+    # One read spells out the entire REF allele, with no known bases left to fit ALT.
+    out.append(f"long_ref_only\t0\tlong_ref_only\t100\t60\t101M\t*\t0\t0\tA{'C' * 100}\t{'I' * 101}")
     open(sys.argv[1], "w").write("\n".join(out) + "\n")
 
 main()

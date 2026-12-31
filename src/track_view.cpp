@@ -53,6 +53,15 @@ const QColor coverage_color(175, 175, 175);
 const QColor insertion_color(138, 94, 161);
 const QColor gene_color(0, 0, 178);
 
+bool same_contig(const std::string& loaded, const QString& requested) {
+    const auto key = [](QString name) {
+        name = name.toUpper();
+        if (name.startsWith("CHR")) name.remove(0, 3);
+        return name == "M" ? QString("MT") : name;
+    };
+    return key(QString::fromStdString(loaded)) == key(requested);
+}
+
 QColor base_color(const char base) {
     switch (std::toupper(static_cast<unsigned char>(base))) {
         case 'A': return {0, 150, 0};
@@ -213,14 +222,22 @@ std::optional<std::string> insertion_after(const igv::Alignment& alignment, cons
     return std::nullopt;
 }
 
-int count_for(const BaseCountWindow& window, const std::size_t index, const char base) {
+// Keep SAM '=' separate from N while reference data is in flight. The
+// counts can be rendered against a new reference without reloading the BAM.
+int count_for(const BaseCountWindow& window, const std::size_t index, const char base, const char reference) {
+    const int matches = base == reference ? window.reference_matches[index] : 0;
     switch (base) {
-        case 'A': return window.a[index];
-        case 'C': return window.c[index];
-        case 'G': return window.g[index];
-        case 'T': return window.t[index];
+        case 'A': return window.a[index] + matches;
+        case 'C': return window.c[index] + matches;
+        case 'G': return window.g[index] + matches;
+        case 'T': return window.t[index] + matches;
+        case '=': return reference == 0 || reference == 'N' ? window.reference_matches[index] : 0;
         default: return window.n[index];
     }
+}
+
+int base_depth(const BaseCountWindow& counts, const std::size_t i) {
+    return counts.a[i] + counts.c[i] + counts.g[i] + counts.t[i] + counts.n[i] + counts.reference_matches[i];
 }
 
 double nice_tick(const double raw) {
@@ -261,7 +278,9 @@ void TrackView::set_bams(const QStringList& names, const QList<bool>& current) {
 
 void TrackView::set_bam_view(const int bam, std::shared_ptr<const AlignmentView> view) {
     if (bam < 0 || bam >= static_cast<int>(bams_.size())) return;
+    if (view && !same_contig(view->contig, locus_.contig)) view.reset();
     auto& track = bams_[static_cast<std::size_t>(bam)];
+    if (view && track.view == view) return;
     track.view = std::move(view);
     track.message.clear();
     pack(track);
@@ -314,7 +333,14 @@ void TrackView::set_locus(const Locus& locus) {
     locus_ = locus;
     if (contig_changed) {
         contig_length_.reset();
-        reference_.clear();
+        // Keep the reference bases: reference_base() ignores them on another
+        // contig, and the panel does not load them again if the user returns.
+        for (auto& bam : bams_) {
+            bam.view.reset();
+            bam.rows.clear();
+            bam.message.clear();
+            bam.scroll = 0;
+        }
     }
     clamp_locus();
     update();
@@ -512,7 +538,7 @@ void TrackView::apply_sort(Bam& bam) {
             key = {1, 0, "-", 0};
             ++frequency[key.allele];
         } else if (at.kind == BaseAt::base) {
-            if (at.value == reference) key = {3, 0, {}, at.quality};
+            if (at.value == '=' || at.value == reference) key = {3, 0, {}, at.quality};
             else if (at.value == 'N') key = {2, 0, "N", at.quality};
             else {
                 key = {1, 0, std::string(1, at.value), at.quality};
@@ -746,14 +772,14 @@ void TrackView::paint_sequence(QPainter& painter, const ViewFrame& frame, const 
 void TrackView::paint_coverage(QPainter& painter, const ViewFrame& frame, const Bam& bam, const Band band) const {
     painter.setPen(muted_text);
     painter.drawText(QRect(6, band.top, name_width - 10, band.height), Qt::AlignLeft | Qt::AlignVCenter, "Coverage");
-    if (!alignments_visible() || !bam.view || bam.view->contig.empty()) return;
+    if (!alignments_visible() || !bam.view || !same_contig(bam.view->contig, locus_.contig)) return;
     const auto& counts = bam.view->coverage;
     const auto first = std::max<std::int64_t>(counts.start, static_cast<std::int64_t>(std::floor(frame.locus.start)));
     const auto last = std::min<std::int64_t>(counts.end, static_cast<std::int64_t>(std::ceil(frame.locus.end)));
     if (first >= last) return;
     int maximum = 1;
     const auto total_at = [&counts](const std::size_t index) {
-        return counts.a[index] + counts.c[index] + counts.g[index] + counts.t[index] + counts.n[index];
+        return base_depth(counts, index);
     };
     for (auto position = first; position < last; ++position) {
         maximum = std::max(maximum, total_at(static_cast<std::size_t>(position - counts.start)));
@@ -777,7 +803,7 @@ void TrackView::paint_coverage(QPainter& painter, const ViewFrame& frame, const 
             bool mixed = false;
             if (reference != 0) {
                 for (const char base : {'A', 'C', 'G', 'T', 'N'}) {
-                    if (base != reference && count_for(counts, index, base) > allele_fraction_threshold * total) mixed = true;
+                    if (base != reference && count_for(counts, index, base, reference) > allele_fraction_threshold * total) mixed = true;
                 }
             }
             if (!mixed) {
@@ -786,7 +812,7 @@ void TrackView::paint_coverage(QPainter& painter, const ViewFrame& frame, const 
             }
             double y = bottom;
             for (const char base : {'A', 'C', 'G', 'T', 'N'}) {
-                const int n = count_for(counts, index, base);
+                const int n = count_for(counts, index, base, reference);
                 if (n == 0) continue;
                 painter.fillRect(QRectF(x0, y - n * scale, w, n * scale), base_color(base));
                 y -= n * scale;
@@ -813,8 +839,8 @@ void TrackView::paint_reads(QPainter& painter, const ViewFrame& frame, const Bam
     QString status;
     if (!bam.message.isEmpty()) status = bam.message;
     else if (!alignments_visible()) status = QString("Zoom in to %1 kb or less to see reads.").arg(visibility_window_bases / 1000.0);
-    else if (!bam.view) status = "Loading reads…";
-    if (bam.view && alignments_visible()) {
+    else if (!bam.view || !same_contig(bam.view->contig, locus_.contig)) status = "Loading reads…";
+    if (bam.view && same_contig(bam.view->contig, locus_.contig) && alignments_visible()) {
         const QString summary = QString("%1 reads%2").arg(thousands(static_cast<std::int64_t>(bam.view->total_alignments)))
             .arg(bam.view->truncated ? QString(" · showing first %1").arg(thousands(static_cast<std::int64_t>(bam.view->alignments.size()))) : QString());
         painter.drawText(QRect(6, band.top + 2, name_width - 10, 30), Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, summary);
@@ -952,7 +978,7 @@ void TrackView::paint_reads(QPainter& painter, const ViewFrame& frame, const Bam
                             if (offset >= alignment.sequence.size()) break;
                             const char base = static_cast<char>(std::toupper(static_cast<unsigned char>(alignment.sequence[offset])));
                             const char reference = reference_base(position);
-                            if (reference == 0 || base == reference) continue;
+                            if (reference == 0 || base == '=' || base == reference) continue;
                             const int quality = offset < alignment.qualities.size()
                                 ? static_cast<int>(static_cast<unsigned char>(alignment.qualities[offset])) - 33 : 30;
                             paint_base(position, base, quality, y);
@@ -1148,17 +1174,21 @@ QString TrackView::popup_text(const QPoint& point) const {
     for (std::size_t i = 0; i < bams_.size(); ++i) {
         const auto& bam = bams_[i];
         const auto& g = geometry[i];
-        if (!bam.view || !alignments_visible()) continue;
+        if (!bam.view || !same_contig(bam.view->contig, locus_.contig) || !alignments_visible()) continue;
         if (point.y() >= g.coverage.top && point.y() < g.coverage.top + g.coverage.height) {
             const auto& counts = bam.view->coverage;
             if (position < counts.start || position >= counts.end) return {};
             const auto index = static_cast<std::size_t>(position - counts.start);
-            const int total = counts.a[index] + counts.c[index] + counts.g[index] + counts.t[index] + counts.n[index];
+            const int total = base_depth(counts, index);
+            const auto reference = reference_base(position);
             QString text = QString("<b>%1:%2</b><br>Total count: %3").arg(locus_.contig, thousands(position + 1)).arg(total);
             for (const char base : {'A', 'C', 'G', 'T', 'N'}) {
-                const int n = count_for(counts, index, base);
+                const int n = count_for(counts, index, base, reference);
                 text += QString("<br>%1: %2 (%3%)").arg(QChar(base)).arg(n)
                             .arg(total ? QString::number(100.0 * n / total, 'f', 1) : QString("0"));
+            }
+            if (const int unresolved = count_for(counts, index, '=', reference)) {
+                text += QString("<br>Reference matches (=): %1").arg(unresolved);
             }
             text += QString("<br>DEL: %1<br>INS: %2").arg(counts.deletions[index]).arg(counts.insertions[index]);
             return text;
@@ -1232,11 +1262,13 @@ BaseHistogram::BaseHistogram(QWidget* parent) : QWidget(parent) {
 }
 
 void BaseHistogram::set_frame(const ViewFrame& frame) {
+    if (frame.locus.contig != frame_.locus.contig) view_.reset();
     frame_ = frame;
     update();
 }
 
 void BaseHistogram::set_counts(std::shared_ptr<const AlignmentView> view, const TrackView* reference) {
+    if (view && !same_contig(view->contig, frame_.locus.contig)) view.reset();
     if (!view || !view_ || view->contig != view_->contig) highlighted_.reset();
     view_ = std::move(view);
     reference_ = reference;
@@ -1326,17 +1358,17 @@ void BaseHistogram::paintEvent(QPaintEvent*) {
         const double bar = x1 - x0;
         const double gap = bar > 4 ? 1 : 0;
         if (position == center) painter.fillRect(QRectF(x0, histogram_top, bar, plot_height), QColor(0, 216, 152, 20));
-        const int values[] = {counts.n[i], counts.deletions[i], counts.t[i], counts.g[i], counts.c[i], counts.a[i]};
-        const int color_index[] = {4, 5, 3, 2, 1, 0};
-        const char bases[] = {'N', '-', 'T', 'G', 'C', 'A'};
-        const int total = counts.a[i] + counts.c[i] + counts.g[i] + counts.t[i] + counts.n[i] + counts.deletions[i];
+        const int color_index[] = {4, 5, 3, 2, 1, 0, 4};
+        const char bases[] = {'N', '-', 'T', 'G', 'C', 'A', '='};
+        const int total = base_depth(counts, i) + counts.deletions[i];
         if (total == 0) continue;
         const char reference = reference_ ? reference_->reference_base(position) : 0;
         double cumulative = 0;
-        for (int k = 0; k < 6; ++k) {
-            if (values[k] == 0) continue;
-            const double share = 100.0 * values[k] / total;
-            const bool is_reference = reference != 0 && bases[k] == reference;
+        for (int k = 0; k < 7; ++k) {
+            const int value = bases[k] == '-' ? counts.deletions[i] : count_for(counts, i, bases[k], reference);
+            if (value == 0) continue;
+            const double share = 100.0 * value / total;
+            const bool is_reference = bases[k] == '=' || bases[k] == reference;
             const QColor color = is_reference ? QColor(203, 208, 216) : histogram_colors[color_index[k]];
             const double top_y = y_for(cumulative + share);
             painter.fillRect(QRectF(x0 + gap, top_y, bar - 2 * gap, y_for(cumulative) - top_y), color);
@@ -1376,14 +1408,16 @@ QString BaseHistogram::describe(const std::int64_t position) const {
     const auto& counts = view_->filtered;
     if (position < counts.start || position >= counts.end) return {};
     const auto i = static_cast<std::size_t>(position - counts.start);
-    const int total = counts.a[i] + counts.c[i] + counts.g[i] + counts.t[i] + counts.n[i] + counts.deletions[i];
+    const int total = base_depth(counts, i) + counts.deletions[i];
     const char reference = reference_ ? reference_->reference_base(position) : 0;
-    const int reference_count = reference != 0 && reference != 'N' ? count_for(counts, i, reference) : 0;
+    const auto count = [&](char base) { return count_for(counts, i, base, reference); };
+    const int reference_count = reference != 0 && reference != 'N' ? count(reference) : count('=');
     const int non_reference = total - reference_count - counts.n[i];
     QString text = QString("%1:%2  REF=%3").arg(frame_.locus.contig, thousands(position + 1))
                        .arg(reference ? QString(QChar(reference)) : QString("?"));
-    text += QString("  A:%1 C:%2 G:%3 T:%4 del:%5 ins:%6 N:%7").arg(counts.a[i]).arg(counts.c[i]).arg(counts.g[i])
-                .arg(counts.t[i]).arg(counts.deletions[i]).arg(counts.insertions[i]).arg(counts.n[i]);
+    text += QString("  A:%1 C:%2 G:%3 T:%4 del:%5 ins:%6 N:%7").arg(count('A')).arg(count('C')).arg(count('G'))
+                .arg(count('T')).arg(counts.deletions[i]).arg(counts.insertions[i]).arg(counts.n[i]);
+    if (count('=')) text += QString("  reference matches (=):%1").arg(count('='));
     text += QString("  |  non-ref %1  depth %2").arg(total ? QString::number(100.0 * non_reference / total, 'f', 1) + "%" : QString("—"))
                 .arg(total);
     if (counts.low_quality[i] > 0) text += QString("  lowQ %1 (excluded)").arg(counts.low_quality[i]);

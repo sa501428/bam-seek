@@ -43,10 +43,23 @@ if(BAM_SEEK_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clan
     target_link_options(bam_seek_core PUBLIC -fsanitize=address,undefined)
 endif()
 
-# Test BAMs are generated in the build tree, because tests/data is not tracked in git.
+# Generate binary BAMs and indexes in the build tree from checked-in fixtures.
 if(BUILD_TESTING)
     find_program(SAMTOOLS_EXECUTABLE samtools)
     find_program(BAM_SEEK_SH_EXECUTABLE sh)
+    if(SAMTOOLS_EXECUTABLE)
+        foreach(fixture IN ITEMS qc_fail viewer_b panel_grch37 panel_grch38 alleles)
+            set(fixture_bam "${CMAKE_CURRENT_BINARY_DIR}/generated/${fixture}.bam")
+            add_custom_command(
+                OUTPUT "${fixture_bam}" "${fixture_bam}.bai"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+                COMMAND "${SAMTOOLS_EXECUTABLE}" view -b -o "${fixture_bam}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${fixture}.sam"
+                COMMAND "${SAMTOOLS_EXECUTABLE}" index "${fixture_bam}"
+                DEPENDS "tests/fixtures/${fixture}.sam"
+            )
+            add_custom_target(bam_seek_${fixture}_bam DEPENDS "${fixture_bam}" "${fixture_bam}.bai")
+        endforeach()
+    endif()
     if(SAMTOOLS_EXECUTABLE AND BAM_SEEK_SH_EXECUTABLE)
         set(BAM_SEEK_JAK2_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/jak2")
         set(bam_seek_jak2_files "")
@@ -66,8 +79,7 @@ endif()
 if(BAM_SEEK_BUILD_GUI)
     find_package(Qt6 6.5 REQUIRED COMPONENTS Concurrent Network Svg Widgets)
     qt_standard_project_setup()
-    qt_add_executable(bam-seek
-        src/main.cpp
+    set(bam_seek_gui_sources
         src/igv_command_receiver.cpp
         src/main_window.cpp
         src/track_view.cpp
@@ -79,6 +91,7 @@ if(BAM_SEEK_BUILD_GUI)
         include/bamseek/variant_cards.hpp
         include/bamseek/visualization_panel.hpp
     )
+    qt_add_executable(bam-seek src/main.cpp ${bam_seek_gui_sources})
     qt_add_resources(bam-seek bam_seek_resources
         PREFIX "/"
         FILES logo.svg
@@ -123,6 +136,21 @@ if(BAM_SEEK_BUILD_GUI)
     endif()
 
     if(BUILD_TESTING)
+        if(SAMTOOLS_EXECUTABLE)
+            add_executable(bam_seek_gui_regression_tests tests/test_gui_regressions.cpp ${bam_seek_gui_sources})
+            add_dependencies(bam_seek_gui_regression_tests bam_seek_qc_fail_bam bam_seek_viewer_b_bam
+                bam_seek_panel_grch37_bam bam_seek_panel_grch38_bam)
+            target_compile_definitions(bam_seek_gui_regression_tests PRIVATE
+                BAM_SEEK_QC_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/qc_fail.bam"
+                BAM_SEEK_VIEWER_B_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/viewer_b.bam"
+                BAM_SEEK_PANEL_GRCH37_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/panel_grch37.bam"
+                BAM_SEEK_PANEL_GRCH38_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/panel_grch38.bam")
+            target_link_libraries(bam_seek_gui_regression_tests PRIVATE
+                bamseek::core Qt6::Concurrent Qt6::Network Qt6::Svg Qt6::Widgets)
+            add_test(NAME bam_seek_gui_regression_tests COMMAND bam_seek_gui_regression_tests)
+            set_tests_properties(bam_seek_gui_regression_tests PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+        endif()
         add_executable(bam_seek_receiver_tests
             tests/test_igv_command_receiver.cpp
             src/igv_command_receiver.cpp
@@ -184,8 +212,9 @@ if(BUILD_TESTING)
         )
         add_custom_target(bam_seek_indel_bam DEPENDS "${BAM_SEEK_INDEL_BAM}" "${BAM_SEEK_INDEL_BAM}.bai")
         add_executable(bam_seek_indel_tests tests/test_indel_calling.cpp)
-        add_dependencies(bam_seek_indel_tests bam_seek_indel_bam)
-        target_compile_definitions(bam_seek_indel_tests PRIVATE BAM_SEEK_INDEL_BAM="${BAM_SEEK_INDEL_BAM}")
+        add_dependencies(bam_seek_indel_tests bam_seek_indel_bam bam_seek_alleles_bam)
+        target_compile_definitions(bam_seek_indel_tests PRIVATE BAM_SEEK_INDEL_BAM="${BAM_SEEK_INDEL_BAM}"
+            BAM_SEEK_ALLELES_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/alleles.bam")
         target_link_libraries(bam_seek_indel_tests PRIVATE bamseek::core)
         add_test(NAME bam_seek_indel_tests COMMAND bam_seek_indel_tests)
 
@@ -196,38 +225,43 @@ if(BUILD_TESTING)
             set(bam_seek_rscript "")
             if(RSCRIPT_EXECUTABLE)
                 set(bam_seek_rscript "${RSCRIPT_EXECUTABLE}")
+            else()
+                message(STATUS "Rscript not found: only the Python scripts are tested (set RSCRIPT_EXECUTABLE to test the R scripts)")
             endif()
             add_test(NAME bam_seek_standalone_script_tests COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_standalone_scripts.py" "${BAM_SEEK_INDEL_BAM}" ${bam_seek_rscript})
         endif()
     endif()
 
-    # The evidence tests convert igv-cpp's test SAM files, which the vendored
-    # copy omits; they run only against a full igv-cpp checkout.
-    if(TARGET bam_seek_jak2_bams AND EXISTS "${IGVCPP_SOURCE_DIR}/tests/data/reads.sam")
+    if(TARGET bam_seek_jak2_bams)
         set(BAM_SEEK_TEST_DATA "${CMAKE_CURRENT_BINARY_DIR}/generated")
         add_custom_command(
             OUTPUT "${BAM_SEEK_TEST_DATA}/reads.bam" "${BAM_SEEK_TEST_DATA}/reads.bam.bai"
+                   "${BAM_SEEK_TEST_DATA}/reference.fa" "${BAM_SEEK_TEST_DATA}/reference.fa.fai"
                    "${BAM_SEEK_TEST_DATA}/evidence.bam" "${BAM_SEEK_TEST_DATA}/evidence.bam.bai"
                    "${BAM_SEEK_TEST_DATA}/evidence_reference.fa" "${BAM_SEEK_TEST_DATA}/evidence_reference.fa.fai"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${BAM_SEEK_TEST_DATA}"
-            COMMAND "${SAMTOOLS_EXECUTABLE}" view -b -o "${BAM_SEEK_TEST_DATA}/reads.bam" "${IGVCPP_SOURCE_DIR}/tests/data/reads.sam"
+            COMMAND "${SAMTOOLS_EXECUTABLE}" view -b -o "${BAM_SEEK_TEST_DATA}/reads.bam" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/reads.sam"
             COMMAND "${SAMTOOLS_EXECUTABLE}" index -o "${BAM_SEEK_TEST_DATA}/reads.bam.bai" "${BAM_SEEK_TEST_DATA}/reads.bam"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/reference.fa" "${BAM_SEEK_TEST_DATA}/reference.fa"
+            COMMAND "${SAMTOOLS_EXECUTABLE}" faidx "${BAM_SEEK_TEST_DATA}/reference.fa"
             COMMAND "${SAMTOOLS_EXECUTABLE}" view -b -o "${BAM_SEEK_TEST_DATA}/evidence.bam" "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/evidence.sam"
             COMMAND "${SAMTOOLS_EXECUTABLE}" index -o "${BAM_SEEK_TEST_DATA}/evidence.bam.bai" "${BAM_SEEK_TEST_DATA}/evidence.bam"
             COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/evidence_reference.fa" "${BAM_SEEK_TEST_DATA}/evidence_reference.fa"
             COMMAND "${SAMTOOLS_EXECUTABLE}" faidx "${BAM_SEEK_TEST_DATA}/evidence_reference.fa"
-            DEPENDS "${IGVCPP_SOURCE_DIR}/tests/data/reads.sam" tests/data/evidence.sam tests/data/evidence_reference.fa
+            DEPENDS tests/fixtures/reads.sam tests/fixtures/reference.fa tests/data/evidence.sam tests/data/evidence_reference.fa
         )
         add_custom_target(bam_seek_test_bam DEPENDS
             "${BAM_SEEK_TEST_DATA}/reads.bam" "${BAM_SEEK_TEST_DATA}/reads.bam.bai"
+            "${BAM_SEEK_TEST_DATA}/reference.fa" "${BAM_SEEK_TEST_DATA}/reference.fa.fai"
             "${BAM_SEEK_TEST_DATA}/evidence.bam" "${BAM_SEEK_TEST_DATA}/evidence.bam.bai"
             "${BAM_SEEK_TEST_DATA}/evidence_reference.fa" "${BAM_SEEK_TEST_DATA}/evidence_reference.fa.fai")
         add_executable(bam_seek_evidence_tests tests/test_evidence_engine.cpp)
-        add_dependencies(bam_seek_evidence_tests bam_seek_test_bam bam_seek_jak2_bams)
+        add_dependencies(bam_seek_evidence_tests bam_seek_test_bam bam_seek_jak2_bams bam_seek_qc_fail_bam)
         target_compile_definitions(bam_seek_evidence_tests PRIVATE
             BAM_SEEK_TEST_BAM="${BAM_SEEK_TEST_DATA}/reads.bam"
-            BAM_SEEK_TEST_REFERENCE="${IGVCPP_SOURCE_DIR}/tests/data/reference.fa"
+            BAM_SEEK_TEST_REFERENCE="${BAM_SEEK_TEST_DATA}/reference.fa"
+            BAM_SEEK_QC_BAM="${BAM_SEEK_TEST_DATA}/qc_fail.bam"
             BAM_SEEK_EVIDENCE_BAM="${BAM_SEEK_TEST_DATA}/evidence.bam"
             BAM_SEEK_EVIDENCE_REFERENCE="${BAM_SEEK_TEST_DATA}/evidence_reference.fa"
             BAM_SEEK_JAK2_NEGATIVE_BAM="${BAM_SEEK_JAK2_DIR}/jak2_negative_120x.bam"
