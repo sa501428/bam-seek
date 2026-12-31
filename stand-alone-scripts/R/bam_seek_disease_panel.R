@@ -192,29 +192,28 @@ anchored <- function(query) startsWith(query$ref, query$alt) || startsWith(query
 
 # Compare the read between aligned flanks with REF and ALT. When the aligner
 # shifts a gap, try the aligned positions beside gaps as alternative flanks.
-# Each flank can move independently of the other.
+# Each flank can move independently of the other. The bases between such flanks
+# and the variant may include one mismatch, such as a nearby SNP; the variant's
+# own bases may not.
 call_complex <- function(read, query, haplotypes) {
   if (!length(read$indices)) return(call(""))
   window <- haplotypes$start
   start <- query$position - 1
   end <- start + nchar(query$ref)
-  context <- function(from, to) {
-    paste(haplotypes$reference[from - window + seq_len(to - from)], collapse = "")
-  }
+  context <- function(from, to) haplotypes$reference[from - window + seq_len(to - from)]
+  bases <- list(alt = strsplit(query$alt, "", fixed = TRUE)[[1L]], ref = strsplit(query$ref, "", fixed = TRUE)[[1L]])
 
   compare <- function(left, first, right, last, allow_reference, need_other) {
     if (is.na(first) || is.na(last) || last <= first) return(call(""))
     observed_change <- (last - first) - (right - left)
-    allele <- if (observed_change == haplotypes$change) "alt" else if (observed_change == 0 && allow_reference) "ref" else ""
-    if (nzchar(allele)) {
-      span <- seq.int(first, last)
-      sequence <- paste(read$sequence[span[-c(1L, length(span))]], collapse = "")
-      before <- context(left + 1, start)
-      after <- context(end, right)
-      bases <- query[[allele]]
-      if (sequence == paste0(before, bases, after)) {
-        junction <- first + nchar(before) - 1L
-        return(call(allele, min(read$quality[junction + seq_len(nchar(bases) + 2L)])))
+    alleles <- c(if (observed_change == haplotypes$change) "alt", if (observed_change == 0 && allow_reference) "ref")
+    between <- read$sequence[first + seq_len(last - first - 1)]
+    for (allele in alleles) {
+      before <- start - left - 1
+      own <- before + seq_along(bases[[allele]])
+      if (all(between[own] == bases[[allele]]) &&
+          sum(between[-own] != c(context(left + 1, start), context(end, right))) <= 1L) {
+        return(call(allele, min(read$quality[first + before - 1 + seq_len(length(own) + 2L)])))
       }
     }
     if (need_other) call("other", min(read$quality[seq.int(first, last)])) else call("")
@@ -354,19 +353,52 @@ deleted_bases <- function(read) {
        bases = strsplit(toupper(paste(runs, collapse = "")), "", fixed = TRUE)[[1L]])
 }
 
-indel_haplotypes <- function(query, reads, min_baseq) {
+# The local reference with each other insertion (or deletion) that the reads carry, its net
+# length, and whether more reads spell it out than ALT. Neighboring duplications, say, can
+# differ from each other by a single base, so a read of one fits the other far better than
+# REF. Much rarer ones may be errors.
+rival_haplotypes <- function(reads, start, change, reference, alternate) {
+  op <- if (change > 0) "I" else "D"
+  events <- unlist(lapply(reads, function(read) {
+    chosen <- which(read$indel_op == op & read$indel_size >= 3L)
+    net <- read$indel_size[chosen] * (if (change > 0) 1 else -1)
+    position <- read$indel_start[chosen] - start
+    keep <- position > 0 & position < length(reference) + pmin(0, net) &
+      read$indel_index[chosen] + pmax(0, net) <= length(read$sequence)
+    inserted <- vapply(chosen[keep], function(i) {
+      if (change < 0) "" else paste(read$sequence[read$indel_index[i] + seq_len(read$indel_size[i])], collapse = "")
+    }, character(1L))
+    if (any(keep)) sprintf("%.0f|%.0f|%s", position[keep], net[keep], inserted)
+  }))
+  if (!length(events)) return(list())
+  counts <- table(events)
+  haplotypes <- Map(function(event, count) {
+    index <- as.numeric(event[1L])
+    net <- as.numeric(event[2L])
+    inserted <- if (net > 0) strsplit(event[3L], "", fixed = TRUE)[[1L]]
+    list(net = net, count = count, bases = c(head(reference, index), inserted, tail(reference, -(index + max(0, -net)))))
+  }, strsplit(names(counts), "|", fixed = TRUE), as.vector(counts))
+  is_alternate <- vapply(haplotypes, function(rival) {
+    rival$net == change && all(rival$bases == alternate | rival$bases == "N" | alternate == "N")
+  }, logical(1L))
+  alternate_count <- sum(counts[is_alternate])
+  lapply(unname(haplotypes[!is_alternate & counts * 10 >= max(counts)]), function(rival) {
+    c(rival, list(commoner = rival$count > alternate_count))
+  })
+}
+
+local_haplotypes <- function(query, reads, min_baseq) {
   # Build the local reference from aligned bases, then apply the submitted alleles.
   start <- query$position - 1
   ref <- query$ref
   alt <- query$alt
   change <- nchar(alt) - nchar(ref)
-  if (change == 0) return(NULL)
+  if (nchar(ref) == 1L && nchar(alt) == 1L) return(NULL)
   window_start <- max(0, start - 400)
   end <- start + nchar(ref) + 400
   bases <- c("A", "C", "G", "T")
   width <- end - window_start
   votes <- integer(width * length(bases))
-  deleted_reference <- rep.int("N", width)
   minimum_vote_quality <- max(10L, min_baseq)
   for (read in reads) {
     base <- match(read$sequence[read$indices], bases)
@@ -374,31 +406,45 @@ indel_haplotypes <- function(query, reads, min_baseq) {
       read$quality[read$indices] >= minimum_vote_quality
     slots <- (base[keep] - 1L) * width + read$positions[keep] - window_start + 1L
     votes[slots] <- votes[slots] + 1L
+    # When most reads carry a deletion, the bases it removes are known from them.
     deleted <- deleted_bases(read)
-    slots <- deleted$positions - window_start + 1
-    keep <- slots >= 1 & slots <= width & deleted$bases %in% bases
-    keep[keep] <- deleted_reference[slots[keep]] == "N"
-    deleted_reference[slots[keep]] <- deleted$bases[keep]
+    base <- match(deleted$bases, bases)
+    keep <- !is.na(base) & deleted$positions >= window_start & deleted$positions < end
+    slots <- (base[keep] - 1L) * width + deleted$positions[keep] - window_start + 1L
+    votes[slots] <- votes[slots] + 1L
   }
   votes <- matrix(votes, ncol = length(bases))
   reference <- bases[max.col(votes, ties.method = "first")]
-  # Deleted bases fill positions where every read carries the deletion.
-  uncovered <- rowSums(votes) == 0L
-  reference[uncovered] <- deleted_reference[uncovered]
+  reference[rowSums(votes) == 0L] <- "N"
   index <- start - window_start
   reference[index + seq_len(nchar(ref))] <- strsplit(ref, "", fixed = TRUE)[[1L]]
   alternate <- c(head(reference, index), strsplit(alt, "", fixed = TRUE)[[1L]],
                  tail(reference, width - index - nchar(ref)))
   list(start = window_start, anchor = index + min(nchar(ref), nchar(alt)) - 1L, change = change,
-       reference = reference, alternate = alternate)
+       reference = reference, alternate = alternate,
+       rivals = if (anchored(query) && abs(change) >= 3) {
+         rival_haplotypes(reads, window_start, change, reference, alternate)
+       })
 }
 
-fit_indel <- function(read, haplotypes) {
-  expected <- read$start - read$leading_clip - haplotypes$start
+fit_indel <- function(read, haplotypes, near = TRUE) {
   anchor <- haplotypes$anchor
   change <- haplotypes$change
-  first <- max(0, anchor - 25 - expected)
-  last <- min(length(read$sequence), anchor + abs(change) + 26 - expected)
+  # Place the read by its bases at the site, which another gap before it has moved.
+  # A gap of this indel's own size may be the indel, which the fit near it allows for.
+  own <- read$indel_op == (if (change > 0) "I" else "D") & read$indel_size == abs(change)
+  before <- read$indel_start <= haplotypes$start + anchor
+  inserted <- read$indel_size * (read$indel_op == "I")
+  moved <- before & !(near & own)
+  expected <- read$start - read$leading_clip - haplotypes$start + sum((read$indel_size - 2 * inserted)[moved])
+  if (near) {
+    first <- max(0, anchor - 25 - expected)
+    last <- min(length(read$sequence), anchor + abs(change) + 26 - expected)
+  } else {
+    # All the aligned bases around the site, as far as the read's first gap on each side.
+    first <- max(read$leading_clip, -expected, (read$indel_index + inserted)[before])
+    last <- min(max(read$indices, 0), length(haplotypes$reference) - expected, read$indel_index[!before])
+  }
   if (last - first < 2) return(call(""))
   indices <- seq.int(first, last - 1)
   actual <- read$sequence[indices + 1L]
@@ -433,12 +479,24 @@ fit_indel <- function(read, haplotypes) {
     min(read$quality[bases + 1L])
   }
 
-  if (min(ref_fit[["mismatches"]], alt_fit[["mismatches"]]) > max(3, length(indices) %/% 10)) return(call("poor"))
+  if (min(ref_fit[["mismatches"]], alt_fit[["mismatches"]]) > max(3, length(indices) %/% 10)) {
+    return(call(if (near) "poor" else ""))
+  }
   if (alt_fit[["mismatches"]] + 2 <= ref_fit[["mismatches"]]) {
-    return(call("alt", quality(alt_fit, if (change > 0) change + 1L else 2L)))
+    # The read must also fit ALT better than another indel that the sample carries. A read that
+    # ends before the two differ fits both: it still supports ALT unless the other is commoner,
+    # since a rarer one may be ALT itself with a sequencing error.
+    rival <- min(Inf, vapply(haplotypes$rivals, function(rival) {
+      mismatches <- best_fit(rival$bases, c(0, rival$net))[["mismatches"]]
+      if (rival$commoner || mismatches != alt_fit[["mismatches"]]) mismatches else Inf
+    }, numeric(1L)))
+    if (rival == alt_fit[["mismatches"]]) return(call(""))
+    allele <- if (alt_fit[["mismatches"]] < rival) "alt" else "other"
+    return(call(allele, quality(alt_fit, if (change > 0) change + 1L else 2L)))
   }
   if (ref_fit[["mismatches"]] < alt_fit[["mismatches"]]) return(call("ref", quality(ref_fit, 2L)))
-  call("")
+  # In a long repeat only bases farther away, where the read leaves it, can decide.
+  if (near) fit_indel(read, haplotypes, near = FALSE) else call("")
 }
 
 call_read <- function(read, query, haplotypes) {
@@ -495,7 +553,7 @@ count_variant <- function(reads, query, options) {
   }, logical(1L))
   counts["filtered_alignments"] <- sum(!retained)
   reads <- reads[retained]
-  haplotypes <- indel_haplotypes(query, reads, options$min_baseq)
+  haplotypes <- local_haplotypes(query, reads, options$min_baseq)
   calls <- character(length(reads))
   for (index in seq_along(reads)) {
     read <- reads[[index]]

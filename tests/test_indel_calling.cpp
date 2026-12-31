@@ -5,7 +5,7 @@
 // duplication, a 49 bp novel insertion, a 49 bp deletion, and a 49 bp deletion
 // of one copy of a tandem repeat, with 1% base errors. Each read name records
 // its true allele. The shift_* contigs hold indels that the CIGAR places
-// elsewhere in a repeat than the query does.
+// elsewhere in a repeat than the query does. The generator describes the rest.
 
 #include <bamseek/evidence.hpp>
 
@@ -128,6 +128,19 @@ int main() {
     check_shifted(engine, "shift_hom", 1005, "TT", "T", 20, 0, 0);
     check_shifted(engine, "shift_nomd", 1005, "TT", "T", 0, 0, 20);  // Unknown deleted base: not REF.
     check_shifted(engine, "not_shift", 1002, "TCATGAA", "T", 0, 20, 0);   // A different deletion; its anchor base is gone.
+    // The bases around the site decide these; see context_reads in the generator.
+    check_shifted(engine, "delins", 1000, "TTAAGAGAAG", "C", 20, 20, 0);
+    check_shifted(engine, "long_dup", 1035, "T", "TGTTGTCTATGCCAGGGCGACGACATTGCGGGTAGTT", 20, 20, 0);
+    check_shifted(engine, "long_repeat", 999, "TCAG", "T", 20, 20, 0);
+    check_shifted(engine, "neighbor", 1002, "C", "CAGCGTGGAC", 20, 20, 0);
+    check_shifted(engine, "neighbor", 1008, "G", "GGCCAGCGTG", 0, 20, 20);  // Another duplication of the same size.
+    check_shifted(engine, "other_gap", 999, "G", "GATA", 0, 40, 0);
+    check_shifted(engine, "hom_repeat", 1041, "GCAG", "G", 20, 0, 0);
+    // The alignment does not spell these out, or not in every read; see aligned_reads.
+    check_shifted(engine, "block_sub", 1000, "AGAGTT", "TAGTAA", 20, 20, 0);
+    check_shifted(engine, "block_sub", 1000, "AGAGTT", "TACTAA", 0, 20, 20);  // One base from the sample's variant.
+    check_shifted(engine, "block_sub_snp", 1000, "AAGGTCCG", "CTTCATAC", 20, 20, 0);
+    check_shifted(engine, "dup_error", 1000, "G", "GAGACAATGTAGATTCAAGGAACTCCCCAAACGTTC", 19, 20, 1);
     check_shifted(engine, "delins_nearby", 99, "A", "CC", 1, 1, 1);
     check_shifted(engine, "delins_shifted_nearby", 99, "A", "CC", 1, 1, 0);
     check_shifted(engine, "long_ref_only", 99, "A" + std::string(100, 'C'), "A", 0, 1, 0);

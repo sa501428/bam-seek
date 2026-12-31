@@ -6,6 +6,7 @@
 #include <QHostAddress>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QTimer>
 
 #include <cstdlib>
 #include <iostream>
@@ -152,6 +153,32 @@ int main(int argc, char* argv[]) {
     if (!relayed_bams.contains("/data/raw relay.bam") || descriptions.size() != 3
         || !descriptions[1].contains("Port command: goto") || !descriptions[2].contains("Port command: load")) {
         std::cerr << "Non-BAM and BAM port commands were not both inspected\n";
+        return EXIT_FAILURE;
+    }
+
+    // The sender may leave while a load request shows a dialog, which runs its
+    // own event loop. The relay must not use the closed connection afterwards.
+    bamseek::IgvCommandReceiver interrupted;
+    if (!interrupted.listen(0, mock_igv.serverPort())) return EXIT_FAILURE;
+    QTcpSocket impatient_client;
+    int dialogs = 0;
+    bool connection_deleted = false;
+    QObject::connect(&interrupted, &bamseek::IgvCommandReceiver::bam_load_requested, [&](const QStringList&) {
+        const auto sockets = interrupted.findChildren<QTcpSocket*>();
+        if (!sockets.isEmpty()) {
+            QObject::connect(sockets.front(), &QObject::destroyed, [&] { connection_deleted = true; });
+        }
+        impatient_client.abort();
+        QEventLoop dialog;
+        QTimer::singleShot(200, &dialog, &QEventLoop::quit);
+        dialog.exec();
+        ++dialogs;
+    });
+    impatient_client.connectToHost(QHostAddress::LocalHost, interrupted.port());
+    if (!impatient_client.waitForConnected(2000)) return EXIT_FAILURE;
+    impatient_client.write("GET /load?file=%2Fdata%2Fmissing.bam HTTP/1.1\r\n\r\n");
+    if (!wait_until([&] { return dialogs == 1; }) || !connection_deleted) {
+        std::cerr << "The load request's connection did not close while its dialog was open\n";
         return EXIT_FAILURE;
     }
 

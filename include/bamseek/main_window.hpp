@@ -61,6 +61,8 @@ private:
     // The BAM's file name, with parent folders when another loaded BAM shares it.
     [[nodiscard]] QString bam_label(const QString& path) const;
     void set_current_bam(QListWidgetItem* changed_item);
+    [[nodiscard]] bool has_results() const;
+    void render_all_results();
     void clear_results();
     // What a calculation run covers: the entered variants, the fixed
     // disease-panel hotspots, or the variant pairs picked in the Phasing tab.

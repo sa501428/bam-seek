@@ -224,6 +224,8 @@ if(BUILD_TESTING)
             set(bam_seek_rscript "")
             if(RSCRIPT_EXECUTABLE)
                 set(bam_seek_rscript "${RSCRIPT_EXECUTABLE}")
+            else()
+                message(STATUS "Rscript not found: only the Python scripts are tested (set RSCRIPT_EXECUTABLE to test the R scripts)")
             endif()
             add_test(NAME bam_seek_standalone_script_tests COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_standalone_scripts.py" "${BAM_SEEK_INDEL_BAM}" ${bam_seek_rscript})

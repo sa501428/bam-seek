@@ -247,7 +247,11 @@ void IgvCommandReceiver::inspect_client_bytes(QTcpSocket* client, const QByteArr
         }
         emit request_received(describe_request(line));
         const auto bams = bam_paths_from_request(line);
-        if (!bams.isEmpty()) emit bam_load_requested(bams);
+        // Loading may open a dialog, during which this client can disconnect and be
+        // deleted, so announce it only after the client's own handler has returned.
+        if (!bams.isEmpty()) {
+            QMetaObject::invokeMethod(this, [this, bams] { emit bam_load_requested(bams); }, Qt::QueuedConnection);
+        }
         if (client->property("inspection_is_http").toBool()) {
             buffer.clear();
             break;

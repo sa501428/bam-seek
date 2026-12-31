@@ -4,9 +4,12 @@
 #include <bamseek/visualization_panel.hpp>
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QLabel>
+#include <QListWidget>
 #include <QPlainTextEdit>
 #include <QSemaphore>
 #include <QSettings>
@@ -282,6 +285,7 @@ struct GuiRegressionTests {
         panel.set_variant_sets({{"entered", "Entered", {}, 0, {variant}}}, true);
         expect(panel.variants_->topLevelItem(0)->child(0)->text(2) == "0.0%", "viewer list hid a genuine zero VAF");
     }
+
     static void finish(MainWindow& window) {
         QElapsedTimer timer;
         timer.start();
@@ -325,6 +329,49 @@ struct GuiRegressionTests {
         expect(window.last_batch_.results.size() == 2, "the build guard blocked an entered-variant query");
         check_panel();
     }
+
+    static void changed_sources() {
+        MainWindow window;
+        const auto note = [&window](const int bam) {
+            return window.variant_results_view_->findChild<VariantCard*>()->rows_[static_cast<std::size_t>(bam)].sample.note;
+        };
+        window.enqueue_received_bams({BAM_SEEK_QC_BAM});
+        finish(window);
+        window.loaded_bams_->item(0)->setCheckState(Qt::Checked);
+        window.current_query_text_->setPlainText("chr1 110 A T");
+        window.run_queries();
+        finish(window);
+        expect(window.last_batch_.results.size() == 1, "the entered variant was not evaluated");
+
+        // IGV can send another BAM at any time; finished results must survive it.
+        window.phase_results_.emplace_back();
+        window.phase_result_bam_paths_.append(BAM_SEEK_QC_BAM);
+        window.enqueue_received_bams({BAM_SEEK_VIEWER_B_BAM});
+        finish(window);
+        expect(window.loaded_bam_paths_.size() == 2, "the BAM sent by IGV was not added");
+        expect(window.last_batch_.results.size() == 1 && window.phase_results_.size() == 1,
+               "a BAM sent by IGV cleared finished results");
+        window.phase_results_.clear();
+        window.phase_result_bam_paths_.clear();
+
+        // A skip names the BAM it was based on, also once another BAM is current.
+        window.skip_historical_->setChecked(true);
+        window.run_queries();
+        finish(window);
+        window.loaded_bams_->item(1)->setCheckState(Qt::Checked);
+        expect(note(0).startsWith("Skipped: qc_fail.bam, the current BAM of this run, has 0/2 ALT reads"),
+               "a skipped lookup showed another BAM's counts as its own");
+
+        // A panel hotspot need not be among the entered variants.
+        window.select_external_variant({"hotspot", "9", 5073769, "G", "T"});
+        expect(window.external_variant_selector_->currentText().contains("5073770")
+                   && window.external_variant_identifier_->text().contains("5073770"),
+               "External resources opened a variant other than the one clicked");
+        window.select_external_variant({"entered", "chr1", 109, "A", "T"});
+        expect(window.external_variant_selector_->currentIndex() == 0
+                   && window.external_variant_identifier_->text().contains("110"),
+               "External resources did not return to the entered variant");
+    }
 };
 
 }  // namespace bamseek
@@ -347,6 +394,7 @@ int main(int argc, char** argv) {
     bamseek::GuiRegressionTests::table_vafs();
     bamseek::GuiRegressionTests::viewer_vafs();
     bamseek::GuiRegressionTests::disease_panel_build();
+    bamseek::GuiRegressionTests::changed_sources();
     if (bamseek::GuiRegressionTests::failures != 0) return EXIT_FAILURE;
     std::cout << "GUI regression tests passed\n";
     return EXIT_SUCCESS;

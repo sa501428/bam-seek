@@ -1697,7 +1697,9 @@ void MainWindow::bams_loaded() {
         loaded_index_paths_.append(loaded.indexes[i]);
         loaded_engines_.push_back(loaded.engines[static_cast<std::size_t>(i)]);
     }
-    if (!loaded.bams.isEmpty()) {
+    // A BAM opened from IGV can arrive at any time, so finished results stay.
+    const bool keep_results = !clear_bam_input_after_load_ && has_results();
+    if (!loaded.bams.isEmpty() && !keep_results) {
         if (clear_bam_input_after_load_) bam_path_->clear();
         clear_results();
     }
@@ -1706,7 +1708,10 @@ void MainWindow::bams_loaded() {
     run_button_->setEnabled(true);
     loaded_bams_->setEnabled(true);
     refresh_loaded_bams();
-    status_->setText(QString("%1 BAM(s) ready. No VAF calculation has run yet.").arg(loaded_bam_paths_.size()));
+    // A new BAM with the same file name changes how the others are labeled.
+    if (keep_results) render_all_results();
+    status_->setText(QString("%1 BAM(s) ready. ").arg(loaded_bam_paths_.size())
+        + (keep_results ? "Existing results kept; run again to include every BAM." : "No VAF calculation has run yet."));
     if (!loaded.issues.isEmpty()) QMessageBox::warning(this, "BAM preparation notes", loaded.issues.join('\n'));
     clear_bam_input_after_load_ = false;
     if (!queued_receiver_bams_.isEmpty()) {
@@ -1821,17 +1826,22 @@ void MainWindow::set_current_bam(QListWidgetItem* changed_item) {
     refreshing_bam_list_ = false;
     apply_theme_colors();
     schedule_viewer_update();
-    const bool has_results = !result_variants_.empty() || !last_batch_.results.empty() || !disease_panel_results_.empty()
-        || !phase_results_.empty() || !dev_local_phase_results_.empty();
-    if (has_results) {
-        render_results();
-        render_disease_panel();
-        render_phasing();
-    }
+    const QString reused = has_results() ? " Existing evidence reused." : "";
+    if (has_results()) render_all_results();
     status_->setText(current_bam_path_.isEmpty()
-        ? QString("No current BAM selected; all BAMs are historical.%1").arg(has_results ? " Existing evidence reused." : "")
-        : bam_label(current_bam_path_) + " designated as current."
-            + (has_results ? " Existing evidence reused." : ""));
+        ? "No current BAM selected; all BAMs are historical." + reused
+        : bam_label(current_bam_path_) + " designated as current." + reused);
+}
+
+bool MainWindow::has_results() const {
+    return !result_variants_.empty() || !last_batch_.results.empty() || !disease_panel_results_.empty()
+        || !phase_results_.empty() || !dev_local_phase_results_.empty();
+}
+
+void MainWindow::render_all_results() {
+    if (!result_variants_.empty() || !last_batch_.results.empty()) render_results();
+    render_disease_panel();
+    render_phasing();
 }
 
 void MainWindow::clear_results() {
@@ -2061,7 +2071,8 @@ void MainWindow::start_run(const RunKind kind) {
                                           dev_local_phasing_groups = std::move(dev_local_phasing_groups),
                                           filter_values = last_filters_, bams, engines,
                                           cache_snapshot = std::move(cache_snapshot),
-                                          skip_minimum, current_source, live = live_run_] {
+                                          skip_minimum, current_source, live = live_run_,
+                                          current_label = bam_label(current_bam_path_)] {
         MultiBamBatch combined;
         combined.batch.errors = errors;
         combined.bams = bams;
@@ -2111,11 +2122,12 @@ void MainWindow::start_run(const RunKind kind) {
                 }
             }
         }
+        // Names the BAM: another one may be designated as current after the run.
         const auto skip_reason = [&](const VariantEvidence& current) -> QString {
             if (!skip_minimum || current.counts.alternate_molecules >= *skip_minimum) return {};
             if (current.counts.depth() == 0) {
-                return QString("Skipped: no reads cover this position in the current BAM (fewer than %1 ALT molecules; see Settings)")
-                    .arg(*skip_minimum);
+                return QString("Skipped: no reads cover this position in %1, the current BAM of this run (fewer than %2 ALT "
+                               "molecules; see Settings)").arg(current_label, QString::number(*skip_minimum));
             }
             // Reads first, as everywhere else; molecules only beside ALT reads.
             const auto& counts = current.counts;
@@ -2124,8 +2136,8 @@ void MainWindow::start_run(const RunKind kind) {
                 have += QString(" and %1 ALT molecule%2").arg(counts.alternate_molecules)
                     .arg(counts.alternate_molecules == 1 ? "" : "s");
             }
-            return QString("Skipped: the current BAM has %1; historical BAMs are looked up at %2 or more ALT molecules "
-                           "(see Settings)").arg(have).arg(*skip_minimum);
+            return QString("Skipped: %1, the current BAM of this run, has %2; historical BAMs are looked up at %3 or more "
+                           "ALT molecules (see Settings)").arg(current_label, have, QString::number(*skip_minimum));
         };
 
         std::vector<EvidenceJob> evidence_jobs;
@@ -2675,18 +2687,18 @@ void MainWindow::refresh_external_resource_rows() {
 }
 
 void MainWindow::select_external_variant(const VariantQuery& query) {
-    for (std::size_t index = 0; index < external_variants_.size(); ++index) {
-        if (!same_genomic_allele(external_variants_[index], query)) continue;
-        external_variant_selector_->setCurrentIndex(static_cast<int>(index));
-        tabs_->setCurrentIndex(external_tab_index_);
-        return;
+    const auto find = [&] {
+        return std::find_if(external_variants_.begin(), external_variants_.end(),
+                            [&](const VariantQuery& entry) { return same_genomic_allele(entry, query); });
+    };
+    if (find() == external_variants_.end()) render_external_resources();
+    if (find() == external_variants_.end()) {
+        // A hotspot, or a variant since edited out of the workspace or marked NOCALL.
+        external_variants_.push_back(query);
+        external_variant_selector_->addItem(display_query(query) + "  ·  Not in the VAF workspace");
+        external_variant_selector_->setEnabled(true);
     }
-    render_external_resources();
-    for (std::size_t index = 0; index < external_variants_.size(); ++index) {
-        if (!same_genomic_allele(external_variants_[index], query)) continue;
-        external_variant_selector_->setCurrentIndex(static_cast<int>(index));
-        break;
-    }
+    external_variant_selector_->setCurrentIndex(static_cast<int>(find() - external_variants_.begin()));
     tabs_->setCurrentIndex(external_tab_index_);
 }
 

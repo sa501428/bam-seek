@@ -48,6 +48,19 @@ def main():
         "shift_hom 1006 TT T": (20, 0, 0),
         "shift_nomd 1006 TT T": (0, 0, 20),
         "not_shift 1003 TCATGAA T": (0, 20, 0),  # A different deletion; its anchor base is gone.
+        # The bases around the site decide these; see context_reads in generate_indel_sam.py.
+        "delins 1001 TTAAGAGAAG C": (20, 20, 0),
+        "long_dup 1036 T TGTTGTCTATGCCAGGGCGACGACATTGCGGGTAGTT": (20, 20, 0),
+        "long_repeat 1000 TCAG T": (20, 20, 0),
+        "neighbor 1003 C CAGCGTGGAC": (20, 20, 0),
+        "neighbor 1009 G GGCCAGCGTG": (0, 20, 20),  # Another duplication of the same size.
+        "other_gap 1000 G GATA": (0, 40, 0),
+        "hom_repeat 1042 GCAG G": (20, 0, 0),
+        # The alignment does not spell these out, or not in every read; see aligned_reads.
+        "block_sub 1001 AGAGTT TAGTAA": (20, 20, 0),
+        "block_sub 1001 AGAGTT TACTAA": (0, 20, 20),  # One base from the sample's variant.
+        "block_sub_snp 1001 AAGGTCCG CTTCATAC": (20, 20, 0),
+        "dup_error 1001 G GAGACAATGTAGATTCAAGGAACTCCCCAAACGTTC": (19, 20, 1),
         "delins_nearby 100 A CC": (1, 1, 1),
         "delins_shifted_nearby 100 A CC": (1, 1, 0),
         f"long_ref_only 100 A{'C' * 100} A": (0, 1, 0),
