@@ -373,27 +373,75 @@ segment <- function(read, start, size) {
 
 call <- function(allele, quality = 0) list(allele = allele, quality = quality)
 
-call_complex <- function(read, query, start) {
-  left <- start - 1
-  right <- start + nchar(query$ref)
-  flanks <- match(c(left, right), read$positions)
-  if (anyNA(flanks)) return(call(""))
-  indices <- read$indices[flanks]
-  if (indices[2L] <= indices[1L]) return(call(""))
-  net <- nchar(query$alt) - nchar(query$ref)
-  shifted <- function(before, after) (left - 10 < before & before <= left) | (right < after & after <= right + 10)
-  insert_start <- read$insertion_positions
-  outside <- any(read$insertion_sizes == net & shifted(insert_start, insert_start)) ||
-    any(read$delete_op == "D" & read$delete_start - read$delete_end == net &
-          shifted(read$delete_end, read$delete_start))
-  span <- seq.int(indices[1L], indices[2L])
-  sequence <- paste(read$sequence[span[-c(1L, length(span))]], collapse = "")
-  allele <- "other"
-  if (!outside) {
-    if (sequence == query$alt) allele <- "alt"
-    else if (sequence == query$ref) allele <- "ref"
+anchored <- function(query) startsWith(query$ref, query$alt) || startsWith(query$alt, query$ref)
+
+# Compare the read between aligned flanks with REF and ALT. When the aligner
+# shifts a gap, try the aligned positions beside gaps as alternative flanks.
+# Each flank can move independently of the other.
+call_complex <- function(read, query, haplotypes) {
+  if (!length(read$indices)) return(call(""))
+  window <- haplotypes$start
+  start <- query$position - 1
+  end <- start + nchar(query$ref)
+  context <- function(from, to) {
+    paste(haplotypes$reference[from - window + seq_len(to - from)], collapse = "")
   }
-  call(allele, min(read$quality[span]))
+
+  compare <- function(left, first, right, last, allow_reference, need_other) {
+    if (is.na(first) || is.na(last) || last <= first) return(call(""))
+    observed_change <- (last - first) - (right - left)
+    allele <- if (observed_change == haplotypes$change) "alt" else if (observed_change == 0 && allow_reference) "ref" else ""
+    if (nzchar(allele)) {
+      span <- seq.int(first, last)
+      sequence <- paste(read$sequence[span[-c(1L, length(span))]], collapse = "")
+      before <- context(left + 1, start)
+      after <- context(end, right)
+      bases <- query[[allele]]
+      if (sequence == paste0(before, bases, after)) {
+        junction <- first + nchar(before) - 1L
+        return(call(allele, min(read$quality[junction + seq_len(nchar(bases) + 2L)])))
+      }
+    }
+    if (need_other) call("other", min(read$quality[seq.int(first, last)])) else call("")
+  }
+
+  left <- start - 1
+  right <- end
+  flanks <- read$indices[match(c(left, right), read$positions)]
+  called <- compare(left, flanks[1L], right, flanks[2L], TRUE, TRUE)
+  if (called$allele == "alt") return(called)
+
+  # Each gap by the aligned positions on either side of it, and its net length.
+  deleted <- read$delete_op == "D"
+  gap_left <- c(read$insertion_positions, read$delete_start[deleted]) - 1
+  gap_right <- c(read$insertion_positions, read$delete_end[deleted])
+  net <- c(read$insertion_sizes, (read$delete_start - read$delete_end)[deleted])
+  distance <- pmax(left - gap_right, gap_left - right)
+  shifted <- net == haplotypes$change & distance >= 0 & distance < 10
+  reference_left <- min(left, gap_left[shifted])
+  reference_right <- max(right, gap_right[shifted])
+  # A nearby gap of the variant's net length must be included before accepting REF.
+  if (called$allele == "ref" && (reference_left < left || reference_right > right)) called$allele <- "other"
+
+  left_positions <- sort(unique(c(left, gap_left[gap_left >= window - 1 & gap_left < left])), decreasing = TRUE)
+  right_positions <- sort(unique(c(right, gap_right[gap_right > right & gap_right <= window + length(haplotypes$reference)])))
+  if (length(left_positions) == 1L && length(right_positions) == 1L) return(called)
+  left_indices <- read$indices[match(left_positions, read$positions)]
+  right_indices <- read$indices[match(right_positions, read$positions)]
+  aligned_right <- which(!is.na(right_indices))
+  for (i in which(!is.na(left_indices))) {
+    for (j in aligned_right) {
+      first_pos <- left_positions[i]
+      last_pos <- right_positions[j]
+      if (first_pos == left && last_pos == right) next
+      allow_reference <- first_pos <= reference_left && last_pos >= reference_right
+      widened <- compare(first_pos, left_indices[i], last_pos, right_indices[j],
+                         allow_reference && called$allele != "ref", !nzchar(called$allele))
+      if (widened$allele == "alt") return(widened)
+      if (nzchar(widened$allele)) called <- widened
+    }
+  }
+  called
 }
 
 call_cigar <- function(read, query) {
@@ -402,9 +450,6 @@ call_cigar <- function(read, query) {
   alt <- query$alt
   ref_size <- nchar(ref)
   alt_size <- nchar(alt)
-  if (ref_size != alt_size && !startsWith(ref, alt) && !startsWith(alt, ref)) {
-    return(call_complex(read, query, start))
-  }
   anchor <- start + ref_size - 1
   first_base <- match(start, read$positions)
   deleted_at <- function(pos) any(read$delete_start <= pos & pos < read$delete_end)
@@ -500,7 +545,7 @@ indel_haplotypes <- function(query, reads, min_baseq) {
   ref <- query$ref
   alt <- query$alt
   change <- nchar(alt) - nchar(ref)
-  if (change == 0 || (!startsWith(ref, alt) && !startsWith(alt, ref))) return(NULL)
+  if (change == 0) return(NULL)
   window_start <- max(0, start - 400)
   end <- start + nchar(ref) + 400
   bases <- c("A", "C", "G", "T")
@@ -582,6 +627,7 @@ fit_indel <- function(read, haplotypes) {
 }
 
 call_read <- function(read, query, haplotypes) {
+  if (!is.null(haplotypes) && !anchored(query)) return(call_complex(read, query, haplotypes))
   cigar <- call_cigar(read, query)
   if (is.null(haplotypes) || cigar$allele == "alt") return(cigar)
   shifted <- shifted_indel_call(read, query, haplotypes)

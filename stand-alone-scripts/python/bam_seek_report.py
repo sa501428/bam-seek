@@ -375,34 +375,74 @@ class Alignment:
         return value
 
 
-def call_complex(read, variant):
-    left, right = variant.start - 1, variant.start + len(variant.ref)
-    left_index, right_index = read.bases.get(left), read.bases.get(right)
-    if left_index is None or right_index is None or right_index <= left_index:
-        return None, 0
-    net = len(variant.alt) - len(variant.ref)
+def anchored(variant):
+    return variant.ref.startswith(variant.alt) or variant.alt.startswith(variant.ref)
 
-    def shifted(before, after):
-        return left - 10 < before <= left or right < after <= right + 10
 
-    outside = any(length == net and shifted(position, position) for position, length in read.insertion_events)
-    outside |= any(op == "D" and start - end == net and shifted(end, start)
-                   for start, end, op in read.deletions)
-    sequence = read.sequence[left_index + 1:right_index]
-    quality = min(read.qualities[left_index:right_index + 1])
-    allele = "other"
-    if not outside:
-        if sequence == variant.alt:
-            allele = "alt"
-        elif sequence == variant.ref:
-            allele = "ref"
-    return allele, quality
+def call_complex(read, variant, haplotypes):
+    """Compare the read between aligned flanks with REF and ALT.
+
+    When the aligner shifts a gap, try the aligned positions beside gaps as
+    alternative flanks. Each flank can move independently of the other.
+    """
+    window, _, change, reference, _ = haplotypes
+    start, end = variant.start, variant.start + len(variant.ref)
+
+    def compare(left, first, right, last, allow_reference, need_other):
+        if first is None or last is None or last <= first:
+            return None, 0
+        observed_change = (last - first) - (right - left)
+        allele = "alt" if observed_change == change else "ref" if observed_change == 0 and allow_reference else None
+        if allele:
+            before, after = reference[left + 1 - window:start - window], reference[end - window:right - window]
+            bases = variant.alt if allele == "alt" else variant.ref
+            if read.sequence[first + 1:last] == before + bases + after:
+                junction = first + len(before)
+                return allele, min(read.qualities[junction:junction + len(bases) + 2])
+        return ("other", min(read.qualities[first:last + 1])) if need_other else (None, 0)
+
+    left, right = start - 1, end
+    called = compare(left, read.bases.get(left), right, read.bases.get(right), True, True)
+    if called[0] == "alt":
+        return called
+
+    left_positions, right_positions = {left}, {right}
+    reference_left, reference_right = left, right
+    # Each gap by the aligned positions on either side of it, and its net length.
+    gaps = [(pos - 1, pos, length) for pos, length in read.insertion_events]
+    gaps += [(start - 1, end, start - end) for start, end, op in read.deletions if op == "D"]
+    for before, after, size in gaps:
+        if window - 1 <= before < left:
+            left_positions.add(before)
+        if right < after <= window + len(reference):
+            right_positions.add(after)
+        distance = max(left - after, before - right)
+        if size == change and 0 <= distance < 10:
+            reference_left = min(reference_left, before)
+            reference_right = max(reference_right, after)
+    # A nearby gap of the variant's net length must be included before accepting REF.
+    if called[0] == "ref" and (reference_left < left or reference_right > right):
+        called = "other", called[1]
+    if len(left_positions) == len(right_positions) == 1:
+        return called
+
+    left_flanks = [(pos, read.bases[pos]) for pos in sorted(left_positions, reverse=True) if pos in read.bases]
+    right_flanks = [(pos, read.bases[pos]) for pos in sorted(right_positions) if pos in read.bases]
+    for first_pos, first in left_flanks:
+        for last_pos, last in right_flanks:
+            if first_pos == left and last_pos == right:
+                continue
+            allow_reference = first_pos <= reference_left and last_pos >= reference_right
+            widened = compare(first_pos, first, last_pos, last, allow_reference and called[0] != "ref", called[0] is None)
+            if widened[0] == "alt":
+                return widened
+            if widened[0] is not None:
+                called = widened
+    return called
 
 
 def call_cigar(read, variant):
     start, ref, alt = variant.start, variant.ref, variant.alt
-    if len(ref) != len(alt) and not (ref.startswith(alt) or alt.startswith(ref)):
-        return call_complex(read, variant)
     anchor = start + len(ref) - 1
     if start not in read.bases and not any(a <= start < b for a, b, _ in read.deletions):
         return None, 0
@@ -477,7 +517,7 @@ def indel_haplotypes(variant, reads, min_baseq):
     # Build the local reference from aligned bases, then apply the submitted alleles.
     ref, alt = variant.ref, variant.alt
     change = len(alt) - len(ref)
-    if not change or not (ref.startswith(alt) or alt.startswith(ref)):
+    if not change:
         return None
     start = max(0, variant.start - 400)
     end = variant.start + len(ref) + 400
@@ -545,6 +585,8 @@ def fit_indel(read, haplotypes):
 
 
 def call_read(read, variant, haplotypes):
+    if haplotypes is not None and not anchored(variant):
+        return call_complex(read, variant, haplotypes)
     allele, quality = call_cigar(read, variant)
     if haplotypes is None or allele == "alt":
         return allele, quality

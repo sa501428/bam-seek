@@ -48,7 +48,7 @@ if(BUILD_TESTING)
     find_program(SAMTOOLS_EXECUTABLE samtools)
     find_program(BAM_SEEK_SH_EXECUTABLE sh)
     if(SAMTOOLS_EXECUTABLE)
-        foreach(fixture IN ITEMS qc_fail viewer_b)
+        foreach(fixture IN ITEMS qc_fail viewer_b panel_grch37 panel_grch38)
             set(fixture_bam "${CMAKE_CURRENT_BINARY_DIR}/generated/${fixture}.bam")
             add_custom_command(
                 OUTPUT "${fixture_bam}" "${fixture_bam}.bai"
@@ -138,10 +138,13 @@ if(BAM_SEEK_BUILD_GUI)
     if(BUILD_TESTING)
         if(SAMTOOLS_EXECUTABLE)
             add_executable(bam_seek_gui_regression_tests tests/test_gui_regressions.cpp ${bam_seek_gui_sources})
-            add_dependencies(bam_seek_gui_regression_tests bam_seek_qc_fail_bam bam_seek_viewer_b_bam)
+            add_dependencies(bam_seek_gui_regression_tests bam_seek_qc_fail_bam bam_seek_viewer_b_bam
+                bam_seek_panel_grch37_bam bam_seek_panel_grch38_bam)
             target_compile_definitions(bam_seek_gui_regression_tests PRIVATE
                 BAM_SEEK_QC_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/qc_fail.bam"
-                BAM_SEEK_VIEWER_B_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/viewer_b.bam")
+                BAM_SEEK_VIEWER_B_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/viewer_b.bam"
+                BAM_SEEK_PANEL_GRCH37_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/panel_grch37.bam"
+                BAM_SEEK_PANEL_GRCH38_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/panel_grch38.bam")
             target_link_libraries(bam_seek_gui_regression_tests PRIVATE
                 bamseek::core Qt6::Concurrent Qt6::Network Qt6::Svg Qt6::Widgets)
             add_test(NAME bam_seek_gui_regression_tests COMMAND bam_seek_gui_regression_tests)

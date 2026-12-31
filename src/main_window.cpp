@@ -2103,6 +2103,14 @@ void MainWindow::start_run(const RunKind kind) {
         };
         const auto stopped = [&live] { return live->cancelled.load(); };
         const QString stopped_note = "calculation was stopped before this BAM was looked up";
+        std::vector<QString> panel_build_errors(source_count);
+        if (!panel_variants.empty()) {
+            for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
+                if (const auto error = disease_panel_build_error(engines[source_index]->sequences())) {
+                    panel_build_errors[source_index] = QString::fromStdString(*error);
+                }
+            }
+        }
         const auto skip_reason = [&](const VariantEvidence& current) -> QString {
             if (!skip_minimum || current.counts.alternate_molecules >= *skip_minimum) return {};
             if (current.counts.depth() == 0) {
@@ -2166,9 +2174,13 @@ void MainWindow::start_run(const RunKind kind) {
             }
         }
         for (const auto& query : panel_variants) {
-            // Disease-panel hotspots are always looked up in every BAM.
             const auto key = evidence_cache_key(query, filter_values);
             for (std::size_t source_index = 0; source_index < source_count; ++source_index) {
+                if (!panel_build_errors[source_index].isEmpty()) {
+                    post({source_index, VisualizationPanel::variant_key(query), std::nullopt, {}, true,
+                          panel_build_errors[source_index]});
+                    continue;
+                }
                 if (cached_evidence(source_index, key) != nullptr) continue;
                 if (const auto found = job_by_key[source_index].find(key); found != job_by_key[source_index].end()) {
                     auto& job = evidence_jobs[found->second];
@@ -2392,12 +2404,20 @@ void MainWindow::start_run(const RunKind kind) {
                 combined.result_bams.append(bam);
                 combined.result_variant_origins.push_back(item.origin);
             }
-            for (const auto& query : panel_variants) {
-                auto evidence = evidence_for(query, true);
-                if (!evidence) continue;
-                evidence->query = query;
-                combined.disease_panel_results.push_back(std::move(*evidence));
-                combined.disease_panel_result_bams.append(bam);
+            const auto& build_error = panel_build_errors[source_index];
+            if (build_error.isEmpty()) {
+                for (const auto& query : panel_variants) {
+                    auto evidence = evidence_for(query, true);
+                    if (!evidence) continue;
+                    evidence->query = query;
+                    combined.disease_panel_results.push_back(std::move(*evidence));
+                    combined.disease_panel_result_bams.append(bam);
+                }
+            } else {
+                combined.batch.errors.push_back(bam_label + "[Disease panel] " + build_error.toStdString());
+                for (const auto& query : panel_variants) {
+                    combined.failures.insert(VisualizationPanel::variant_key(query) + '\t' + bam, build_error);
+                }
             }
             for (std::size_t pair = 0; pair < phasing_pairs.size(); ++pair) {
                 auto& slot = phase_slots[source_index * phasing_pairs.size() + pair];

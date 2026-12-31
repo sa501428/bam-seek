@@ -1,7 +1,9 @@
 #pragma once
 
 #include <bamseek/query.hpp>
+#include <igv/records.hpp>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,5 +21,9 @@ struct DiseasePanelGroup {
 
 // Returns the unique genomic alleles that need evidence calculation.
 [[nodiscard]] std::vector<VariantQuery> unique_disease_panel_variants();
+
+// Missing chromosomes can be reported per hotspot. A different chromosome
+// length invalidates the panel coordinates for the entire BAM.
+[[nodiscard]] std::optional<std::string> disease_panel_build_error(const std::vector<igv::SequenceInfo>& sequences);
 
 }  // namespace bamseek

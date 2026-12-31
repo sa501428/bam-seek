@@ -18,6 +18,7 @@ a repeat than the query does, and (except shift_hom and shift_nomd) 20 REF reads
   shift_nomd - the same without MD tags: the reads cannot be resolved
   not_shift  - the "ALT" reads delete 6 different bases just left of the site
 The chr9 records cover an insertion boundary and a shifted panel deletion.
+The final synthetic cases exercise nearby unrelated gaps and a missing ALT fit.
 Usage: python3 tests/generate_indel_sam.py tests/data/indel_clips.sam"""
 import random, sys
 
@@ -118,6 +119,7 @@ def main():
         out.append(f"@SQ\tSN:{name}\tLN:{len(ref)}")
     shifted_header, shifted = shifted_reads()
     out += shifted_header
+    out.extend(f"@SQ\tSN:{name}\tLN:1000" for name in ("delins_nearby", "delins_shifted_nearby", "long_ref_only"))
     out.append("@SQ\tSN:chr9\tLN:141213431")
     # A>AT at 100 requires the right flank for REF. For the shifted NOTCH1
     # deletion, only the MD tag supplies the deleted AG after filtering.
@@ -155,6 +157,19 @@ def main():
         change = f"{ref[P]}>{ref[P]}{ins}" if shift > 0 else f"{ref[P]}{ins}>{ref[P]}"
         print(f"{name}: anchor {name}:{P + 1} {change}  reads alt={truth['alt']} ref={truth['ref']}")
     out += shifted
+    # Exact and shifted A>CC alleles remain identifiable despite an unrelated nearby gap.
+    for contig, cigar, ref, alt in (
+        ("delins_nearby", "10M1I6M1I14M", "GTAATGGTTAACATACCAATGGCCTTGTAC", "GTAATGGTTCCACATACGCAATGGCCTTGTAC"),
+        ("delins_shifted_nearby", "7M1D6M1I16M", "TATACTACGACCCCCTCTGGGGCAGTTGCG", "TATACTAGCCCCCCCTCTGGGGCAGTTGCG"),
+    ):
+        out.append(f"{contig}_ref\t0\t{contig}\t91\t60\t30M\t*\t0\t0\t{ref}\t{'I' * len(ref)}")
+        out.append(f"{contig}_alt\t0\t{contig}\t91\t60\t{cigar}\t*\t0\t0\t{alt}\t{'I' * len(alt)}")
+        if contig == "delins_nearby":
+            # The isolated nearby insertion cannot prove REF or ALT for A>CC.
+            other = ref[:16] + "G" + ref[16:]
+            out.append(f"delins_nearby_other\t0\t{contig}\t91\t60\t16M1I14M\t*\t0\t0\t{other}\t{'I' * len(other)}")
+    # One read spells out the entire REF allele, with no known bases left to fit ALT.
+    out.append(f"long_ref_only\t0\tlong_ref_only\t100\t60\t101M\t*\t0\t0\tA{'C' * 100}\t{'I' * 101}")
     open(sys.argv[1], "w").write("\n".join(out) + "\n")
 
 main()

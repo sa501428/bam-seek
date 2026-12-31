@@ -128,6 +128,9 @@ int main() {
     check_shifted(engine, "shift_hom", 1005, "TT", "T", 20, 0, 0);
     check_shifted(engine, "shift_nomd", 1005, "TT", "T", 0, 0, 20);  // Unknown deleted base: not REF.
     check_shifted(engine, "not_shift", 1002, "TCATGAA", "T", 0, 20, 0);   // A different deletion; its anchor base is gone.
+    check_shifted(engine, "delins_nearby", 99, "A", "CC", 1, 1, 1);
+    check_shifted(engine, "delins_shifted_nearby", 99, "A", "CC", 1, 1, 0);
+    check_shifted(engine, "long_ref_only", 99, "A" + std::string(100, 'C'), "A", 0, 1, 0);
     const bamseek::VariantQuery insertion{"boundary", "chr9", 99, "A", "AT"};
     const bamseek::VariantQuery notch{"shifted panel deletion", "chr9", 139390647, "CAG", "C"};
     const auto boundary = engine.evaluate({insertion, notch}, {});

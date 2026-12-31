@@ -4,6 +4,7 @@
 #include <bamseek/visualization_panel.hpp>
 
 #include <QApplication>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QLabel>
 #include <QPlainTextEdit>
@@ -281,6 +282,49 @@ struct GuiRegressionTests {
         panel.set_variant_sets({{"entered", "Entered", {}, 0, {variant}}}, true);
         expect(panel.variants_->topLevelItem(0)->child(0)->text(2) == "0.0%", "viewer list hid a genuine zero VAF");
     }
+    static void finish(MainWindow& window) {
+        QElapsedTimer timer;
+        timer.start();
+        do QCoreApplication::processEvents(QEventLoop::AllEvents, 20); while (window.busy() && timer.elapsed() < 10000);
+        QCoreApplication::processEvents();
+        expect(!window.busy(), "a BAM or calculation did not finish");
+    }
+
+    static void disease_panel_build() {
+        MainWindow window;
+        window.start_bam_preparation({BAM_SEEK_PANEL_GRCH37_BAM, BAM_SEEK_PANEL_GRCH38_BAM}, true);
+        finish(window);
+        expect(window.loaded_engines_.size() == 2, "the build-check fixtures did not load");
+        if (window.loaded_engines_.size() != 2) return;
+
+        const VariantQuery hotspot{"JAK2", "9", 5073769, "G", "T"};
+        const auto check_panel = [&] {
+            window.run_disease_panel();
+            finish(window);
+            expect(!window.disease_panel_result_bam_paths_.contains(BAM_SEEK_PANEL_GRCH38_BAM),
+                   "the panel returned evidence from a GRCh38 BAM");
+            const auto failure = window.disease_panel_failures_.value(VisualizationPanel::variant_key(hotspot)
+                                                                      + '\t' + BAM_SEEK_PANEL_GRCH38_BAM);
+            expect(failure.contains("GRCh37/hg19") && failure.contains("138394717"),
+                   "the rejected BAM did not get a genome-build explanation");
+            for (std::size_t i = 0; i < window.disease_panel_results_.size(); ++i) {
+                const auto& evidence = window.disease_panel_results_[i];
+                if (evidence.query.position == hotspot.position && evidence.counts.alternate_reads == 1
+                    && window.disease_panel_result_bam_paths_[static_cast<qsizetype>(i)] == BAM_SEEK_PANEL_GRCH37_BAM) return;
+            }
+            expect(false, "rejecting the GRCh38 BAM blocked the valid GRCh37 hotspot result");
+        };
+        check_panel();
+        expect(!window.evidence_cache_.contains(BAM_SEEK_PANEL_GRCH38_BAM), "the panel queried the GRCh38 BAM");
+
+        // A custom query runs in either BAM and caches the ALT evidence at the panel coordinate.
+        window.current_query_text_->setPlainText("chr9 5073770 G T");
+        window.run_queries();
+        finish(window);
+        expect(window.evidence_cache_.contains(BAM_SEEK_PANEL_GRCH38_BAM), "the GRCh38 variant did not reach the cache");
+        expect(window.last_batch_.results.size() == 2, "the build guard blocked an entered-variant query");
+        check_panel();
+    }
 };
 
 }  // namespace bamseek
@@ -302,6 +346,7 @@ int main(int argc, char** argv) {
     bamseek::GuiRegressionTests::card_vafs();
     bamseek::GuiRegressionTests::table_vafs();
     bamseek::GuiRegressionTests::viewer_vafs();
+    bamseek::GuiRegressionTests::disease_panel_build();
     if (bamseek::GuiRegressionTests::failures != 0) return EXIT_FAILURE;
     std::cout << "GUI regression tests passed\n";
     return EXIT_SUCCESS;

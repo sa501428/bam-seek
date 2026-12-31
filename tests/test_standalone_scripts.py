@@ -48,6 +48,9 @@ def main():
         "shift_hom 1006 TT T": (20, 0, 0),
         "shift_nomd 1006 TT T": (0, 0, 20),
         "not_shift 1003 TCATGAA T": (0, 20, 0),  # A different deletion; its anchor base is gone.
+        "delins_nearby 100 A CC": (1, 1, 1),
+        "delins_shifted_nearby 100 A CC": (1, 1, 0),
+        f"long_ref_only 100 A{'C' * 100} A": (0, 1, 0),
     }
     # The first two are one variant, so they go in separate lists to count both spellings.
     for spellings in (list(shifted)[:1], list(shifted)[1:]):
