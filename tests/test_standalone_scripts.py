@@ -62,6 +62,11 @@ def check_alleles():
     found = {(row["ref"], row["alt"]): (row["alt_reads"], row["ref_reads"], row["other_reads"]) for row in replaced}
     assert found == {("ACCC", "ATTT"): ("3", "4", "0"), ("A", "ATTT"): ("0", "4", "3"),
                      ("C", "CTTT"): ("0", "4", "0"), ("ACCC", "A"): ("0", "4", "3")}, found
+    # Two read groups reuse the same read names, one with REF and one with ALT.
+    Path("shared.txt").write_text("shared 100 A T\n")
+    for mode in ("read-name", "auto", "MI"):
+        _, (shared,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "shared.txt", "--molecule-tag", mode)
+        assert (shared["ref_molecules"], shared["alt_molecules"], shared["molecule_vaf"]) == ("2", "2", "0.5"), shared
     _, tagged, _, _ = run("bam_seek_report", *args, "--molecule-tag", "MI")
     assert tagged[5]["ref_molecules"] == tagged[5]["alt_molecules"] == "1", tagged[5]
     _, relaxed, _, _ = run("bam_seek_report", *args, "--min-baseq", "0")

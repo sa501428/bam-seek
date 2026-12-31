@@ -750,7 +750,12 @@ molecule_key <- function(read, tag, index) {
     }
     return(list(id = value, missing_tag = FALSE))
   }
-  id <- if (nzchar(read$name) && read$name != "*") paste0("pair|", read$name) else paste0("read|", index)
+  # Read names are unique only within a read group: merged BAMs can reuse them.
+  id <- if (nzchar(read$name) && read$name != "*") {
+    paste0("pair|", read$name, " RG=", tag_value(read, "RG"))
+  } else {
+    paste0("read|", index)
+  }
   list(id = id, missing_tag = nzchar(tag))
 }
 

@@ -1176,11 +1176,41 @@ bool has_read_name(const igv::Alignment& alignment) {
     return !alignment.name.empty() && alignment.name != "*";
 }
 
-bool proper_mates(const igv::Alignment& left, const igv::Alignment& right) {
+// Read names are unique only within a read group: merged BAMs can reuse them.
+// A read name has no spaces, so the key cannot match another name.
+std::string template_key(const igv::Alignment& alignment) {
+    const auto read_group = tag_value(alignment, "RG");
+    return "pair|" + alignment.name + (read_group ? " RG=" + *read_group : std::string{});
+}
+
+bool same_template(const igv::Alignment& left, const igv::Alignment& right) {
+    return has_read_name(left) && left.name == right.name && tag_value(left, "RG") == tag_value(right, "RG");
+}
+
+// Opposite mates of one template that are flagged as a proper pair, wherever
+// their mate fields point.
+bool opposite_mates(const igv::Alignment& left, const igv::Alignment& right) {
     constexpr auto proper = flag_paired | flag_proper_pair;
-    if (!has_read_name(left) || left.name != right.name || (left.flags & right.flags & proper) != proper) return false;
+    if ((left.flags & right.flags & proper) != proper || !same_template(left, right)) return false;
     return ((left.flags & flag_first_mate) && (right.flags & flag_second_mate))
         || ((left.flags & flag_second_mate) && (right.flags & flag_first_mate));
+}
+
+// The two alignments must also point at each other. Otherwise they may be
+// different templates with one name, or alternate placements of a pair. Only a
+// supplementary alignment is linked one way: it points at the primary mate,
+// which points back at the primary line of the split read.
+bool proper_mates(const igv::Alignment& left, const igv::Alignment& right) {
+    if (!opposite_mates(left, right)) return false;
+    const auto points_at = [](const igv::Alignment& from, const igv::Alignment& to) {
+        return from.mate && from.mate->contig == to.interval.contig && from.mate->start == to.interval.start;
+    };
+    const auto line = [](const igv::Alignment& alignment) {
+        return alignment.flags & (flag_secondary | flag_supplementary);
+    };
+    if (line(left) == flag_supplementary && line(right) == 0) return points_at(left, right);
+    if (line(right) == flag_supplementary && line(left) == 0) return points_at(right, left);
+    return points_at(left, right) && points_at(right, left);
 }
 
 // HTSlib returns the same records in file order for overlapping windows.
@@ -1268,7 +1298,7 @@ VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const Varia
         if (molecule_id.empty()) {
             if (!selected_tag.empty()) ++evidence.reads_missing_molecule_tag;
             if (has_read_name(alignment)) {
-                molecule_id = "pair|" + alignment.name;
+                molecule_id = template_key(alignment);
                 used_fragment_fallback = true;
             } else {
                 // Even identical records may be distinct anonymous reads.
@@ -1494,7 +1524,7 @@ PhaseEvidence EvidenceEngine::phase_pair(
         const auto record = record_keys[static_cast<std::size_t>(called.locus)](*called.alignment);
         if (molecule_id.empty()) {
             if (!selected_tag.empty()) ++evidence.reads_missing_molecule_tag;
-            molecule_id = has_read_name(*called.alignment) ? "pair|" + called.alignment->name : "record|" + record;
+            molecule_id = has_read_name(*called.alignment) ? template_key(*called.alignment) : "record|" + record;
             used_fragment_fallback = true;
         }
         auto& calls = molecule_calls[molecule_id];
@@ -1508,32 +1538,61 @@ PhaseEvidence EvidenceEngine::phase_pair(
         return allele == Allele::reference || allele == Allele::alternate;
     };
     bool fragments_disagree = false;
+    bool mates_mismatched = false;
     for (const auto& [identifier, calls] : molecule_calls) {
         (void)identifier;
         // Call both loci in each physically linked fragment first, and only then
         // let the fragments that share a tag vote, each with its pair of alleles.
         // Votes at one locus at a time could join alleles of different fragments.
-        const auto linked = [](const PhaseCall& a, const PhaseCall& b) {
-            return a.alignment_record == b.alignment_record || proper_mates(*a.alignment, *b.alignment);
+        struct Observation {
+            const PhaseCall* call{};
+            std::size_t locus{};
         };
-        std::map<std::string, std::array<std::vector<Allele>, 2>> fragments;
-        const auto add_linked = [&](const auto& observations, const auto& partners, const std::size_t locus) {
-            for (const auto& observation : observations) {
-                if (std::none_of(partners.begin(), partners.end(), [&](const auto& partner) {
-                        return linked(observation, partner);
-                    })) continue;
-                const auto fragment = has_read_name(*observation.alignment)
-                    ? "pair|" + observation.alignment->name : "record|" + observation.alignment_record;
-                fragments[fragment][locus].push_back(observation.allele);
+        std::map<std::string, std::vector<Observation>> templates;
+        const auto add_observations = [&](const std::vector<PhaseCall>& observations, const std::size_t locus) {
+            for (const auto& call : observations) {
+                templates[has_read_name(*call.alignment) ? template_key(*call.alignment)
+                                                         : "record|" + call.alignment_record].push_back({&call, locus});
             }
         };
-        add_linked(calls.first, calls.second, 0);
-        add_linked(calls.second, calls.first, 1);
+        add_observations(calls.first, 0);
+        add_observations(calls.second, 1);
+        // One name can still cover several fragments: alternate placements, or
+        // a merged BAM without read groups. Follow the links between its reads.
+        std::vector<std::array<std::vector<Allele>, 2>> fragments;
+        for (auto& [name, remaining] : templates) {
+            (void)name;
+            const auto& reads = remaining;
+            const bool mates_expected = std::any_of(reads.begin(), reads.end(), [&](const Observation& a) {
+                return a.locus == 0 && std::any_of(reads.begin(), reads.end(), [&](const Observation& b) {
+                    return b.locus == 1 && opposite_mates(*a.call->alignment, *b.call->alignment);
+                });
+            });
+            bool template_linked = false;
+            while (!remaining.empty()) {
+                std::vector<Observation> fragment{remaining.back()};
+                remaining.pop_back();
+                for (std::size_t index = 0; index < fragment.size(); ++index) {
+                    const auto& read = *fragment[index].call;
+                    const auto linked = std::partition(remaining.begin(), remaining.end(), [&](const Observation& other) {
+                        return read.alignment_record != other.call->alignment_record
+                            && !proper_mates(*read.alignment, *other.call->alignment);
+                    });
+                    fragment.insert(fragment.end(), linked, remaining.end());
+                    remaining.erase(linked, remaining.end());
+                }
+                std::array<std::vector<Allele>, 2> alleles;
+                for (const auto& observation : fragment) alleles[observation.locus].push_back(observation.call->allele);
+                if (alleles[0].empty() || alleles[1].empty()) continue;
+                template_linked = true;
+                fragments.push_back(std::move(alleles));
+            }
+            mates_mismatched = mates_mismatched || (mates_expected && !template_linked);
+        }
         using AllelePair = std::pair<Allele, Allele>;
         constexpr AllelePair uninformative{Allele::other, Allele::other};
         std::map<AllelePair, int> votes;
-        for (const auto& [fragment, alleles] : fragments) {
-            (void)fragment;
+        for (const auto& alleles : fragments) {
             const AllelePair pair{consensus_allele(alleles[0]), consensus_allele(alleles[1])};
             ++votes[is_informative_allele(pair.first) && is_informative_allele(pair.second) ? pair : uninformative];
         }
@@ -1572,11 +1631,13 @@ PhaseEvidence EvidenceEngine::phase_pair(
         if (fragments_disagree) {
             evidence.direct_phasing_possible = true;
             evidence.classification = PhaseClassification::indeterminate;
-            evidence.reason = "Linked fragments that share a molecule tag disagree about the phase.";
+            evidence.reason = "Linked fragments that share a molecule tag or read name disagree about the phase.";
             return evidence;
         }
         evidence.classification = PhaseClassification::too_far_apart;
-        evidence.reason = "No high-quality molecule directly observed both variant positions.";
+        evidence.reason = mates_mismatched
+            ? "Mates cover both variant positions, but their mate coordinates do not match each other, so they were not linked."
+            : "No high-quality molecule directly observed both variant positions.";
         return evidence;
     }
 
@@ -1698,17 +1759,17 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
                     || alignment.mate->contig != resolved.front().contig
                     || alignment.mate->start < interval_start || alignment.mate->start >= interval_end
                     || (alignment.flags & (flag_paired | flag_proper_pair)) != (flag_paired | flag_proper_pair)) continue;
-                const auto mate_query_key = alignment.name + '|' + std::to_string(alignment.mate->start);
+                const auto mate_query_key = template_key(alignment) + '\t' + std::to_string(alignment.interval.start)
+                    + '|' + std::to_string(alignment.mate->start);
                 if (!queried_mates.insert(mate_query_key).second) continue;
                 check_cancel();
-                const auto read_name = alignment.name;
-                const auto read_flags = alignment.flags;
-                const auto mate_contig = alignment.mate->contig;
                 const auto mate_start = alignment.mate->start;
-                for (auto mate : reader_->get({mate_contig, mate_start, mate_start + 1})) {
-                    const bool opposite_mates = ((read_flags & flag_first_mate) != 0 && (mate.flags & flag_second_mate) != 0)
-                        || ((read_flags & flag_second_mate) != 0 && (mate.flags & flag_first_mate) != 0);
-                    if (mate.name != read_name || !opposite_mates || !include_alignment(mate, filters)) continue;
+                auto mates = reader_->get({alignment.mate->contig, mate_start, mate_start + 1});
+                std::erase_if(mates, [&](const auto& mate) {
+                    return !proper_mates(alignment, mate) || !include_alignment(mate, filters);
+                });
+                // Adding to alignments invalidates the reference to this one.
+                for (auto& mate : mates) {
                     if (seen_alignments.insert(mate.raw_record).second) alignments.push_back(std::move(mate));
                 }
             }
@@ -1722,7 +1783,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
                 if (key.empty()) {
                     const bool proper_pair = has_read_name(alignment)
                         && (alignment.flags & (flag_paired | flag_proper_pair)) == (flag_paired | flag_proper_pair);
-                    key = proper_pair ? "pair|" + alignment.name : "record|" + std::to_string(&alignment - alignments.data());
+                    key = proper_pair ? template_key(alignment) : "record|" + std::to_string(&alignment - alignments.data());
                 }
                 round_groups[key].push_back(&alignment);
             }
@@ -1819,7 +1880,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
             if (!selected_tag.empty()) ++reads_missing_tag;
             const bool proper_pair = has_read_name(alignment)
                 && (alignment.flags & (flag_paired | flag_proper_pair)) == (flag_paired | flag_proper_pair);
-            molecule_id = proper_pair ? "pair|" + alignment.name : "record|" + std::to_string(&alignment - alignments.data());
+            molecule_id = proper_pair ? template_key(alignment) : "record|" + std::to_string(&alignment - alignments.data());
             used_fragment_fallback = true;
         }
         grouped_alignments[molecule_id].push_back(&alignment);

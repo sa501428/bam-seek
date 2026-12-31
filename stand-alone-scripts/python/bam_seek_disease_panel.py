@@ -580,7 +580,8 @@ def count_variant(reads, variant, options):
             if tag:
                 counts["reads_missing_molecule_tag"] += 1
             if read.name and read.name != "*":
-                key = f"pair|{read.name}"
+                # Read names are unique only within a read group: merged BAMs can reuse them.
+                key = f"pair|{read.name} RG={read.tags.get('RG', '')}"
             else:
                 key = f"read|{index}"
                 anonymous = True

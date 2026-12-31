@@ -172,6 +172,31 @@ void check_evidence_boundaries() {
         const auto majority = engine.phase_pair({"first", "majority", 99, "A", "T"}, {"second", "majority", 199, "A", "T"}, filters);
         expect(majority.counts.alternate_alternate == (raw ? 4 : 2) && majority.counts.reference_reference == (raw ? 2 : 0),
                "most fragments of a tag must decide its phase");
+        // Read groups and mate coordinates separate templates that share a name.
+        const auto merged = engine.phase_pair({"first", "merged", 99, "A", "T"}, {"second", "merged", 199, "A", "T"}, filters);
+        expect(merged.counts.informative_molecules() == 0 && !merged.direct_phasing_possible,
+               "templates from two read groups were linked by their name");
+        const auto shared = engine.evaluate({bamseek::VariantQuery{"shared", "shared", 99, "A", "T"}}, filters);
+        const auto& lanes = std::get<bamseek::VariantEvidence>(shared.results.at(0)).counts;
+        expect(lanes.reference_molecules == 2 && lanes.alternate_molecules == 2 && lanes.other_molecules == 0,
+               "templates from two read groups were counted as one molecule");
+        const auto alias = engine.phase_pair({"first", "alias", 99, "A", "T"}, {"second", "alias", 199, "A", "T"}, filters);
+        expect(alias.counts.informative_molecules() == 0 && alias.counts.noninformative_molecules == 2
+               && alias.classification == bamseek::PhaseClassification::indeterminate,
+               "two fragments with one name were joined into a cis molecule");
+        auto optional = filters;
+        optional.include_secondary = optional.include_supplementary = true;
+        const auto placement = engine.phase_pair({"first", "placement", 99, "A", "T"},
+                                                 {"second", "placement", 199, "A", "T"}, optional);
+        expect(placement.counts.informative_molecules() == 0 && placement.reason.find("mate coordinates") != std::string::npos,
+               "alternate placements of one pair were linked");
+        const auto split = engine.phase_pair({"first", "split", 99, "A", "T"}, {"second", "split", 199, "A", "T"}, optional);
+        expect(split.counts.alternate_alternate == 2, "a supplementary alignment was not linked to its mate");
+        const auto local_merged = engine.dev_local_phase({{"first", "local_merged", 99, "A", "T"},
+                                                          {"second", "local_merged", 124, "A", "T"}}, filters);
+        expect(local_merged.size() == 1 && local_merged.front().discovered_snps == 1
+               && local_merged.front().classification == bamseek::DevLocalPhaseClassification::unresolved,
+               "reads that are not each other's mates were linked through a rare marker");
     }
 }
 
