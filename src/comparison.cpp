@@ -115,6 +115,10 @@ std::string natural_list(const std::vector<std::string>& values) {
     return joined;
 }
 
+std::string location(const VariantQuery& query) {
+    return query.contig + ':' + std::to_string(query.position + 1) + ' ' + query.reference + '>' + query.alternate;
+}
+
 std::string annotated_name(const VariantQuery& query) {
     std::string label = query.gene;
     if (!query.coding_change.empty()) {
@@ -125,15 +129,13 @@ std::string annotated_name(const VariantQuery& query) {
         label += query.protein_change;
     }
     if (!label.empty()) return label;
-    return query.contig + ':' + std::to_string(query.position + 1) + ' '
-        + query.reference + '>' + query.alternate;
+    return location(query);
 }
 
 std::string phase_variant_name(const VariantQuery& query) {
     if (!query.coding_change.empty()) return query.coding_change;
     if (!query.protein_change.empty()) return query.protein_change;
-    return query.contig + ':' + std::to_string(query.position + 1) + ' '
-        + query.reference + '>' + query.alternate;
+    return location(query);
 }
 
 std::string variant_label(const VariantQuery& query) {
@@ -291,7 +293,7 @@ std::string unassessable_paragraph(
     std::vector<std::string> labels;
     for (const auto& variant : uncovered) labels.push_back(variant_label(variant.query));
     if (!labels.empty()) {
-        paragraph += " No reads in any previous sample from this patient cover the " + natural_list(labels) + ending(labels.size());
+        paragraph += " No usable reads in any previous sample from this patient cover the " + natural_list(labels) + ending(labels.size());
     }
     labels.clear();
     for (const auto& variant : unsupported) labels.push_back(unsupported_variant_item(variant));
@@ -342,7 +344,7 @@ std::string lost_paragraph(const std::vector<const ComparativeEvidence*>& varian
             + (detected_labels.size() > 1 ? " have" : " has") + " ALT evidence in the current sample.");
     }
     if (!uncovered_labels.empty()) {
-        sentences.push_back(opening("no") + " reads in the current sample cover the previously reported "
+        sentences.push_back(opening("no") + " usable reads in the current sample cover the previously reported "
             + mutations(uncovered_labels) + ", so " + (uncovered_labels.size() > 1 ? "they" : "it") + " could not be assessed.");
     }
     if (!unsupported_labels.empty()) {
@@ -356,6 +358,35 @@ std::string lost_paragraph(const std::vector<const ComparativeEvidence*>& varian
     std::string paragraph = "Historical variants not currently called —";
     for (const auto& sentence : sentences) paragraph += ' ' + sentence;
     return paragraph;
+}
+
+// Adds the position and alleles to the part of the annotation that names the variant.
+void add_location(VariantQuery& query) {
+    auto& name = !query.coding_change.empty() ? query.coding_change
+        : !query.protein_change.empty() ? query.protein_change : query.gene;
+    if (!name.empty()) name += " at " + location(query);
+}
+
+// Different variants can share a gene and coding change, as on two transcripts.
+// Returns the evidence with such names made distinct, or nothing if all are.
+std::vector<ComparativeEvidence> with_distinct_names(const std::vector<ComparativeEvidence>& evidence) {
+    const auto name = [](const ComparativeEvidence& item) { return uppercase(annotated_name(item.evidence.query)); };
+    std::map<std::string, std::vector<VariantQuery>> named;
+    bool repeated = false;
+    for (const auto& item : evidence) {
+        auto& variants = named[name(item)];
+        const auto& query = item.evidence.query;
+        if (std::none_of(variants.begin(), variants.end(), [&](const auto& other) { return same_annotated_variant(other, query); })) {
+            variants.push_back(query);
+        }
+        repeated = repeated || variants.size() > 1;
+    }
+    if (!repeated) return {};
+    auto renamed = evidence;
+    for (auto& item : renamed) {
+        if (named.at(name(item)).size() > 1) add_location(item.evidence.query);
+    }
+    return renamed;
 }
 
 }  // namespace
@@ -447,7 +478,9 @@ std::vector<ClassifiedVariant> classify_variants(
     return classified;
 }
 
-std::string comparison_narrative(const std::vector<ComparativeEvidence>& evidence) {
+std::string comparison_narrative(const std::vector<ComparativeEvidence>& submitted) {
+    const auto renamed = with_distinct_names(submitted);
+    const auto& evidence = renamed.empty() ? submitted : renamed;
     std::vector<RetrospectiveVariant> current_only;
     std::vector<const ComparativeEvidence*> lost_from_current;
     for (const auto& item : evidence) {
@@ -509,8 +542,13 @@ std::string phasing_narrative(const std::vector<ComparativePhaseEvidence>& evide
         const auto& phase = item.evidence;
         const auto sample = item.bam_is_current ? "current sample " : "historical sample ";
         const auto gene = phase.gene.empty() ? std::string("Unannotated") : phase.gene;
-        output << "\n" << sample << item.bam_name << ": " << gene << ' '
-               << phase_variant_name(phase.first) << " and " << phase_variant_name(phase.second) << ' ';
+        auto first = phase_variant_name(phase.first);
+        auto second = phase_variant_name(phase.second);
+        if (uppercase(first) == uppercase(second)) {
+            first += " at " + location(phase.first);
+            second += " at " + location(phase.second);
+        }
+        output << "\n" << sample << item.bam_name << ": " << gene << ' ' << first << " and " << second << ' ';
         switch (phase.classification) {
             case PhaseClassification::cis: output << "are in cis"; break;
             case PhaseClassification::trans: output << "are in trans"; break;

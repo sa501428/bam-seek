@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <variant>
+#include <vector>
 
 namespace {
 
@@ -235,7 +236,57 @@ void check_evidence_boundaries() {
         expect(local_merged.size() == 1 && local_merged.front().discovered_snps == 1
                && local_merged.front().classification == bamseek::DevLocalPhaseClassification::unresolved,
                "reads that are not each other's mates were linked through a rare marker");
+        // Each contig holds one molecule: fragments of one cell's transcript, a pair
+        // with an outdated mate position, or both strands of a duplex molecule.
+        for (const std::string contig : {"umi_cell", "umi_stale", "umi_duplex"}) {
+            for (const std::string tag : {"MI", "RX", "UB"}) {
+                auto by_tag = filters;
+                by_tag.molecule_tag = tag;
+                if (mode == bamseek::MoleculeMode::selected_tag
+                    && (contig == "umi_cell" ? tag != "UB" : contig == "umi_stale" ? tag != "RX" : tag == "UB")) continue;
+                const auto molecule = engine.evaluate({bamseek::VariantQuery{contig, contig, 99, "A", "T"}}, by_tag);
+                const auto linked = engine.phase_pair({"first", contig, 99, "A", "T"}, {"second", contig, 109, "A", "T"}, by_tag);
+                const int expected = raw && contig == "umi_cell" ? 3 : raw && contig == "umi_duplex" ? 2 : 1;
+                expect(std::get<bamseek::VariantEvidence>(molecule.results.at(0)).counts.alternate_molecules == expected
+                       && linked.counts.alternate_alternate == expected
+                       && (linked.classification == bamseek::PhaseClassification::cis) == (expected > 1),
+                       contig + ": one molecule was counted more than once by " + (raw ? "read name" : tag));
+            }
+        }
     }
+
+    // One wrong low-quality base inside a long allele must not remove the read,
+    // for either allele; a low-quality base at the junction must.
+    const std::vector<bamseek::VariantQuery> balanced{
+        {"deletion", "quality_del", 99, "GGTAAACCAGGTCTCTCCGCC", "G"},
+        {"insertion", "quality_ins", 99, "G", "GGATTACAGGCATCCGTAACT"},
+        {"delins", "quality_delins", 99, "GGTAAACCAGGTCTCT", "TG"}};
+    for (const auto& query : balanced) {
+        const auto batch = engine.evaluate({query}, {});
+        const auto& found = std::get<bamseek::VariantEvidence>(batch.results.at(0));
+        expect(found.counts.reference_reads == 2 && found.counts.alternate_reads == 2 && found.counts.other_reads == 0
+               && found.low_base_quality_alignments == 2, query.contig + ": base quality favored one allele");
+    }
+
+    // Reads of a similar allele are not ALT where a low-quality base hides the difference.
+    for (const auto& query : {bamseek::VariantQuery{"insertion", "relative_ins", 99, "G", "GGATTACAGGCATCCGTAACT"},
+                              bamseek::VariantQuery{"delins", "relative_delins", 99, "GG", "TGATTACAGGCATCCGTAACT"}}) {
+        const auto batch = engine.evaluate({query}, {});
+        const auto& counts = std::get<bamseek::VariantEvidence>(batch.results.at(0)).counts;
+        expect(counts.reference_reads == 2 && counts.alternate_reads == 0 && counts.other_reads == 3,
+               query.contig + ": reads of a similar allele were counted as ALT");
+    }
+
+    const auto same_base = engine.phase_pair({"first", "same_base", 99, "A", "C"}, {"second", "same_base", 99, "A", "T"}, {});
+    expect(same_base.classification == bamseek::PhaseClassification::indeterminate
+           && same_base.reason.find("The variants overlap.") == 0, "two alleles of one base: " + same_base.reason);
+    const bamseek::VariantQuery left{"first", "marker_trans", 99, "A", "T"};
+    const bamseek::VariantQuery right{"second", "marker_trans", 119, "A", "T"};
+    const auto contradicted = engine.dev_local_phase({left, right}, {});
+    expect(engine.phase_pair(left, right, {}).classification == bamseek::PhaseClassification::trans && contradicted.size() == 1
+           && contradicted.front().discovered_snps == 1
+           && contradicted.front().classification == bamseek::DevLocalPhaseClassification::unresolved,
+           "a rare marker outranked molecules that show trans");
 }
 
 }  // namespace

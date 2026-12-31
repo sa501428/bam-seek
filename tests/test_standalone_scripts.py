@@ -82,6 +82,32 @@ def check_alleles():
     Path("half.txt").write_text("plurality 150 A T\n")
     _, (half,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "half.txt", "--molecule-tag", "MI")
     assert (half["alt_reads"], half["alt_molecules"], half["other_molecules"], half["molecule_vaf"]) == ("8", "0", "2", "NA"), half
+    # One wrong low-quality base inside a long allele must not remove the read, for either
+    # allele; a low-quality base at the junction must.
+    Path("balance.txt").write_text("quality_del 100 GGTAAACCAGGTCTCTCCGCC G\nquality_ins 100 G GGATTACAGGCATCCGTAACT\n"
+                                   "quality_delins 100 GGTAAACCAGGTCTCT TG\n")
+    _, balance, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "balance.txt")
+    for row in balance:
+        assert [row[key] for key in ("ref_reads", "alt_reads", "other_reads", "low_base_quality_alignments")] == [
+            "2", "2", "0", "2"], row
+    # Reads of a similar allele are not ALT where a low-quality base hides the difference.
+    Path("relative.txt").write_text("relative_ins 100 G GGATTACAGGCATCCGTAACT\nrelative_delins 100 GG TGATTACAGGCATCCGTAACT\n")
+    _, relatives, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "relative.txt")
+    assert [[row[key] for key in ("ref_reads", "alt_reads", "other_reads")] for row in relatives] == [["2", "0", "3"]] * 2, relatives
+    # Each contig holds one molecule: fragments of one cell's transcript, a pair with an
+    # outdated mate position, or both strands of a duplex molecule.
+    for contig, tags in (("umi_cell", ("UB", "auto")), ("umi_stale", ("RX", "auto")), ("umi_duplex", ("MI", "RX", "auto"))):
+        Path("umi.txt").write_text(f"{contig} 100 A T\n")
+        for tag in tags:
+            _, (row,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "umi.txt", "--molecule-tag", tag)
+            assert (row["alt_molecules"], row["ref_molecules"], row["other_molecules"]) == ("1", "0", "0"), row
+    # Reads that were all filtered do not leave the position without reads.
+    Path("filtered.txt").write_text("G NM_1:c.5A>T umi_cell:100 A>T\nG NM_2:c.5A>T umi_cell:110 A>T\n")
+    for role, variants in (("--bam", "--current-variants"), ("--current-bam", "--historical-variants")):
+        _, (row, _), wording, _ = run("bam_seek_report", role, "alleles.bam", variants, "filtered.txt", "--min-mapq", "61")
+        assert row["filtered_alignments"] == "3" and "o usable reads in " in wording, wording
+        # Two transcripts can give different variants one gene and coding change.
+        assert "G c.5A>T at umi_cell:100 A>T and G c.5A>T at umi_cell:110 A>T" in wording, wording
     _, tagged, _, _ = run("bam_seek_report", *args, "--molecule-tag", "MI")
     assert tagged[5]["ref_molecules"] == tagged[5]["alt_molecules"] == "1", tagged[5]
     _, relaxed, _, _ = run("bam_seek_report", *args, "--min-baseq", "0")

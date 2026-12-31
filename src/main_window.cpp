@@ -2120,7 +2120,7 @@ void MainWindow::start_run(const RunKind kind) {
         const auto skip_reason = [&](const VariantEvidence& current) -> QString {
             if (!skip_minimum || current.counts.alternate_molecules >= *skip_minimum) return {};
             if (current.counts.depth() == 0) {
-                return QString("Skipped: no reads cover this position in %1, the current BAM of this run (fewer than %2 ALT "
+                return QString("Skipped: no usable reads cover this position in %1, the current BAM of this run (fewer than %2 ALT "
                                "molecules; see Settings)").arg(current_label, QString::number(*skip_minimum));
             }
             // Reads first, as everywhere else; molecules only beside ALT reads.

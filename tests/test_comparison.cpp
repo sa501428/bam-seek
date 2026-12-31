@@ -227,16 +227,16 @@ int main() {
         evidence(current_b, "old-E.bam", false, bamseek::VariantOrigin::current, 0, 0, 0),
         evidence(current_b, "old-F.bam", false, bamseek::VariantOrigin::current, 0, 0, 0),
     });
-    if (uncovered_narrative.find("An automated investigation in BAM-Seek does NOT identify the previously reported ASXL1 c.1934dupG (p.G646Wfs*12, 0/50 consensus reads) mutation. No reads in the current sample cover the previously reported TET2 c.5162T>G (p.L1721W) mutation, so it could not be assessed.") == std::string::npos
+    if (uncovered_narrative.find("An automated investigation in BAM-Seek does NOT identify the previously reported ASXL1 c.1934dupG (p.G646Wfs*12, 0/50 consensus reads) mutation. No usable reads in the current sample cover the previously reported TET2 c.5162T>G (p.L1721W) mutation, so it could not be assessed.") == std::string::npos
         || uncovered_narrative.find("No prior ALT reads observed") != std::string::npos
-        || uncovered_narrative.find("Not assessable in previous samples — No reads in any previous sample from this patient cover the NOTCH1 c.7330C>T (p.Q2444*) variant reported in the current sample, so whether it was present previously could not be assessed.") == std::string::npos) {
+        || uncovered_narrative.find("Not assessable in previous samples — No usable reads in any previous sample from this patient cover the NOTCH1 c.7330C>T (p.Q2444*) variant reported in the current sample, so whether it was present previously could not be assessed.") == std::string::npos) {
         std::cerr << "Uncovered-position wording failed\n" << uncovered_narrative << '\n';
         return EXIT_FAILURE;
     }
     const auto only_uncovered = bamseek::comparison_narrative({
         evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 0, 0),
     });
-    if (only_uncovered.find("Historical variants not currently called — On automated investigation in BAM-Seek, no reads in the current sample cover the previously reported TET2 c.5162T>G (p.L1721W) mutation, so it could not be assessed.") == std::string::npos) {
+    if (only_uncovered.find("Historical variants not currently called — On automated investigation in BAM-Seek, no usable reads in the current sample cover the previously reported TET2 c.5162T>G (p.L1721W) mutation, so it could not be assessed.") == std::string::npos) {
         std::cerr << "Uncovered-only wording failed\n" << only_uncovered << '\n';
         return EXIT_FAILURE;
     }
@@ -290,6 +290,21 @@ int main() {
         || partial.find("NOTCH1 c.7330C>T (0 ALT reads across 2 of 4 historical samples; 1300 total REF reads; not assessable in old-G.bam and old-H.bam).") == std::string::npos
         || partial.find("No prior ALT reads observed") != std::string::npos) {
         std::cerr << "Incomplete evidence wording failed\n" << unsupported << "\n\n" << partial << '\n';
+        return EXIT_FAILURE;
+    }
+
+    // Two transcripts can give different variants one gene and coding change.
+    const auto other_transcript = variant("NOTCH1", "c.7330C>T", "p.Q2444*", "chr9", 139390999);
+    const auto shared_name = bamseek::comparison_narrative({
+        evidence(current_b, "old-A.bam", false, bamseek::VariantOrigin::current, 2, 98, 1),
+        evidence(other_transcript, "old-A.bam", false, bamseek::VariantOrigin::current, 0, 80, 0)});
+    const auto located = [](const bamseek::VariantQuery& query) {
+        return "NOTCH1 c.7330C>T at " + query.contig + ':' + std::to_string(query.position + 1) + ' '
+            + query.reference + '>' + query.alternate + " (";
+    };
+    if (shared_name.find("old-A.bam: " + located(current_b)) == std::string::npos
+        || shared_name.find("in every historical sample for " + located(other_transcript)) == std::string::npos) {
+        std::cerr << "Variants that share a name were not told apart\n" << shared_name << '\n';
         return EXIT_FAILURE;
     }
 

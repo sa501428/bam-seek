@@ -156,11 +156,11 @@ parse_alignment <- function(line) {
   offsets <- lapply(aligned, function(i) seq_len(max(0L, min(sizes[i], length(sequence) - read_pos[i] + 1L))) - 1L)
   positions <- unlist(Map(`+`, ref_pos[aligned], offsets), use.names = FALSE)
   indices <- unlist(Map(`+`, read_pos[aligned], offsets), use.names = FALSE)
-  insertion_events <- which(ops == "I")
+  insertion_events <- which(ops == "I" & sizes > 0L)
   insertions <- insertion_events[read_pos[insertion_events] <= length(sequence) & ref_pos[insertion_events] > start]
   inserted <- lapply(insertions, function(i) {
     span <- seq.int(read_pos[i], min(length(sequence), read_pos[i] + sizes[i] - 1L))
-    list(sequence = paste(sequence[span], collapse = ""), quality = min(quality[span]))
+    list(sequence = sequence[span], quality = quality[span])
   })
   deletion <- which(ops %in% c("D", "N"))
   indels <- which(ops %in% c("D", "N") | (ops == "I" & ref_pos > start))
@@ -190,6 +190,14 @@ call <- function(allele, quality = 0) list(allele = allele, quality = quality)
 
 anchored <- function(query) startsWith(query$ref, query$alt) || startsWith(query$alt, query$ref)
 
+# Whether bases may be the expected ones: they differ only where the quality is below the
+# cutoff, and at least half of them pass it.
+agrees <- function(actual, quality, expected, min_baseq) {
+  if (length(actual) != length(expected)) return(FALSE)
+  usable <- quality >= min_baseq
+  sum(usable) * 2 >= length(expected) && all(actual[usable] == expected[usable] | expected[usable] == "N")
+}
+
 # Compare the read between aligned flanks with REF and ALT. When the aligner
 # shifts a gap, try the aligned positions beside gaps as alternative flanks.
 # Each flank can move independently of the other. The bases between such flanks
@@ -202,6 +210,10 @@ call_complex <- function(read, query, haplotypes) {
   end <- start + nchar(query$ref)
   context <- function(from, to) haplotypes$reference[from - window + seq_len(to - from)]
   bases <- list(alt = strsplit(query$alt, "", fixed = TRUE)[[1L]], ref = strsplit(query$ref, "", fixed = TRUE)[[1L]])
+  judged <- min(lengths(bases))
+  # The change in length already tells REF from ALT of a delins, so a low-quality base that
+  # differs does not rule out either.
+  min_baseq <- if (haplotypes$change == 0) -Inf else haplotypes$min_baseq
 
   compare <- function(left, first, right, last, allow_reference, need_other) {
     if (is.na(first) || is.na(last) || last <= first) return(call(""))
@@ -211,9 +223,13 @@ call_complex <- function(read, query, haplotypes) {
     for (allele in alleles) {
       before <- start - left - 1
       own <- before + seq_along(bases[[allele]])
-      if (all(between[own] == bases[[allele]]) &&
+      same_allele <- function(expected) agrees(between[own], read$quality[first + own], expected, min_baseq)
+      # ALT may not as well be another allele that more reads carry.
+      if (allele == "alt" && any(vapply(haplotypes$rivals, same_allele, logical(1L)))) next
+      if (same_allele(bases[[allele]]) &&
           sum(between[-own] != c(context(left + 1, start), context(end, right))) <= 1L) {
-        return(call(allele, min(read$quality[first + before - 1 + seq_len(length(own) + 2L)])))
+        # The bases on either side of the allele, and as many of its own as the shorter allele has.
+        return(call(allele, min(read$quality[first + before + c(0L, seq_len(judged), length(own) + 1L)])))
       }
     }
     if (need_other) call("other", min(read$quality[seq.int(first, last)])) else call("")
@@ -258,6 +274,11 @@ call_complex <- function(read, query, haplotypes) {
   called
 }
 
+# REF and ALT of an indel are judged on the qualities of the same number of bases, or
+# low-quality reads would be lost from one allele more often than from the other and VAF
+# would shift with the length of the indel: the last shared base, and the base that follows
+# it in the read (the first inserted base, the base after the deletion, or the next
+# reference base).
 call_cigar <- function(read, query) {
   start <- query$position - 1
   ref <- query$ref
@@ -271,7 +292,10 @@ call_cigar <- function(read, query) {
   first_quality <- if (is.na(first_base)) 0 else read$quality[read$indices[first_base]]
   bases <- segment(read, start, ref_size)
   inside <- which(read$insertion_anchors >= start & read$insertion_anchors <= anchor)
-  inserted_quality <- if (length(inside)) min(vapply(read$inserted[inside], `[[`, numeric(1L), "quality")) else Inf
+  inserted_quality <- if (length(inside)) min(vapply(read$inserted[inside], function(item) item$quality[1L], numeric(1L))) else Inf
+  quality_at <- function(positions) {
+    min(read$quality[read$indices[match(positions, read$positions, nomatch = 0L)]])
+  }
 
   if (ref_size == alt_size) {
     if (!nzchar(bases$sequence)) return(call("other", first_quality))
@@ -282,29 +306,68 @@ call_cigar <- function(read, query) {
 
   if (alt_size > ref_size) {
     index <- match(anchor, read$insertion_anchors)
+    insertion <- if (!is.na(index)) read$inserted[[index]]
+    expected <- strsplit(substring(alt, ref_size + 1L), "", fixed = TRUE)[[1L]]
     # An insertion beside a deletion replaces bases: a delins, not this insertion.
     if (bases$sequence == ref && !deleted_at(anchor + 1)) {
-      if (!is.na(index) && read$inserted[[index]]$sequence == substring(alt, ref_size + 1L)) {
-        return(call("alt", min(bases$quality, read$inserted[[index]]$quality)))
-      }
-      if (is.na(index)) {
+      if (identical(insertion$sequence, expected)) return(call("alt", min(quality_at(anchor), insertion$quality[1L])))
+      if (is.null(insertion)) {
         # REF support requires aligned bases on both sides of the junction.
-        right <- match(anchor + 1, read$positions)
-        if (is.na(right)) return(call(""))
-        return(call("ref", min(bases$quality, read$quality[read$indices[right]])))
+        if (!(anchor + 1) %in% read$positions) return(call(""))
+        return(call("ref", quality_at(c(anchor, anchor + 1))))
       }
     }
     quality <- if (bases$sequence == ref) bases$quality else first_quality
-    if (!is.na(index)) quality <- min(quality, read$inserted[[index]]$quality)
+    if (!is.null(insertion)) {
+      quality <- min(quality, insertion$quality[1L])
+      if (length(insertion$sequence) == length(expected) && any(insertion$sequence != expected)) {
+        # Low-quality bases alone cannot tell this insertion from ALT.
+        quality <- min(quality, max(insertion$quality[insertion$sequence != expected]))
+      }
+    }
     return(call("other", quality))
   }
 
   prefix <- segment(read, start, alt_size)
-  deletion <- any(read$delete_start == start + alt_size & read$delete_end == anchor + 1 & read$delete_op == "D")
-  if (prefix$sequence == alt && deletion && !is.finite(inserted_quality)) return(call("alt", prefix$quality))
-  if (bases$sequence == ref && !is.finite(inserted_quality)) return(call("ref", bases$quality))
+  last_shared <- start + alt_size - 1
+  deletion <- any(read$delete_start == last_shared + 1 & read$delete_end == anchor + 1 & read$delete_op == "D")
+  if (prefix$sequence == alt && deletion && !is.finite(inserted_quality)) {
+    return(call("alt", quality_at(c(last_shared, anchor + 1))))
+  }
+  if (bases$sequence == ref && !is.finite(inserted_quality)) {
+    return(call("ref", quality_at(c(last_shared, last_shared + 1))))
+  }
   quality <- if (bases$sequence == ref) bases$quality else if (prefix$sequence == alt) prefix$quality else first_quality
   call("other", min(quality, inserted_quality))
+}
+
+# Whether the read's insertion after the anchor may as well be another one of the same length
+# that more reads carry, since they differ in low-quality bases.
+may_be_rival <- function(read, query, haplotypes) {
+  index <- match(query$position + nchar(query$ref) - 2, read$insertion_anchors)
+  if (haplotypes$change < 0 || is.na(index)) return(FALSE)
+  insertion <- read$inserted[[index]]
+  own <- haplotypes$anchor + 1L + seq_len(haplotypes$change)
+  any(vapply(haplotypes$rivals, function(rival) {
+    rival$commoner && rival$net == haplotypes$change && rival$deleted == 0 && rival$index == haplotypes$anchor + 1 &&
+      agrees(insertion$sequence, insertion$quality, rival$bases[own], haplotypes$min_baseq)
+  }, logical(1L)))
+}
+
+# The ALT call of a read whose insertion differs from ALT only in low-quality bases, or
+# NULL. It may not as well be another insertion that more reads carry.
+low_quality_alternate <- function(read, query, haplotypes) {
+  change <- haplotypes$change
+  start <- query$position - 1
+  anchor <- start + nchar(query$ref) - 1
+  index <- match(anchor, read$insertion_anchors)
+  if (change < 0 || is.na(index) || any(read$delete_start <= anchor + 1 & anchor + 1 < read$delete_end) ||
+      segment(read, start, nchar(query$ref))$sequence != query$ref) return(NULL)
+  insertion <- read$inserted[[index]]
+  expected <- haplotypes$alternate[haplotypes$anchor + 1L + seq_len(change)]
+  if (!agrees(insertion$sequence, insertion$quality, expected, haplotypes$min_baseq) ||
+      may_be_rival(read, query, haplotypes)) return(NULL)
+  call("alt", min(read$quality[read$indices[match(anchor, read$positions)]], insertion$quality[1L]))
 }
 
 shifted_indel_call <- function(read, query, haplotypes) {
@@ -333,7 +396,8 @@ shifted_indel_call <- function(read, query, haplotypes) {
     bases <- haplotypes$alternate[indices + offset]
     known <- bases != "N"
     if (any(read$sequence[indices][known] != bases[known])) next
-    quality <- min(read$quality[indices])
+    # The two bases that call_cigar would judge at the submitted placement.
+    quality <- min(read$quality[c(junction, min(junction + 1, length(read$quality)))])
     if (all(known)) return(call("alt", quality))
     # Unknown reference bases: the read has some indel here, so it is not REF.
     if (is.null(unresolved)) unresolved <- call("other", quality)
@@ -354,12 +418,48 @@ deleted_bases <- function(read) {
        bases = strsplit(toupper(paste(runs, collapse = "")), "", fixed = TRUE)[[1L]])
 }
 
+# Whether two sequences are the same as far as both are known.
+agree <- function(left, right) length(left) == length(right) && all(left == right | left == "N" | right == "N")
+
+# For a delins with a longer ALT, the other alleles of its length that more reads spell out
+# than ALT. Only the first bases of a longer ALT are judged on their quality, so a read of a
+# similar allele could otherwise pass for ALT where they differ.
+rival_alleles <- function(reads, query, min_baseq) {
+  alt <- strsplit(query$alt, "", fixed = TRUE)[[1L]]
+  if (length(alt) <= nchar(query$ref)) return(list())
+  start <- query$position - 1
+  alleles <- unlist(lapply(reads, function(read) {
+    flanks <- read$indices[match(c(start - 1, start + nchar(query$ref)), read$positions)]
+    if (anyNA(flanks) || flanks[2L] - flanks[1L] - 1 != length(alt)) return(NULL)
+    own <- flanks[1L] + seq_along(alt)
+    bases <- ifelse(read$sequence[own] %in% c("A", "C", "G", "T") & read$quality[own] >= min_baseq, read$sequence[own], "N")
+    if (sum(bases == "N") * 2 <= length(bases)) paste(bases, collapse = "")
+  }))
+  if (!length(alleles)) return(list())
+  counts <- table(alleles)
+  alleles <- strsplit(names(counts), "", fixed = TRUE)
+  alternate_count <- 0
+  others <- list()
+  for (i in order(vapply(alleles, function(bases) sum(bases == "N"), numeric(1L)), names(counts), method = "radix")) {
+    known <- which(vapply(others, function(other) agree(other$bases, alleles[[i]]), logical(1L)))
+    if (agree(alleles[[i]], alt)) {
+      alternate_count <- alternate_count + counts[[i]]
+    } else if (length(known)) {
+      others[[known[1L]]]$count <- others[[known[1L]]]$count + counts[[i]]
+    } else {
+      others[[length(others) + 1L]] <- list(bases = alleles[[i]], count = counts[[i]])
+    }
+  }
+  lapply(Filter(function(other) other$count > alternate_count, others), `[[`, "bases")
+}
+
 # The local reference with each other insertion (or deletion) that the reads carry, its net
 # length, and whether more reads spell it out than ALT. Neighboring duplications, say, can
 # differ from each other by a single base, so a read of one fits the other far better than
 # REF. Much rarer ones may be errors. An insertion beside a deletion is one event: neither
-# is ALT by itself.
-rival_haplotypes <- function(reads, start, change, reference, alternate) {
+# is ALT by itself. Low-quality inserted bases are unknown (N), or each misread copy of ALT
+# would be a rival of its own.
+rival_haplotypes <- function(reads, start, change, reference, alternate, min_baseq) {
   events <- unlist(lapply(reads, function(read) {
     gaps <- which(read$indel_op != "N")
     if (!length(gaps)) return(NULL)
@@ -375,23 +475,43 @@ rival_haplotypes <- function(reads, start, change, reference, alternate) {
     index <- index[first]
     keep <- which((if (change > 0) size else deleted) >= 3 & index + size <= length(read$sequence) &
                     position > 0 & position < length(reference) - deleted)
-    inserted <- vapply(keep, function(i) paste(read$sequence[index[i] + seq_len(size[i])], collapse = ""), character(1L))
-    if (length(keep)) sprintf("%.0f|%.0f|%s", position[keep], deleted[keep], inserted)
+    inserted <- vapply(keep, function(i) {
+      own <- index[i] + seq_len(size[i])
+      bases <- ifelse(read$quality[own] >= min_baseq, read$sequence[own], "N")
+      if (sum(bases == "N") * 2 > length(own)) NA_character_ else paste(bases, collapse = "")
+    }, character(1L))
+    keep <- keep[!is.na(inserted)]
+    if (length(keep)) sprintf("%.0f|%.0f|%s", position[keep], deleted[keep], inserted[!is.na(inserted)])
   }))
   if (!length(events)) return(list())
   counts <- table(events)
   haplotypes <- Map(function(event, count) {
     index <- as.numeric(event[1L])
     deleted <- as.numeric(event[2L])
-    inserted <- if (!is.na(event[3L])) strsplit(event[3L], "", fixed = TRUE)[[1L]]
-    list(net = length(inserted) - deleted, count = count,
+    inserted <- if (!is.na(event[3L])) strsplit(event[3L], "", fixed = TRUE)[[1L]] else character()
+    list(index = index, deleted = deleted, inserted = inserted, net = length(inserted) - deleted, count = count,
          bases = c(head(reference, index), inserted, tail(reference, -(index + deleted))))
   }, strsplit(names(counts), "|", fixed = TRUE), as.vector(counts))
-  is_alternate <- vapply(haplotypes, function(rival) {
-    rival$net == change && all(rival$bases == alternate | rival$bases == "N" | alternate == "N")
-  }, logical(1L))
+  is_alternate <- vapply(haplotypes, function(rival) rival$net == change && agree(rival$bases, alternate), logical(1L))
   alternate_count <- sum(counts[is_alternate])
-  lapply(unname(haplotypes[!is_alternate & counts * 10 >= max(counts)]), function(rival) {
+  # Count each other event with the events that agree with it, best known bases first.
+  others <- unname(haplotypes[!is_alternate])
+  field <- function(name) vapply(others, `[[`, numeric(1L), name)
+  inserted <- vapply(others, function(rival) paste(rival$inserted, collapse = ""), character(1L))
+  unknown <- vapply(others, function(rival) sum(rival$inserted == "N"), numeric(1L))
+  rivals <- list()
+  for (rival in others[order(unknown, field("index"), field("deleted"), inserted, method = "radix")]) {
+    known <- which(vapply(rivals, function(other) {
+      other$index == rival$index && other$deleted == rival$deleted && agree(other$inserted, rival$inserted)
+    }, logical(1L)))
+    if (length(known)) {
+      rivals[[known[1L]]]$count <- rivals[[known[1L]]]$count + rival$count
+    } else {
+      rivals[[length(rivals) + 1L]] <- rival
+    }
+  }
+  commonest <- max(alternate_count, vapply(rivals, `[[`, numeric(1L), "count"))
+  lapply(Filter(function(rival) rival$count * 10 >= commonest, rivals), function(rival) {
     c(rival, list(commoner = rival$count > alternate_count))
   })
 }
@@ -433,7 +553,9 @@ local_haplotypes <- function(query, reads, min_baseq) {
   list(start = window_start, anchor = index + min(nchar(ref), nchar(alt)) - 1L, change = change,
        reference = reference, alternate = alternate, min_baseq = min_baseq,
        rivals = if (anchored(query) && abs(change) >= 3) {
-         rival_haplotypes(reads, window_start, change, reference, alternate)
+         rival_haplotypes(reads, window_start, change, reference, alternate, min_baseq)
+       } else if (!anchored(query)) {
+         rival_alleles(reads, query, min_baseq)
        })
 }
 
@@ -483,11 +605,13 @@ fit_indel <- function(read, haplotypes, near = TRUE) {
 
   ref_fit <- best_fit(haplotypes$reference, 0)
   alt_fit <- best_fit(haplotypes$alternate, c(0, change))
-  quality <- function(fit, width) {
-    positions <- fit[["offset"]] + indices
-    bases <- indices[positions >= anchor & positions < anchor + width]
-    if (!length(bases)) bases <- indices
-    min(read$quality[bases + 1L])
+  # The two bases on either side of a junction, as in call_cigar. REF of a deletion and ALT of
+  # an insertion have a second one, for a read that starts beyond the first. A read inside a
+  # long allele reaches neither, so two bases from its middle stand for it.
+  quality <- function(fit, second_junction) {
+    index <- c(c(anchor, second_junction) - fit[["offset"]], first + (last - first) %/% 2 - 1)
+    index <- index[index >= first & index + 1 < last][1L]
+    min(read$quality[index + 1:2])
   }
 
   if (min(ref_fit[["mismatches"]], alt_fit[["mismatches"]]) > max(3, length(indices) %/% 10)) {
@@ -515,9 +639,9 @@ fit_indel <- function(read, haplotypes, near = TRUE) {
     }, numeric(1L)))
     if (rival == alt_fit[["mismatches"]]) return(call(""))
     allele <- if (alt_fit[["mismatches"]] < rival) "alt" else "other"
-    return(call(allele, quality(alt_fit, if (change > 0) change + 1L else 2L)))
+    return(call(allele, quality(alt_fit, anchor + max(0, change))))
   }
-  if (ref_fit[["mismatches"]] < alt_fit[["mismatches"]]) return(call("ref", quality(ref_fit, 2L)))
+  if (ref_fit[["mismatches"]] < alt_fit[["mismatches"]]) return(call("ref", quality(ref_fit, anchor + max(0, -change))))
   # In a long repeat only bases farther away, where the read leaves it, can decide.
   if (near) fit_indel(read, haplotypes, near = FALSE) else call("")
 }
@@ -556,13 +680,17 @@ call_read <- function(read, query, haplotypes) {
   }
   if (!is.null(haplotypes) && !anchored(query)) return(call_complex(read, query, haplotypes))
   cigar <- call_cigar(read, query)
+  if (!is.null(haplotypes) && cigar$allele == "alt" && may_be_rival(read, query, haplotypes)) return(call(""))
   if (is.null(haplotypes) || cigar$allele == "alt") return(cigar)
   shifted <- shifted_indel_call(read, query, haplotypes)
   if (!is.null(shifted) && (shifted$allele == "alt" || cigar$allele == "ref")) return(shifted)
   if (abs(haplotypes$change) < 3) return(cigar)
   if (cigar$allele == "other") {
     if (any(read$insertion_anchors >= start & read$insertion_anchors < end) ||
-        any(read$delete_op == "D" & read$delete_start <= end & read$delete_end > start)) return(cigar)
+        any(read$delete_op == "D" & read$delete_start <= end & read$delete_end > start)) {
+      rescued <- low_quality_alternate(read, query, haplotypes)
+      return(if (is.null(rescued)) cigar else rescued)
+    }
   }
   fitted <- fit_indel(read, haplotypes)
   # A fitted reference cannot supply a missing insertion flank.
@@ -582,21 +710,65 @@ template_key <- function(read) {
   paste0("pair|", read$name, " RG=", tag_value(read, "RG"))
 }
 
+# The tag without the strand of a duplex molecule: before duplex consensus, MI ends in /A or
+# /B, and RX gives the two UMIs in opposite orders.
+molecule_tag <- function(read, tag) {
+  value <- tag_value(read, tag)
+  if (tag == "MI" && grepl("./[AB]$", value, useBytes = TRUE)) return(sub("/[AB]$", "", value, useBytes = TRUE))
+  if (tag == "RX" && grepl("^[^-]*-[^-]*$", value, useBytes = TRUE)) {
+    halves <- c(sub("-.*$", "", value, useBytes = TRUE), sub("^.*-", "", value, useBytes = TRUE))
+    return(paste(sort(halves, method = "radix"), collapse = "-"))
+  }
+  value
+}
+
 # The value of a tag for each template, leaving out those whose reads disagree.
-shared_tag <- function(reads, tag) {
-  values <- vapply(reads, tag_value, character(1L), tag = tag)
-  templates <- vapply(reads, template_key, character(1L))
+shared_tag <- function(reads, tag, templates) {
+  values <- vapply(reads, molecule_tag, character(1L), tag = tag)
   keep <- nzchar(values) & nzchar(templates)
   known <- unique(data.frame(template = templates[keep], value = values[keep], stringsAsFactors = FALSE))
   known <- known[!known$template %in% known$template[duplicated(known$template)], ]
   setNames(known$value, known$template)
 }
 
-# A read without the tag takes the tag of its template, from shared.
+# Where a read says its fragment lies.
+placement <- function(read) {
+  sprintf("%s:%.0f|%.0f", read$contig, min(read$start, read$mate_start), read$template_length)
+}
+
+# The placement of each template: the first of its reads' answers, primary alignments before
+# others, so that outdated mate fields or a supplementary alignment cannot split it.
+shared_placement <- function(reads, templates) {
+  extra <- vapply(reads, function(read) bitwAnd(read$flag, 256L + 2048L) != 0L, logical(1L))
+  start <- vapply(reads, function(read) min(read$start, read$mate_start), numeric(1L))
+  size <- vapply(reads, `[[`, numeric(1L), "template_length")
+  first <- order(extra, start, size)
+  first <- first[nzchar(templates[first]) & !duplicated(templates[first])]
+  setNames(vapply(reads[first], placement, character(1L)), templates[first])
+}
+
+# What the reads of each template share, for molecule_key: tags by template, and the
+# placement of each callable read.
+shared_tags <- function(reads, tag, callable_reads) {
+  templates <- vapply(reads, template_key, character(1L))
+  shared <- lapply(setNames(nm = unique(c(tag, "CB"))), function(name) shared_tag(reads, name, templates))
+  if (tag %in% c("RX", "UB")) {
+    placements <- shared_placement(reads, templates)[vapply(callable_reads, template_key, character(1L))]
+    unnamed <- is.na(placements)
+    placements[unnamed] <- vapply(callable_reads[unnamed], placement, character(1L))
+    shared$placement <- unname(placements)
+  }
+  shared
+}
+
+# A read without the tag takes the tag of its template, from shared. MI and a custom tag name
+# the molecule by themselves, and so do the cell and UMI of CB and UB: the fragments of one
+# tagged transcript start at different positions. RX, or UB without a CB, is a bare UMI that
+# unrelated fragments can share, so it counts together with the position of the fragment.
 molecule_key <- function(read, tag, index, shared) {
   template <- template_key(read)
   find <- function(name) {
-    value <- tag_value(read, name)
+    value <- molecule_tag(read, name)
     if (nzchar(value) || !nzchar(template)) return(value)
     value <- shared[[name]][template]
     if (is.na(value)) "" else unname(value)
@@ -604,12 +776,11 @@ molecule_key <- function(read, tag, index, shared) {
   value <- if (nzchar(tag)) find(tag) else ""
   missing_tag <- nzchar(tag) && !nzchar(tag_value(read, tag))
   if (nzchar(value)) {
-    if (tag %in% c("RX", "UB")) {
-      value <- sprintf("%s|%s:%.0f|%.0f", value, read$contig, min(read$start, read$mate_start), read$template_length)
-      if (tag == "UB") {
-        cell <- find("CB")
-        value <- paste(if (nzchar(cell)) cell else "no-CB", value, sep = "|")
-      }
+    cell <- if (tag == "UB") find("CB") else ""
+    if (nzchar(cell)) {
+      value <- paste(cell, value, sep = "|")
+    } else if (tag %in% c("RX", "UB")) {
+      value <- paste(value, shared$placement[index], sep = "|")
     }
     return(list(id = value, missing_tag = missing_tag, fallback = FALSE))
   }
@@ -666,7 +837,7 @@ count_variant <- function(reads, query, options) {
       }
     }
   }
-  shared <- if (nzchar(tag)) sapply(unique(c(tag, "CB")), function(name) shared_tag(reads, name), simplify = FALSE)
+  shared <- if (nzchar(tag)) shared_tags(reads, tag, callable_reads)
   keys <- lapply(seq_along(callable_reads), function(i) molecule_key(callable_reads[[i]], tag, i, shared))
   anonymous <- any(vapply(keys, function(key) startsWith(key$id, "read|"), logical(1L)))
   counts["reads_missing_molecule_tag"] <- sum(vapply(keys, `[[`, logical(1L), "missing_tag"))

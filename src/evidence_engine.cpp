@@ -203,7 +203,7 @@ std::size_t reader_handle_limit(const igv::Resource& resource) {
 struct ReadLayout {
     struct Insertion {
         std::string sequence;
-        int minimum_quality{};
+        std::vector<int> qualities;
     };
     struct Deletion {
         igv::GenomicInterval interval;
@@ -233,19 +233,18 @@ ReadLayout layout_for(const igv::Alignment& alignment) {
                 read_position += length;
                 break;
             case 'I':
-                if (read_position < alignment.sequence.size() && reference_position > alignment.interval.start) {
+                if (length > 0 && read_position < alignment.sequence.size() && reference_position > alignment.interval.start) {
                     auto sequence = alignment.sequence.substr(read_position, length);
                     std::transform(sequence.begin(), sequence.end(), sequence.begin(), [](unsigned char c) {
                         return static_cast<char>(std::toupper(c));
                     });
-                    int minimum_quality = std::numeric_limits<int>::max();
+                    std::vector<int> qualities;
                     for (std::size_t i = 0; i < length; ++i) {
-                        const int quality = read_position + i < alignment.qualities.size()
+                        qualities.push_back(read_position + i < alignment.qualities.size()
                             ? static_cast<int>(static_cast<unsigned char>(alignment.qualities[read_position + i])) - 33
-                            : 0;
-                        minimum_quality = std::min(minimum_quality, quality);
+                            : 0);
                     }
-                    layout.insertions_after[reference_position - 1] = {std::move(sequence), minimum_quality};
+                    layout.insertions_after[reference_position - 1] = {std::move(sequence), std::move(qualities)};
                 }
                 read_position += length;
                 break;
@@ -283,11 +282,12 @@ std::optional<int> covered_quality(const ReadLayout& layout, const std::int64_t 
     return minimum_quality == std::numeric_limits<int>::max() ? std::optional<int>{} : minimum_quality;
 }
 
+// The lowest quality among the first bases of the insertions after these positions.
 std::optional<int> insertion_quality(const ReadLayout& layout, const std::int64_t first_anchor, const std::int64_t last_anchor) {
     int minimum_quality = std::numeric_limits<int>::max();
     for (auto insertion = layout.insertions_after.lower_bound(first_anchor);
          insertion != layout.insertions_after.end() && insertion->first <= last_anchor; ++insertion) {
-        minimum_quality = std::min(minimum_quality, insertion->second.minimum_quality);
+        minimum_quality = std::min(minimum_quality, insertion->second.qualities.front());
     }
     return minimum_quality == std::numeric_limits<int>::max() ? std::optional<int>{} : minimum_quality;
 }
@@ -312,7 +312,25 @@ bool anchored_or_single_base(const VariantQuery& query) {
         || query.reference.starts_with(query.alternate) || query.alternate.starts_with(query.reference);
 }
 
+// Whether an insertion may be the expected one: it has the same length, it
+// differs only in bases below the quality cutoff, and at least half of its bases pass.
+bool insertion_agrees(const ReadLayout::Insertion& insertion, const std::string_view expected, const int minimum_base_quality) {
+    if (insertion.sequence.size() != expected.size()) return false;
+    std::size_t usable = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        if (insertion.qualities[i] < minimum_base_quality) continue;
+        ++usable;
+        if (insertion.sequence[i] != expected[i] && expected[i] != 'N') return false;
+    }
+    return usable * 2 >= expected.size();
+}
+
 // Calls single-base substitutions and anchored indels from the read's CIGAR events.
+// REF and ALT of an indel are judged on the qualities of the same number of
+// bases, or low-quality reads would be lost from one allele more often than from
+// the other and VAF would shift with the length of the indel: the last shared
+// base, and the base that follows it in the read (the first inserted base, the
+// base after the deletion, or the next reference base).
 AlleleCall call_allele(const igv::Alignment& alignment, const VariantQuery& query) {
     const auto layout = layout_for(alignment);
     if (!layout.bases.contains(query.position) && !deleted_at(layout, query.position)) return {Allele::no_call, 0};
@@ -331,23 +349,36 @@ AlleleCall call_allele(const igv::Alignment& alignment, const VariantQuery& quer
         if (ref_match) return {Allele::reference, *ref_match};
         return {Allele::other, *quality};
     }
+    const auto next_to = [&layout](const std::int64_t shared_base, const std::int64_t next_base) {
+        const auto shared_quality = covered_quality(layout, shared_base, 1).value_or(0);
+        return std::min(shared_quality, covered_quality(layout, next_base, 1).value_or(shared_quality));
+    };
     if (query.alternate.size() > query.reference.size()) {
         const auto insertion = layout.insertions_after.find(anchor);
         const auto expected = query.alternate.substr(query.reference.size());
         // An insertion beside a deletion replaces bases: a delins, not this insertion.
         const bool replaced = deleted_at(layout, anchor + 1);
         if (ref_match && !replaced && insertion != layout.insertions_after.end() && insertion->second.sequence == expected) {
-            return {Allele::alternate, std::min(*ref_match, insertion->second.minimum_quality)};
+            return {Allele::alternate, std::min(covered_quality(layout, anchor, 1).value_or(0), insertion->second.qualities.front())};
         }
         if (ref_match && !replaced && insertion == layout.insertions_after.end()) {
             // REF support requires aligned bases on both sides of the junction.
-            const auto right = layout.bases.find(anchor + 1);
-            if (right == layout.bases.end()) return {Allele::no_call, 0};
-            return {Allele::reference, std::min(*ref_match, right->second.second)};
+            if (!layout.bases.contains(anchor + 1)) return {Allele::no_call, 0};
+            return {Allele::reference, next_to(anchor, anchor + 1)};
         }
-        const auto other_quality = insertion == layout.insertions_after.end()
-            ? ref_match.value_or(anchor_quality)
-            : std::min(ref_match.value_or(anchor_quality), insertion->second.minimum_quality);
+        auto other_quality = ref_match.value_or(anchor_quality);
+        if (insertion != layout.insertions_after.end()) {
+            const auto& [bases, qualities] = insertion->second;
+            other_quality = std::min(other_quality, qualities.front());
+            if (bases.size() == expected.size()) {
+                // Low-quality bases alone cannot tell this insertion from ALT.
+                int difference = 0;
+                for (std::size_t i = 0; i < bases.size(); ++i) {
+                    if (bases[i] != expected[i]) difference = std::max(difference, qualities[i]);
+                }
+                if (bases != expected) other_quality = std::min(other_quality, difference);
+            }
+        }
         return {Allele::other, other_quality};
     }
     const auto deletion_start = query.position + static_cast<std::int64_t>(query.alternate.size());
@@ -358,9 +389,9 @@ AlleleCall call_allele(const igv::Alignment& alignment, const VariantQuery& quer
     const auto prefix = sequence_matches(layout, query.position, query.alternate);
     const auto inserted_quality = insertion_quality(layout, query.position, deletion_end - 1);
     if (prefix && has_expected_deletion && !inserted_quality) {
-        return {Allele::alternate, *prefix};
+        return {Allele::alternate, next_to(deletion_start - 1, deletion_end)};
     }
-    if (ref_match && !inserted_quality) return {Allele::reference, *ref_match};
+    if (ref_match && !inserted_quality) return {Allele::reference, next_to(deletion_start - 1, deletion_start)};
     auto other_quality = ref_match.value_or(prefix.value_or(anchor_quality));
     if (inserted_quality) other_quality = std::min(other_quality, *inserted_quality);
     return {Allele::other, other_quality};
@@ -425,8 +456,12 @@ struct LocalHaplotypes {
     // Neighboring duplications, say, can differ from each other by a single base,
     // so a read of one fits the other far better than REF.
     // `commoner` tells whether more reads spell it out than ALT.
-    struct Rival { std::string bases; std::int64_t net{}; std::int64_t count{}; bool commoner = false; };
+    // `insertion_index` is where a pure insertion starts in bases, or -1.
+    struct Rival { std::string bases; std::int64_t net{}; std::int64_t count{}; std::int64_t insertion_index = -1; bool commoner = false; };
     std::vector<Rival> rivals;
+    // For a delins with a longer ALT: other alleles of its length that more reads
+    // spell out than ALT.
+    std::vector<std::string> rival_alleles;
 };
 
 // The reference bases deleted by each D operation, from the MD tag ("10^AC5").
@@ -458,6 +493,8 @@ std::vector<std::string> deleted_bases(const igv::Alignment& alignment) {
 // Adds the other indels that the reads carry, of the query's kind and long
 // enough to be fitted. Those much rarer than the commonest one may be errors.
 // An insertion beside a deletion is one event: neither is ALT by itself.
+// Low-quality inserted bases are unknown (N), or each misread copy of ALT would
+// be a rival of its own.
 void add_rivals(LocalHaplotypes& haplotypes, const std::vector<igv::Alignment>& alignments, const FilterSettings& filters) {
     const bool insertion = haplotypes.inserted > 0;
     const auto width = static_cast<std::int64_t>(haplotypes.reference.size());
@@ -488,25 +525,111 @@ void add_rivals(LocalHaplotypes& haplotypes, const std::vector<igv::Alignment>& 
             if (size < minimum_fitted_indel || index <= 0 || index >= width - gap.deleted
                 || gap.read_index + gap.inserted > alignment.sequence.size()) continue;
             auto bases = alignment.sequence.substr(gap.read_index, gap.inserted);
-            std::transform(bases.begin(), bases.end(), bases.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-            ++events[{index, gap.deleted, std::move(bases)}];
+            std::size_t unknown = 0;
+            for (std::size_t i = 0; i < bases.size(); ++i) {
+                bases[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(bases[i])));
+                if (base_quality_at(alignment, gap.read_index + i) < haplotypes.minimum_base_quality) bases[i] = 'N';
+                if (bases[i] == 'N') ++unknown;
+            }
+            if (unknown * 2 <= bases.size()) ++events[{index, gap.deleted, std::move(bases)}];
         }
     }
-    std::int64_t commonest = 0;
-    for (const auto& [event, count] : events) commonest = std::max(commonest, count);
+    const auto agree = [](const std::string& left, const std::string& right) {
+        return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                          [](const char a, const char b) { return a == b || a == 'N' || b == 'N'; });
+    };
+    // Each other event, with the events that agree with it, best known bases first.
+    using Event = std::pair<std::tuple<std::int64_t, std::int64_t, std::string>, std::int64_t>;
+    std::vector<Event> ordered(events.begin(), events.end());
+    std::stable_sort(ordered.begin(), ordered.end(), [](const Event& left, const Event& right) {
+        const auto unknown = [](const Event& event) { return std::count(std::get<2>(event.first).begin(), std::get<2>(event.first).end(), 'N'); };
+        return unknown(left) < unknown(right);
+    });
+    std::vector<Event> others;
     std::int64_t alternate_count = 0;
-    for (const auto& [event, count] : events) {
-        const auto& [index, deleted, inserted] = event;
-        const auto net = static_cast<std::int64_t>(inserted.size()) - deleted;
+    const auto applied = [&haplotypes](const Event& event) {
+        const auto& [index, deleted, inserted] = event.first;
         auto bases = haplotypes.reference;
         bases.replace(static_cast<std::size_t>(index), static_cast<std::size_t>(deleted), inserted);
-        const bool same = net == haplotypes.inserted - haplotypes.deleted
-            && std::equal(bases.begin(), bases.end(), haplotypes.alternate.begin(), haplotypes.alternate.end(),
-                          [](const char a, const char b) { return a == b || a == 'N' || b == 'N'; });
-        if (same) alternate_count += count;
-        else if (count * 10 >= commonest) haplotypes.rivals.push_back({std::move(bases), net, count});
+        return bases;
+    };
+    for (const auto& event : ordered) {
+        const auto& [index, deleted, inserted] = event.first;
+        if (static_cast<std::int64_t>(inserted.size()) - deleted == haplotypes.inserted - haplotypes.deleted
+            && agree(applied(event), haplotypes.alternate)) {
+            alternate_count += event.second;
+            continue;
+        }
+        const auto known = std::find_if(others.begin(), others.end(), [&event, &agree](const Event& other) {
+            return std::get<0>(other.first) == std::get<0>(event.first) && std::get<1>(other.first) == std::get<1>(event.first)
+                && agree(std::get<2>(other.first), std::get<2>(event.first));
+        });
+        if (known == others.end()) others.push_back(event);
+        else known->second += event.second;
+    }
+    auto commonest = alternate_count;
+    for (const auto& event : others) commonest = std::max(commonest, event.second);
+    for (const auto& event : others) {
+        if (event.second * 10 < commonest) continue;
+        const auto net = static_cast<std::int64_t>(std::get<2>(event.first).size()) - std::get<1>(event.first);
+        haplotypes.rivals.push_back({applied(event), net, event.second, std::get<1>(event.first) == 0 ? std::get<0>(event.first) : -1});
     }
     for (auto& rival : haplotypes.rivals) rival.commoner = rival.count > alternate_count;
+}
+
+// Fills rival_alleles from the reads with aligned bases on both sides of REF.
+// Only the first bases of a longer ALT are judged on their quality, so a read of
+// a similar allele could otherwise pass for ALT where they differ.
+void add_rival_alleles(LocalHaplotypes& haplotypes, const VariantQuery& query,
+                       const std::vector<igv::Alignment>& alignments, const FilterSettings& filters) {
+    if (query.alternate.size() <= query.reference.size()) return;
+    const auto before = query.position - 1;
+    const auto after = query.position + static_cast<std::int64_t>(query.reference.size());
+    std::map<std::pair<std::ptrdiff_t, std::string>, std::int64_t> alleles;  // By number of unknown bases.
+    for (const auto& alignment : alignments) {
+        if (!include_alignment(alignment, filters)) continue;
+        std::int64_t left = -1;
+        std::int64_t right = -1;
+        auto reference_position = alignment.interval.start;
+        std::int64_t read_position = 0;
+        for (const auto& operation : alignment.cigar) {
+            const auto length = static_cast<std::int64_t>(operation.length);
+            const char kind = operation.operation;
+            const bool aligned = kind == 'M' || kind == '=' || kind == 'X';
+            if (aligned && before >= reference_position && before < reference_position + length) left = read_position + before - reference_position;
+            if (aligned && after >= reference_position && after < reference_position + length) right = read_position + after - reference_position;
+            if (aligned || kind == 'D' || kind == 'N') reference_position += length;
+            if (aligned || kind == 'I' || kind == 'S') read_position += length;
+        }
+        if (left < 0 || right >= static_cast<std::int64_t>(alignment.sequence.size())
+            || right - left - 1 != static_cast<std::int64_t>(query.alternate.size())) continue;
+        std::string bases;
+        for (auto index = static_cast<std::size_t>(left + 1); index < static_cast<std::size_t>(right); ++index) {
+            const auto base = static_cast<char>(std::toupper(static_cast<unsigned char>(alignment.sequence[index])));
+            const bool known = std::string_view("ACGT").find(base) != std::string_view::npos
+                && base_quality_at(alignment, index) >= filters.minimum_base_quality;
+            bases += known ? base : 'N';
+        }
+        const auto unknown = std::count(bases.begin(), bases.end(), 'N');
+        if (unknown * 2 <= std::ssize(bases)) ++alleles[{unknown, std::move(bases)}];
+    }
+    const auto agree = [](const std::string& left, const std::string& right) {
+        return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                          [](const char a, const char b) { return a == b || a == 'N' || b == 'N'; });
+    };
+    std::int64_t alternate_count = 0;
+    std::vector<std::pair<std::string, std::int64_t>> others;
+    for (const auto& [allele, count] : alleles) {
+        const auto& bases = allele.second;
+        if (agree(bases, query.alternate)) {
+            alternate_count += count;
+            continue;
+        }
+        const auto known = std::find_if(others.begin(), others.end(), [&](const auto& other) { return agree(other.first, bases); });
+        if (known == others.end()) others.emplace_back(bases, count);
+        else known->second += count;
+    }
+    for (auto& [bases, count] : others) if (count > alternate_count) haplotypes.rival_alleles.push_back(std::move(bases));
 }
 
 std::optional<LocalHaplotypes> local_haplotypes(const VariantQuery& query, const std::vector<igv::Alignment>& alignments,
@@ -593,7 +716,10 @@ std::optional<LocalHaplotypes> local_haplotypes(const VariantQuery& query, const
         }
     }
     haplotypes.anchor_index = anchor - haplotypes.window_start;
-    if (!anchored) return haplotypes;
+    if (!anchored) {
+        add_rival_alleles(haplotypes, query, alignments, filters);
+        return haplotypes;
+    }
     haplotypes.alternate = haplotypes.reference;
     if (insertion) {
         auto inserted = query.alternate.substr(query.reference.size());
@@ -694,18 +820,36 @@ AlleleCall call_complex_allele(
             const auto mismatches = [](const std::string_view actual, const std::string_view expected) {
                 return std::inner_product(actual.begin(), actual.end(), expected.begin(), 0, std::plus<>(), std::not_equal_to<>());
             };
+            // The change in length already tells REF from ALT of a delins, so
+            // a low-quality base that differs does not rule out either. ALT may
+            // not as well be another allele that more reads carry.
+            const auto same_allele = [&](const std::string& bases) {
+                std::size_t usable = 0;
+                for (std::size_t i = 0; i < bases.size(); ++i) {
+                    const auto index = static_cast<std::size_t>(left.index) + 1 + before.size() + i;
+                    const bool low_quality = net_change != 0 && base_quality_at(alignment, index) < haplotypes.minimum_base_quality;
+                    if (!low_quality) ++usable;
+                    if (!low_quality && between[before.size() + i] != bases[i] && bases[i] != 'N') return false;
+                }
+                return usable * 2 >= bases.size();
+            };
             const auto matches = [&](const std::string& bases) {
                 const std::string_view view(between);
-                return view.substr(before.size(), bases.size()) == bases
+                return same_allele(bases)
                     && mismatches(view.substr(0, before.size()), before)
                         + mismatches(view.substr(before.size() + bases.size()), after) <= 1;
             };
             // The lowest quality of the allele and the base on either side of it.
+            // Of the longer allele, only as many bases count as the shorter one
+            // has: see call_allele.
             const auto junction = left.index + static_cast<std::int64_t>(before.size());
+            const auto judged = static_cast<std::int64_t>(std::min(query.reference.size(), query.alternate.size()));
             const auto quality = [&](const std::string& bases) {
-                return lowest_quality(junction, junction + static_cast<std::int64_t>(bases.size()) + 2);
+                const auto after_allele = junction + static_cast<std::int64_t>(bases.size()) + 1;
+                return std::min(lowest_quality(junction, junction + judged + 1), lowest_quality(after_allele, after_allele + 1));
             };
-            if (may_be_alternate && matches(query.alternate)) return {Allele::alternate, quality(query.alternate)};
+            if (may_be_alternate && matches(query.alternate)
+                && std::none_of(haplotypes.rival_alleles.begin(), haplotypes.rival_alleles.end(), same_allele)) return {Allele::alternate, quality(query.alternate)};
             if (may_be_reference && matches(query.reference)) return {Allele::reference, quality(query.reference)};
         }
         if (need_other) return {Allele::other, lowest_quality(left.index, right.index + 1)};
@@ -813,7 +957,10 @@ std::optional<AlleleCall> shifted_indel_call(
         const auto offset = haplotypes.anchor_index + 1 - junction;
         if (first < 0 || last > static_cast<std::int64_t>(alignment.sequence.size())
             || first + offset < 0 || last + offset > static_cast<std::int64_t>(haplotypes.alternate.size())) continue;
-        int minimum_quality = std::numeric_limits<int>::max();
+        // The two bases that call_allele would judge at the query's placement.
+        const auto minimum_quality = std::min(
+            base_quality_at(alignment, static_cast<std::size_t>(junction - 1)),
+            base_quality_at(alignment, static_cast<std::size_t>(std::min(junction, static_cast<std::int64_t>(alignment.sequence.size()) - 1))));
         bool matches = true;
         bool known = true;
         for (auto index = first; index < last && matches; ++index) {
@@ -821,7 +968,6 @@ std::optional<AlleleCall> shifted_indel_call(
             const auto read_base = std::toupper(static_cast<unsigned char>(alignment.sequence[static_cast<std::size_t>(index)]));
             if (base == 'N') known = false;
             else matches = read_base == static_cast<unsigned char>(base);
-            minimum_quality = std::min(minimum_quality, base_quality_at(alignment, static_cast<std::size_t>(index)));
         }
         if (matches && known) return AlleleCall{Allele::alternate, minimum_quality};
         if (matches && !unresolved) unresolved = AlleleCall{Allele::other, minimum_quality};
@@ -930,16 +1076,21 @@ HaplotypeVerdict fit_indel_haplotypes(
     };
     const auto reference_fit = best_fit(haplotypes.reference, 0);
     const auto alternate_fit = best_fit(haplotypes.alternate, change);
-    // Lowest quality among the read's bases placed on [from, to) of a haplotype.
-    const auto quality_over = [&](const Fit& fit, const std::int64_t from, const std::int64_t to) {
-        int minimum = std::numeric_limits<int>::max();
-        for (auto index = first; index < last; ++index) {
-            const auto position = fit.offset + index;
-            if (position >= from && position < to) minimum = std::min(minimum, base_quality_at(alignment, static_cast<std::size_t>(index)));
+    // The lower quality of the two bases on either side of a junction, as in
+    // call_allele. REF of a deletion and ALT of an insertion have a second
+    // junction, for a read that starts beyond the first. A read inside a long
+    // allele reaches neither, so two bases from its middle stand for it.
+    const auto junction_quality = [&](const Fit& fit, const std::int64_t second_junction) {
+        for (const auto junction : {haplotypes.anchor_index, second_junction}) {
+            const auto index = junction - fit.offset;
+            if (index >= first && index + 1 < last) {
+                return std::min(base_quality_at(alignment, static_cast<std::size_t>(index)),
+                                base_quality_at(alignment, static_cast<std::size_t>(index + 1)));
+            }
         }
-        if (minimum != std::numeric_limits<int>::max()) return minimum;
-        for (auto index = first; index < last; ++index) minimum = std::min(minimum, base_quality_at(alignment, static_cast<std::size_t>(index)));
-        return minimum;
+        const auto middle = first + (last - first) / 2;
+        return std::min(base_quality_at(alignment, static_cast<std::size_t>(middle - 1)),
+                        base_quality_at(alignment, static_cast<std::size_t>(middle)));
     };
     const auto tolerance = std::max<std::int64_t>(3, (last - first) / 10);
     if (std::min(reference_fit.mismatches, alternate_fit.mismatches) > tolerance) return {near ? HaplotypeFit::poor : HaplotypeFit::tie, 0};
@@ -975,13 +1126,11 @@ HaplotypeVerdict fit_indel_haplotypes(
             if (rival.commoner || mismatches != alternate_fit.mismatches) rival_mismatches = std::min(rival_mismatches, mismatches);
         }
         if (rival_mismatches == alternate_fit.mismatches) return {HaplotypeFit::tie, 0};
-        // The inserted bases, or the two bases joined by the deletion.
-        const auto junction_end = haplotypes.anchor_index + (haplotypes.inserted > 0 ? haplotypes.inserted + 1 : 2);
         return {alternate_fit.mismatches < rival_mismatches ? HaplotypeFit::alternate : HaplotypeFit::rival,
-                quality_over(alternate_fit, haplotypes.anchor_index, junction_end)};
+                junction_quality(alternate_fit, haplotypes.anchor_index + haplotypes.inserted)};
     }
     if (reference_fit.mismatches < alternate_fit.mismatches) {
-        return {HaplotypeFit::reference, quality_over(reference_fit, haplotypes.anchor_index, haplotypes.anchor_index + 2)};
+        return {HaplotypeFit::reference, junction_quality(reference_fit, haplotypes.anchor_index + haplotypes.deleted)};
     }
     return near ? fit_indel_haplotypes(alignment, haplotypes, false) : HaplotypeVerdict{HaplotypeFit::tie, 0};
 }
@@ -993,7 +1142,8 @@ HaplotypeVerdict fit_indel_haplotypes(
 // (built from alignments passing the filters) then refines the call:
 // - a CIGAR ALT stands, and so does a CIGAR OTHER from a read with its own
 //   insertion or deletion at the site: the exact indel, or a different one,
-//   is decisive;
+//   is decisive. An insertion that differs from ALT only in low-quality bases
+//   is ALT, and one that may as well be a commoner insertion is a no-call;
 // - a clear ALT fit makes ALT of a CIGAR REF, no-call, or other OTHER (a read
 //   that stops aligning inside the REF allele, or a mismatch in a long REF
 //   allele): a clipped or shifted indel. If another indel in the reads fits
@@ -1075,11 +1225,14 @@ private:
     AlleleCall call(const igv::Alignment& alignment) const {
         if (!anchored_or_single_base(query_)) return call_complex_allele(alignment, query_, *haplotypes_);
         const auto cigar_call = call_allele(alignment, query_);
+        if (cigar_call.allele == Allele::alternate && haplotypes_ && may_be_rival(alignment)) return {Allele::no_call, 0};
         if (!haplotypes_ || cigar_call.allele == Allele::alternate) return cigar_call;
         if (const auto shifted = shifted_indel_call(alignment, query_, *haplotypes_);
             shifted && (shifted->allele == Allele::alternate || cigar_call.allele == Allele::reference)) return *shifted;
         if (!haplotypes_->fit_reads) return cigar_call;
-        if (cigar_call.allele == Allele::other && indel_at_site(alignment)) return cigar_call;
+        if (cigar_call.allele == Allele::other && indel_at_site(alignment)) {
+            return low_quality_alternate(alignment).value_or(cigar_call);
+        }
         const auto verdict = fit_indel_haplotypes(alignment, *haplotypes_);
         switch (verdict.fit) {
             case HaplotypeFit::alternate: return {Allele::alternate, verdict.minimum_base_quality};
@@ -1092,6 +1245,36 @@ private:
             case HaplotypeFit::poor: return cigar_call;
         }
         return cigar_call;
+    }
+
+    // Whether the read's insertion after the anchor may as well be another one of
+    // the same length that more reads carry, since they differ in low-quality bases.
+    bool may_be_rival(const igv::Alignment& alignment) const {
+        const auto agrees = [&](const LocalHaplotypes::Rival& rival, const ReadLayout::Insertion& insertion) {
+            return rival.commoner && rival.net == haplotypes_->inserted && rival.insertion_index == haplotypes_->anchor_index + 1
+                && insertion_agrees(insertion, std::string_view(rival.bases).substr(static_cast<std::size_t>(haplotypes_->anchor_index + 1),
+                                                                                    static_cast<std::size_t>(haplotypes_->inserted)),
+                                    haplotypes_->minimum_base_quality);
+        };
+        if (haplotypes_->inserted == 0 || haplotypes_->rivals.empty()) return false;
+        const auto layout = layout_for(alignment);
+        const auto insertion = layout.insertions_after.find(query_.position + static_cast<std::int64_t>(query_.reference.size()) - 1);
+        return insertion != layout.insertions_after.end()
+            && std::any_of(haplotypes_->rivals.begin(), haplotypes_->rivals.end(), [&](const auto& rival) { return agrees(rival, insertion->second); });
+    }
+
+    // ALT when the read's insertion differs from ALT only in low-quality bases,
+    // unless it may as well be another insertion that more reads carry.
+    std::optional<AlleleCall> low_quality_alternate(const igv::Alignment& alignment) const {
+        if (haplotypes_->inserted == 0) return std::nullopt;
+        const auto layout = layout_for(alignment);
+        const auto anchor = query_.position + static_cast<std::int64_t>(query_.reference.size()) - 1;
+        const auto insertion = layout.insertions_after.find(anchor);
+        if (insertion == layout.insertions_after.end() || deleted_at(layout, anchor + 1)
+            || !sequence_matches(layout, query_.position, query_.reference)) return std::nullopt;
+        if (!insertion_agrees(insertion->second, std::string_view(query_.alternate).substr(query_.reference.size()),
+                              haplotypes_->minimum_base_quality) || may_be_rival(alignment)) return std::nullopt;
+        return AlleleCall{Allele::alternate, std::min(covered_quality(layout, anchor, 1).value_or(0), insertion->second.qualities.front())};
     }
 
     // Whether the read's CIGAR has an insertion after a REF base, or a
@@ -1151,11 +1334,8 @@ void tally_alignment(BaseCountWindow& window, const igv::Alignment& alignment, c
             case 'I':
                 if (read_position < alignment.sequence.size() && reference_position > alignment.interval.start
                     && in_window(reference_position - 1)) {
-                    int minimum_quality = std::numeric_limits<int>::max();
-                    for (std::size_t i = 0; i < length; ++i) {
-                        minimum_quality = std::min(minimum_quality, base_quality_at(alignment, read_position + i));
-                    }
-                    if (minimum_quality >= minimum_base_quality) ++window.insertions[slot(reference_position - 1)];
+                    // As in the VAF calculation, the first inserted base decides, whatever the length.
+                    if (base_quality_at(alignment, read_position) >= minimum_base_quality) ++window.insertions[slot(reference_position - 1)];
                 }
                 read_position += length;
                 break;
@@ -1209,6 +1389,10 @@ std::string template_key(const igv::Alignment& alignment) {
 
 // Groups reads by a molecule tag. A read without the tag takes it from another
 // read of its template, so that a pair with one untagged mate stays one molecule.
+// MI and a custom tag name the molecule by themselves, and so do the cell and
+// UMI of CB and UB: the fragments of one tagged transcript start at different
+// positions. RX, or UB without a CB, is a bare UMI that unrelated fragments can
+// share, so it counts together with the position of the fragment.
 class MoleculeKeys {
 public:
     explicit MoleculeKeys(std::string tag) : tag_(std::move(tag)) {}
@@ -1217,6 +1401,10 @@ public:
         if (tag_.empty() || !has_read_name(alignment)) return;
         learn(tags_, alignment, tag_);
         if (tag_ == "UB") learn(cells_, alignment, "CB");
+        if (tag_ != "RX" && tag_ != "UB") return;
+        const auto own = placement(alignment);
+        const auto [known, added] = placements_.try_emplace(template_key(alignment), own);
+        if (!added) known->second = std::min(known->second, own);
     }
 
     // Empty when neither the read nor its template has the tag.
@@ -1224,28 +1412,54 @@ public:
         if (tag_.empty()) return {};
         const auto value = find(tags_, alignment, tag_);
         if (!value || (tag_ != "RX" && tag_ != "UB")) return value.value_or(std::string{});
-        auto fragment_start = alignment.interval.start;
-        if (alignment.mate && alignment.mate->contig == alignment.interval.contig) {
-            fragment_start = std::min(fragment_start, alignment.mate->start);
+        if (tag_ == "UB") {
+            if (const auto cell = find(cells_, alignment, "CB")) return *cell + '|' + *value;
         }
+        const auto known = has_read_name(alignment) ? placements_.find(template_key(alignment)) : placements_.end();
+        const auto [extra_line, contig, start, length] = known == placements_.end() ? placement(alignment) : known->second;
         std::ostringstream key;
-        if (tag_ == "UB") key << find(cells_, alignment, "CB").value_or("no-CB") << '|';
-        key << *value << '|' << alignment.interval.contig << ':' << fragment_start << '|' << std::abs(alignment.template_length);
+        key << *value << '|' << contig << ':' << start << '|' << length;
         return key.str();
     }
 
 private:
     using Values = std::unordered_map<std::string, std::string>;  // By template; empty where its reads disagree.
+    using Placement = std::tuple<bool, std::string, std::int64_t, std::int64_t>;
+
+    // Where the read says its fragment lies. A template uses the first of its
+    // reads' answers, primary alignments before others, so that outdated mate
+    // fields or a supplementary alignment cannot split it.
+    static Placement placement(const igv::Alignment& alignment) {
+        auto start = alignment.interval.start;
+        if (alignment.mate && alignment.mate->contig == alignment.interval.contig) start = std::min(start, alignment.mate->start);
+        return {(alignment.flags & (flag_secondary | flag_supplementary)) != 0, alignment.interval.contig, start,
+                std::abs(static_cast<std::int64_t>(alignment.template_length))};
+    }
+
+    // The tag without the strand of a duplex molecule. Before duplex consensus,
+    // MI ends in /A or /B, and RX gives the two UMIs in opposite orders.
+    static std::optional<std::string> value_of(const igv::Alignment& alignment, const std::string& name) {
+        auto value = tag_value(alignment, name);
+        if (!value) return value;
+        if (name == "MI" && value->size() > 2 && (value->ends_with("/A") || value->ends_with("/B"))) {
+            value->resize(value->size() - 2);
+        } else if (const auto dash = value->find('-'); name == "RX" && dash != std::string::npos && dash == value->rfind('-')) {
+            const auto first = value->substr(0, dash);
+            const auto second = value->substr(dash + 1);
+            if (second < first) value = second + '-' + first;
+        }
+        return value;
+    }
 
     static void learn(Values& values, const igv::Alignment& alignment, const std::string& name) {
-        const auto value = tag_value(alignment, name);
+        const auto value = value_of(alignment, name);
         if (!value) return;
         const auto [known, added] = values.try_emplace(template_key(alignment), *value);
         if (!added && known->second != *value) known->second.clear();
     }
 
     static std::optional<std::string> find(const Values& values, const igv::Alignment& alignment, const std::string& name) {
-        if (auto value = tag_value(alignment, name)) return value;
+        if (auto value = value_of(alignment, name)) return value;
         if (!has_read_name(alignment)) return std::nullopt;
         const auto known = values.find(template_key(alignment));
         if (known == values.end() || known->second.empty()) return std::nullopt;
@@ -1255,6 +1469,7 @@ private:
     std::string tag_;
     Values tags_;
     Values cells_;
+    std::unordered_map<std::string, Placement> placements_;
 };
 
 bool same_template(const igv::Alignment& left, const igv::Alignment& right) {
@@ -1630,6 +1845,7 @@ PhaseEvidence EvidenceEngine::phase_pair(
         return allele == Allele::reference || allele == Allele::alternate;
     };
     bool mates_mismatched = false;
+    bool both_observed = false;
     int split_molecules = 0;
     std::map<std::pair<Allele, Allele>, int> split_fragments;
     for (const auto& [identifier, calls] : molecule_calls) {
@@ -1689,6 +1905,7 @@ PhaseEvidence EvidenceEngine::phase_pair(
             const AllelePair pair{consensus_allele(alleles[0]), consensus_allele(alleles[1])};
             ++votes[is_informative_allele(pair.first) && is_informative_allele(pair.second) ? pair : uninformative];
         }
+        both_observed = both_observed || !votes.empty();
         const auto winner = majority_vote(votes);
         if (!winner || *winner == uninformative) {
             if (!winner && !votes.empty()) {
@@ -1723,6 +1940,10 @@ PhaseEvidence EvidenceEngine::phase_pair(
         }
         return evidence;
     };
+    const bool overlapping = first_variant.position < second_variant.position + static_cast<std::int64_t>(second_variant.reference.size())
+        && second_variant.position < first_variant.position + static_cast<std::int64_t>(first_variant.reference.size());
+    const std::string overlapping_reason = "The variants overlap. A read with one ALT allele counts as OTHER for "
+        "the other variant, so these counts cannot phase them.";
     const auto informative = evidence.counts.informative_molecules();
     evidence.direct_phasing_possible = informative > 0;
     if (!evidence.direct_phasing_possible) {
@@ -1730,6 +1951,13 @@ PhaseEvidence EvidenceEngine::phase_pair(
             evidence.direct_phasing_possible = true;
             evidence.classification = PhaseClassification::indeterminate;
             evidence.reason = "Linked fragments that share a molecule tag or read name disagree about the phase.";
+            return finish();
+        }
+        if (both_observed) {
+            evidence.direct_phasing_possible = true;
+            evidence.classification = PhaseClassification::indeterminate;
+            evidence.reason = overlapping ? overlapping_reason
+                : "Molecules cover both positions, but none has a clear REF or ALT allele at both.";
             return finish();
         }
         evidence.classification = PhaseClassification::too_far_apart;
@@ -1744,7 +1972,8 @@ PhaseEvidence EvidenceEngine::phase_pair(
     const int alternate_bearing = cis_support + trans_support;
     if (alternate_bearing == 0) {
         evidence.classification = PhaseClassification::indeterminate;
-        evidence.reason = "Molecules span both positions, but none contains either alternate allele.";
+        evidence.reason = overlapping ? overlapping_reason
+            : "Of the molecules with a clear REF or ALT allele at both positions, none contains either alternate allele.";
         return finish();
     }
     const auto cis_conflict_fraction = static_cast<double>(trans_support) / static_cast<double>(alternate_bearing);
@@ -2334,7 +2563,27 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
             } else {
                 evidence.supporting_chains = std::max(cis_chains, trans_chains);
             }
-            if (evidence.classification == DevLocalPhaseClassification::unresolved) {
+            // Molecules that carry both variants outrank any chain of markers.
+            std::string contradiction;
+            if (evidence.classification != DevLocalPhaseClassification::unresolved) {
+                check_cancel();
+                const auto direct = phase_pair(resolved[first], resolved[second], filters);
+                const auto& counts = direct.counts;
+                const int alternate_bearing = counts.cis_supporting_molecules() + counts.trans_supporting_molecules();
+                const bool direct_cis = counts.alternate_alternate >= filters.minimum_phasing_support
+                    && counts.alternate_alternate > filters.maximum_phasing_conflict_fraction * alternate_bearing;
+                const bool marker_cis = evidence.classification == DevLocalPhaseClassification::cis;
+                if (marker_cis ? direct.classification == PhaseClassification::trans : direct_cis) {
+                    contradiction = std::string("The markers suggest ") + (marker_cis ? "cis" : "trans")
+                        + ", but molecules that cover both variants contradict this (AB=" + std::to_string(counts.alternate_alternate)
+                        + ", Ab=" + std::to_string(counts.alternate_reference) + ", aB=" + std::to_string(counts.reference_alternate)
+                        + "), so local phase is not called.";
+                    evidence.classification = DevLocalPhaseClassification::unresolved;
+                }
+            }
+            if (!contradiction.empty()) {
+                evidence.reason = contradiction;
+            } else if (evidence.classification == DevLocalPhaseClassification::unresolved) {
                 if (cis_chains > 0 && trans_chains > 0) {
                     evidence.reason = "High-confidence rare-marker cis evidence conflicts with common-marker trans evidence.";
                 } else if (trans_chains > 0 && (same_haplotype_common_chains > 0 || conflicted_common_chains > 0)) {
