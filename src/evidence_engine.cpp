@@ -1248,13 +1248,25 @@ void add_molecule_count(EvidenceCounts& counts, const Allele allele) {
     }
 }
 
+// The vote held by more than half of a molecule's reads or fragments. The most
+// common vote is not enough: it can hold half of them or fewer.
+template <typename Vote>
+std::optional<Vote> majority_vote(const std::map<Vote, int>& votes) {
+    int total = 0;
+    for (const auto& [vote, count] : votes) {
+        (void)vote;
+        total += count;
+    }
+    for (const auto& [vote, count] : votes) {
+        if (count > total - count) return vote;
+    }
+    return std::nullopt;
+}
+
 Allele consensus_allele(const std::vector<Allele>& calls) {
-    const auto alt = static_cast<int>(std::count(calls.begin(), calls.end(), Allele::alternate));
-    const auto ref = static_cast<int>(std::count(calls.begin(), calls.end(), Allele::reference));
-    const auto other = static_cast<int>(std::count(calls.begin(), calls.end(), Allele::other));
-    return alt > ref && alt > other ? Allele::alternate
-        : ref > alt && ref > other ? Allele::reference
-        : Allele::other;
+    std::map<Allele, int> votes;
+    for (const auto call : calls) ++votes[call];
+    return majority_vote(votes).value_or(Allele::other);
 }
 
 VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const VariantQuery& variant, const FilterSettings& filters) {
@@ -1537,8 +1549,9 @@ PhaseEvidence EvidenceEngine::phase_pair(
     const auto is_informative_allele = [](const Allele allele) {
         return allele == Allele::reference || allele == Allele::alternate;
     };
-    bool fragments_disagree = false;
     bool mates_mismatched = false;
+    int split_molecules = 0;
+    std::map<std::pair<Allele, Allele>, int> split_fragments;
     for (const auto& [identifier, calls] : molecule_calls) {
         (void)identifier;
         // Call both loci in each physically linked fragment first, and only then
@@ -1596,24 +1609,16 @@ PhaseEvidence EvidenceEngine::phase_pair(
             const AllelePair pair{consensus_allele(alleles[0]), consensus_allele(alleles[1])};
             ++votes[is_informative_allele(pair.first) && is_informative_allele(pair.second) ? pair : uninformative];
         }
-        auto winner = uninformative;
-        int most = 0;
-        bool tied = false;
-        for (const auto& [pair, count] : votes) {
-            if (count > most) {
-                winner = pair;
-                most = count;
-                tied = false;
-            } else if (count == most) {
-                tied = true;
+        const auto winner = majority_vote(votes);
+        if (!winner || *winner == uninformative) {
+            if (!winner && !votes.empty()) {
+                ++split_molecules;
+                for (const auto& [pair, count] : votes) split_fragments[pair] += count;
             }
-        }
-        if (tied || winner == uninformative) {
-            fragments_disagree = fragments_disagree || tied;
             ++evidence.counts.noninformative_molecules;
             continue;
         }
-        const auto [first_call, second_call] = winner;
+        const auto [first_call, second_call] = *winner;
         if (first_call == Allele::alternate && second_call == Allele::alternate) {
             ++evidence.counts.alternate_alternate;
         } else if (first_call == Allele::alternate) {
@@ -1625,20 +1630,33 @@ PhaseEvidence EvidenceEngine::phase_pair(
         }
     }
 
+    // Show how the fragments split in molecules left out for want of a majority.
+    const auto finish = [&] {
+        if (split_molecules > 0) {
+            using enum Allele;
+            std::ostringstream split;
+            split << " Molecules without a majority: " << split_molecules << " (linked fragments: AB="
+                  << split_fragments[{alternate, alternate}] << ", Ab=" << split_fragments[{alternate, reference}]
+                  << ", aB=" << split_fragments[{reference, alternate}] << ", ab=" << split_fragments[{reference, reference}]
+                  << ", ambiguous=" << split_fragments[{other, other}] << ").";
+            evidence.reason += split.str();
+        }
+        return evidence;
+    };
     const auto informative = evidence.counts.informative_molecules();
     evidence.direct_phasing_possible = informative > 0;
     if (!evidence.direct_phasing_possible) {
-        if (fragments_disagree) {
+        if (split_molecules > 0) {
             evidence.direct_phasing_possible = true;
             evidence.classification = PhaseClassification::indeterminate;
             evidence.reason = "Linked fragments that share a molecule tag or read name disagree about the phase.";
-            return evidence;
+            return finish();
         }
         evidence.classification = PhaseClassification::too_far_apart;
         evidence.reason = mates_mismatched
             ? "Mates cover both variant positions, but their mate coordinates do not match each other, so they were not linked."
             : "No high-quality molecule directly observed both variant positions.";
-        return evidence;
+        return finish();
     }
 
     const int cis_support = evidence.counts.cis_supporting_molecules();
@@ -1647,7 +1665,7 @@ PhaseEvidence EvidenceEngine::phase_pair(
     if (alternate_bearing == 0) {
         evidence.classification = PhaseClassification::indeterminate;
         evidence.reason = "Molecules span both positions, but none contains either alternate allele.";
-        return evidence;
+        return finish();
     }
     const auto cis_conflict_fraction = static_cast<double>(trans_support) / static_cast<double>(alternate_bearing);
     const auto trans_conflict_fraction = static_cast<double>(cis_support) / static_cast<double>(alternate_bearing);
@@ -1678,7 +1696,7 @@ PhaseEvidence EvidenceEngine::phase_pair(
             evidence.reason = "Direct linkage was observed, but the configured molecule-support threshold was not met.";
         }
     }
-    return evidence;
+    return finish();
 }
 
 std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
@@ -1806,19 +1824,9 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
                     }
                 }
                 for (const auto& [position, base_votes] : votes) {
-                    auto best = base_votes.end();
-                    int second_best = 0;
-                    for (auto vote = base_votes.begin(); vote != base_votes.end(); ++vote) {
-                        if (best == base_votes.end() || vote->second > best->second) {
-                            if (best != base_votes.end()) second_best = std::max(second_best, best->second);
-                            best = vote;
-                        } else {
-                            second_best = std::max(second_best, vote->second);
-                        }
-                    }
-                    if (best != base_votes.end() && best->second > second_best) {
-                        ++round_site_counts[position][best->first];
-                        round_site_strands[position][best->first] |= vote_strands[position][best->first];
+                    if (const auto base = majority_vote(base_votes)) {
+                        ++round_site_counts[position][*base];
+                        round_site_strands[position][*base] |= vote_strands[position][*base];
                     }
                 }
             }
@@ -1957,19 +1965,9 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
             }
         }
         for (const auto& [position, votes] : base_votes) {
-            auto best = votes.end();
-            int second_best = 0;
-            for (auto vote = votes.begin(); vote != votes.end(); ++vote) {
-                if (best == votes.end() || vote->second > best->second) {
-                    if (best != votes.end()) second_best = std::max(second_best, best->second);
-                    best = vote;
-                } else {
-                    second_best = std::max(second_best, vote->second);
-                }
-            }
-            if (best != votes.end() && best->second > second_best) {
-                molecule.bases[position] = best->first;
-                molecule.base_strands[position] = base_vote_strands[position][best->first];
+            if (const auto base = majority_vote(votes)) {
+                molecule.bases[position] = *base;
+                molecule.base_strands[position] = base_vote_strands[position][*base];
             }
         }
         molecules.push_back(std::move(molecule));

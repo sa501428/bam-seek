@@ -817,7 +817,8 @@ count_variant <- function(reads, query, options) {
     ref <- sum(molecule == "ref")
     alt <- sum(molecule == "alt")
     other <- sum(molecule == "other")
-    allele <- if (ref > max(alt, other)) "ref" else if (alt > max(ref, other)) "alt" else "other"
+    # More than half of the molecule's reads must agree.
+    allele <- if (ref > alt + other) "ref" else if (alt > ref + other) "alt" else "other"
     field <- paste0(allele, "_molecules")
     counts[field] <- counts[field] + 1L
   }

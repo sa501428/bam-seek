@@ -172,6 +172,22 @@ void check_evidence_boundaries() {
         const auto majority = engine.phase_pair({"first", "majority", 99, "A", "T"}, {"second", "majority", 199, "A", "T"}, filters);
         expect(majority.counts.alternate_alternate == (raw ? 4 : 2) && majority.counts.reference_reference == (raw ? 2 : 0),
                "most fragments of a tag must decide its phase");
+        // The commonest vote of a tag does not decide it without a majority.
+        const auto plurality = engine.phase_pair({"first", "plurality", 99, "A", "T"},
+                                                 {"second", "plurality", 199, "A", "T"}, filters);
+        expect(plurality.counts.informative_molecules() == (raw ? 16 : 0)
+               && plurality.counts.noninformative_molecules == (raw ? 0 : 2)
+               && plurality.classification == bamseek::PhaseClassification::indeterminate,
+               "3 of 8 fragments decided the phase of a tag");
+        expect((plurality.reason.find("Molecules without a majority: 2 (linked fragments: AB=6, Ab=4, aB=2, ab=4, ambiguous=0).")
+                != std::string::npos) == !raw, "the split of a tag's fragments is not reported: " + plurality.reason);
+        const auto half = engine.evaluate({bamseek::VariantQuery{"half", "plurality", 149, "A", "T"}}, filters);
+        const auto& halves = std::get<bamseek::VariantEvidence>(half.results.at(0)).counts;
+        expect(halves.alternate_molecules == (raw ? 8 : 0) && halves.reference_molecules == (raw ? 4 : 0)
+               && halves.other_molecules == (raw ? 4 : 2), "half of the reads decided the allele of a tag");
+        const auto marker = engine.dev_local_phase({{"first", "local_plurality", 99, "A", "T"},
+                                                    {"second", "local_plurality", 124, "A", "T"}}, filters);
+        expect(marker.size() == 1 && marker.front().discovered_snps == 0, "half of the reads decided a marker base of a tag");
         // Read groups and mate coordinates separate templates that share a name.
         const auto merged = engine.phase_pair({"first", "merged", 99, "A", "T"}, {"second", "merged", 199, "A", "T"}, filters);
         expect(merged.counts.informative_molecules() == 0 && !merged.direct_phasing_possible,

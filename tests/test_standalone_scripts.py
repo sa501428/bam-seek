@@ -67,6 +67,10 @@ def check_alleles():
     for mode in ("read-name", "auto", "MI"):
         _, (shared,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "shared.txt", "--molecule-tag", mode)
         assert (shared["ref_molecules"], shared["alt_molecules"], shared["molecule_vaf"]) == ("2", "2", "0.5"), shared
+    # In both families ALT has 4 of 8 reads, ahead of REF and OTHER but not a majority.
+    Path("half.txt").write_text("plurality 150 A T\n")
+    _, (half,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "half.txt", "--molecule-tag", "MI")
+    assert (half["alt_reads"], half["alt_molecules"], half["other_molecules"], half["molecule_vaf"]) == ("8", "0", "2", "NA"), half
     _, tagged, _, _ = run("bam_seek_report", *args, "--molecule-tag", "MI")
     assert tagged[5]["ref_molecules"] == tagged[5]["alt_molecules"] == "1", tagged[5]
     _, relaxed, _, _ = run("bam_seek_report", *args, "--min-baseq", "0")

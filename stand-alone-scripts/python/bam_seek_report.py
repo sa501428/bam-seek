@@ -745,7 +745,8 @@ def count_variant(reads, variant, options):
         molecules[key][allele] += 1
     for votes in molecules.values():
         ref, alt, other = (votes[allele] for allele in ("ref", "alt", "other"))
-        call = "ref" if ref > max(alt, other) else "alt" if alt > max(ref, other) else "other"
+        # More than half of the molecule's reads must agree.
+        call = "ref" if ref > alt + other else "alt" if alt > ref + other else "other"
         counts[f"{call}_molecules"] += 1
     counts["molecule_tag"] = tag or "paired fragments by read name"
     if counts["reads_missing_molecule_tag"]:
