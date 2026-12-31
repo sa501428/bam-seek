@@ -3525,7 +3525,8 @@ void MainWindow::refresh_no_call_views() {
     }
     apply_theme_colors();
     // A running variant calculation rewrites the narrative when it finishes.
-    if (!(busy() && run_kind_ == RunKind::variants)) update_comparison_narrative();
+    // A BAM load may not, so busy() is too broad here.
+    if (!(watcher_.isRunning() && run_kind_ == RunKind::variants)) update_comparison_narrative();
     refresh_phasing_variants();
     render_phasing();
     render_external_resources();

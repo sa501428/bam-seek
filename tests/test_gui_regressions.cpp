@@ -16,6 +16,7 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTreeWidget>
+#include <QtConcurrent>
 
 #include <cstdlib>
 #include <fstream>
@@ -399,6 +400,20 @@ struct GuiRegressionTests {
         window.set_no_call(padded, false);
         expect(summary().contains("1/1 consensus reads") && window.phasing_choices_.size() == 1,
                "NOCALL could not be cleared from a padded spelling");
+
+        // "Add BAMs" does not rewrite the narrative when no BAM opens, so NOCALL must do it.
+        QSemaphore release;
+        window.clear_bam_input_after_load_ = true;
+        window.bam_load_watcher_.setFuture(QtConcurrent::run([&release] {
+            release.acquire();
+            return decltype(window.bam_load_watcher_.result()){};
+        }));
+        window.set_no_call(padded, true);
+        expect(window.busy() && !summary().contains("1/1 consensus reads"),
+               "NOCALL during a BAM load left the variant in the narrative");
+        release.release();
+        finish(window);
+        expect(!summary().contains("1/1 consensus reads"), "a BAM load that added nothing restored a NOCALL variant");
     }
 
     static void changed_sources() {
