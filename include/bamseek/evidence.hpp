@@ -175,6 +175,7 @@ struct BaseCountWindow {
     std::vector<int> g;
     std::vector<int> t;
     std::vector<int> n;
+    std::vector<int> reference_matches;  // SAM SEQ =, resolved when the viewer has a reference.
     std::vector<int> deletions;
     std::vector<int> insertions;
     std::vector<int> low_quality;

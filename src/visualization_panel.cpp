@@ -125,9 +125,11 @@ struct VisualizationPanel::Worker {
     std::string reference_uri;
 };
 
-QString VisualizationPanel::variant_key(const VariantQuery& query) {
+QString VisualizationPanel::variant_key(const VariantQuery& submitted) {
+    const auto query = trimmed_alleles(submitted);
     auto contig = upper(query.contig);
     if (contig.startsWith("CHR")) contig.remove(0, 3);
+    if (contig == "M") contig = "MT";
     return contig + ':' + QString::number(query.position + 1) + ':' + upper(query.reference) + '>' + upper(query.alternate);
 }
 
@@ -339,7 +341,7 @@ void VisualizationPanel::build_ui() {
     connect(copy_button, &QPushButton::clicked, this, [this] { copy_variants(); });
     connect(set_selector_, &QComboBox::currentIndexChanged, this, [this](const int index) {
         if (index < 0) return;
-        current_set_id_ = set_selector_->itemData(index).toString();
+        change_set(set_selector_->itemData(index).toString());
         rebuild_variant_list();
     });
     connect(histogram_bam_selector_, &QComboBox::currentIndexChanged, this, [this](const int index) {
@@ -426,7 +428,7 @@ void VisualizationPanel::set_bams(const QList<ViewerBam>& bams) {
     bool same = bams.size() == bams_.size();
     for (qsizetype i = 0; same && i < bams.size(); ++i) {
         same = bams[i].path == bams_[i].path && bams[i].index_path == bams_[i].index_path
-            && bams[i].current == bams_[i].current;
+            && bams[i].current == bams_[i].current && bams[i].panel_error == bams_[i].panel_error;
     }
     if (same) return;
     const auto previous_histogram = bams_.value(histogram_bam_).path;
@@ -485,7 +487,7 @@ void VisualizationPanel::set_variant_sets(const QList<ViewerVariantSet>& sets, c
 void VisualizationPanel::show_variant(const VariantQuery& query, const QString& set_id, const QString& bam_path) {
     initial_selection_done_ = true;
     if (std::any_of(sets_.begin(), sets_.end(), [&](const auto& set) { return set.id == set_id; })) {
-        current_set_id_ = set_id;
+        change_set(set_id);
         rebuild_set_selector();
     }
     for (qsizetype i = 0; i < bams_.size(); ++i) {
@@ -517,6 +519,29 @@ const ViewerVariant* VisualizationPanel::active_variant() const {
     return nullptr;
 }
 
+void VisualizationPanel::change_set(const QString& id) {
+    if (id == current_set_id_) return;
+    const bool was_panel = current_set_id_.startsWith("panel:");
+    current_set_id_ = id;
+    position_info_->clear();
+    if (was_panel != id.startsWith("panel:")) {
+        // A custom query may already have loaded the same numerical locus.
+        // Discard incompatible tracks and invalidate even queued completions.
+        for (qsizetype i = 0; i < bams_.size(); ++i) {
+            if (bams_[i].panel_error.isEmpty()) continue;
+            serials_[i] = ++next_request_id_;
+            loaded_[i] = {};
+            pending_[i] = {};
+            views_[i].reset();
+            tracks_->set_bam_view(static_cast<int>(i), nullptr);
+            if (!was_panel) tracks_->set_bam_message(static_cast<int>(i), bams_[i].panel_error);
+        }
+        request_data();
+        update_histogram();
+    }
+    update_evidence_strip();
+}
+
 void VisualizationPanel::rebuild_set_selector() {
     set_selector_->blockSignals(true);
     set_selector_->clear();
@@ -527,7 +552,7 @@ void VisualizationPanel::rebuild_set_selector() {
         if (set.id == current_set_id_) selected = static_cast<int>(i);
     }
     set_selector_->setCurrentIndex(sets_.isEmpty() ? -1 : selected);
-    if (!sets_.isEmpty()) current_set_id_ = sets_[selected].id;
+    if (!sets_.isEmpty()) change_set(sets_[selected].id);
     set_selector_->blockSignals(false);
 }
 
@@ -571,7 +596,11 @@ void VisualizationPanel::rebuild_variant_list() {
                 child->setData(0, Qt::UserRole, key);
                 child->setData(0, Qt::UserRole + 1, static_cast<int>(b));
                 const auto found = variant.evidence.constFind(bam.path);
-                if (found == variant.evidence.constEnd()) {
+                if (current_set_id_.startsWith("panel:") && !bam.panel_error.isEmpty()) {
+                    child->setText(2, "Wrong build");
+                    child->setToolTip(0, bam.panel_error);
+                    child->setToolTip(2, bam.panel_error);
+                } else if (found == variant.evidence.constEnd()) {
                     child->setText(1, QString(QChar(0x2014)));
                     child->setText(2, "not run");
                     child->setForeground(2, QColor(130, 136, 146));
@@ -770,6 +799,11 @@ void VisualizationPanel::request_data() {
     }
 
     for (std::size_t i = 0; i < static_cast<std::size_t>(bams_.size()); ++i) {
+        const auto& panel_error = bams_[static_cast<qsizetype>(i)].panel_error;
+        if (current_set_id_.startsWith("panel:") && !panel_error.isEmpty()) {
+            tracks_->set_bam_message(static_cast<int>(i), panel_error);
+            continue;
+        }
         if (loaded_[i].covers(locus.contig, view_start, view_end, filters_now, {})) {
             tracks_->set_bam_view(static_cast<int>(i), views_[i]);
             continue;
@@ -927,7 +961,13 @@ void VisualizationPanel::set_histogram_bam(const int bam) {
 void VisualizationPanel::update_histogram() {
     histogram_->set_frame(tracks_->frame());
     if (bams_.isEmpty()) {
+        histogram_->set_counts(nullptr, tracks_);
         histogram_->set_message("Add BAMs in the VAF workspace to see per-base allele fractions.");
+        return;
+    }
+    if (current_set_id_.startsWith("panel:") && !bams_[histogram_bam_].panel_error.isEmpty()) {
+        histogram_->set_counts(nullptr, tracks_);
+        histogram_->set_message(bams_[histogram_bam_].panel_error);
         return;
     }
     const auto index = static_cast<std::size_t>(histogram_bam_);
@@ -954,7 +994,9 @@ void VisualizationPanel::update_evidence_strip() {
     const auto& bam = bams_.value(histogram_bam_);
     QString html = QString("<b>%1</b> · %2 &nbsp;&nbsp;").arg(variant_title(variant->query).toHtmlEscaped(), bam.name.toHtmlEscaped());
     const auto found = variant->evidence.constFind(bam.path);
-    if (found == variant->evidence.constEnd()) {
+    if (current_set_id_.startsWith("panel:") && !bam.panel_error.isEmpty()) {
+        html += bam.panel_error.toHtmlEscaped();
+    } else if (found == variant->evidence.constEnd()) {
         html += "<span style='color:#6b7280'>VAF not calculated for this BAM. Click Calculate VAFs in the VAF workspace.</span>";
     } else {
         const auto& e = *found;

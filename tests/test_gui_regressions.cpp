@@ -100,6 +100,18 @@ struct GuiRegressionTests {
         histogram.set_counts(view, &tracks);
         expect(histogram.describe(109).isEmpty(), "a late chr1 histogram was accepted at chr2");
 
+        // A separately loaded reference can arrive after the BAM track.
+        auto encoded = std::make_shared<AlignmentView>(*view);
+        encoded->filtered.a[9] = 0;
+        encoded->filtered.reference_matches[9] = 9;
+        encoded->filtered.t[9] = 1;
+        histogram.set_frame({{"chr1", 100, 150}, 200, 800});
+        histogram.set_counts(encoded, &tracks);
+        expect(histogram.describe(109).contains("reference matches (=):9"), "unresolved SEQ = matches were dropped");
+        tracks.set_reference("1", 100, std::string(50, 'G'));
+        expect(histogram.describe(109).contains("G:9 T:1") && histogram.describe(109).contains("non-ref 10.0%"),
+               "the histogram did not resolve SEQ = matches after the reference arrived");
+
         VisualizationPanel panel;
         prepare(panel);
         panel.set_bams({{BAM_SEEK_QC_BAM, {}, "A", false}});
@@ -322,12 +334,71 @@ struct GuiRegressionTests {
         expect(!window.evidence_cache_.contains(BAM_SEEK_PANEL_GRCH38_BAM), "the panel queried the GRCh38 BAM");
 
         // A custom query runs in either BAM and caches the ALT evidence at the panel coordinate.
-        window.current_query_text_->setPlainText("chr9 5073770 G T");
+        window.current_query_text_->setPlainText("9 5073770 G T");
         window.run_queries();
         finish(window);
         expect(window.evidence_cache_.contains(BAM_SEEK_PANEL_GRCH38_BAM), "the GRCh38 variant did not reach the cache");
         expect(window.last_batch_.results.size() == 2, "the build guard blocked an entered-variant query");
         check_panel();
+
+        auto& panel = *window.visualization_;
+        panel.active_ = true;
+        panel.reference_loaded_ = {"9", 0, 10000000, {}, panel.reference_uri()};
+        const auto load = [&] {
+            panel.request_data();
+            panel.pool_.waitForDone();
+            posted_results();
+        };
+        // Populate a custom track at exactly the same coordinates first.
+        panel.show_variant(hotspot, "entered", BAM_SEEK_PANEL_GRCH38_BAM);
+        load();
+        expect(panel.tracks_->bams_[1].view != nullptr, "custom queries should allow the GRCh38 track");
+        panel.reference_loaded_ = {"9", 0, 10000000, {}, panel.reference_uri()};
+        panel.show_variant(hotspot, "panel:7", BAM_SEEK_PANEL_GRCH38_BAM);
+        load();
+        expect(panel.tracks_->bams_[0].view && !panel.tracks_->bams_[1].view && !panel.views_[1]
+               && panel.tracks_->bams_[1].message.contains("GRCh37") && panel.histogram_->describe(5073769).isEmpty()
+               && panel.histogram_->message_.contains("GRCh37") && panel.evidence_strip_->text().contains("GRCh37"),
+               "the disease viewer showed the rejected build or hid its explanation");
+        panel.set_selector_->setCurrentIndex(0);
+        load();
+        expect(panel.tracks_->bams_[1].view != nullptr, "returning to custom queries did not restore the track");
+        // Leave a custom completion queued as we enter a panel via the selector.
+        panel.loaded_[1] = {};
+        panel.request_data();
+        panel.pool_.waitForDone();
+        panel.set_selector_->setCurrentIndex(panel.set_selector_->findData("panel:7"));
+        posted_results();
+        expect(!panel.tracks_->bams_[1].view && !panel.views_[1], "a late custom result bypassed the build guard");
+    }
+
+    static void receiver_and_no_call() {
+        MainWindow window;
+        window.enqueue_received_bams({BAM_SEEK_QC_BAM});
+        finish(window);
+        window.current_query_text_->setPlainText("chr1 110 A T");
+        window.run_queries();
+        finish(window);
+        const auto summary = [&] { return window.summary_text_->toPlainText(); };
+        expect(summary().contains("every historical sample"), "expected REF-only initial evidence");
+        window.enqueue_received_bams({BAM_SEEK_VIEWER_B_BAM});
+        finish(window);
+        expect(summary().contains("not assessable in viewer_b.bam") && !summary().contains("every historical sample"),
+               "an untested historical sample was reported as negative");
+        window.run_queries();
+        finish(window);
+        expect(summary().contains("1/1 consensus reads"), "rerun did not include the new sample");
+        window.set_no_call({"first", "chr1", 109, "A", "T"}, true);
+        window.current_query_text_->setPlainText("1 109 AA AT");
+        window.run_queries();
+        finish(window);
+        const VariantQuery padded{"padded", "1", 108, "AA", "AT"};
+        expect(window.is_no_call(padded) && !summary().contains("1/1 consensus reads")
+               && window.phasing_choices_.empty() && window.visualization_->sets_.front().variants.isEmpty(),
+               "changing shared padding or chromosome prefix lost NOCALL");
+        window.set_no_call(padded, false);
+        expect(summary().contains("1/1 consensus reads") && window.phasing_choices_.size() == 1,
+               "NOCALL could not be cleared from a padded spelling");
     }
 
     static void changed_sources() {
@@ -395,6 +466,7 @@ int main(int argc, char** argv) {
     bamseek::GuiRegressionTests::viewer_vafs();
     bamseek::GuiRegressionTests::disease_panel_build();
     bamseek::GuiRegressionTests::changed_sources();
+    bamseek::GuiRegressionTests::receiver_and_no_call();
     if (bamseek::GuiRegressionTests::failures != 0) return EXIT_FAILURE;
     std::cout << "GUI regression tests passed\n";
     return EXIT_SUCCESS;

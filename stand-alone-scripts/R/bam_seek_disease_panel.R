@@ -421,7 +421,7 @@ local_haplotypes <- function(query, reads, min_baseq) {
   alternate <- c(head(reference, index), strsplit(alt, "", fixed = TRUE)[[1L]],
                  tail(reference, width - index - nchar(ref)))
   list(start = window_start, anchor = index + min(nchar(ref), nchar(alt)) - 1L, change = change,
-       reference = reference, alternate = alternate,
+       reference = reference, alternate = alternate, min_baseq = min_baseq,
        rivals = if (anchored(query) && abs(change) >= 3) {
          rival_haplotypes(reads, window_start, change, reference, alternate)
        })
@@ -448,6 +448,7 @@ fit_indel <- function(read, haplotypes, near = TRUE) {
   if (last - first < 2) return(call(""))
   indices <- seq.int(first, last - 1)
   actual <- read$sequence[indices + 1L]
+  usable <- actual %in% c("A", "C", "G", "T") & read$quality[indices + 1L] >= haplotypes$min_baseq
 
   best_fit <- function(haplotype, shifts) {
     best <- Inf
@@ -456,7 +457,7 @@ fit_indel <- function(read, haplotypes, near = TRUE) {
       for (shift in shifts) {
         offset <- expected + jitter + shift
         slots <- offset + indices + 1L
-        inside <- slots >= 1L & slots <= length(haplotype)
+        inside <- usable & slots >= 1L & slots <= length(haplotype)
         bases <- haplotype[slots[inside]]
         known <- bases != "N"
         if (sum(known) * 2 < length(indices)) next
@@ -482,6 +483,18 @@ fit_indel <- function(read, haplotypes, near = TRUE) {
   if (min(ref_fit[["mismatches"]], alt_fit[["mismatches"]]) > max(3, length(indices) %/% 10)) {
     return(call(if (near) "poor" else ""))
   }
+  # Compare the same quality-qualified bases at both winning placements.
+  if (alt_fit[["mismatches"]] < ref_fit[["mismatches"]]) {
+    if (!is.finite(ref_fit[["mismatches"]])) return(call(""))
+    r <- ref_fit[["offset"]] + indices + 1L
+    a <- alt_fit[["offset"]] + indices + 1L
+    both <- usable & r >= 1L & r <= length(haplotypes$reference) & a >= 1L & a <= length(haplotypes$alternate)
+    ref <- haplotypes$reference[r[both]]
+    alt <- haplotypes$alternate[a[both]]
+    known <- ref != "N" & alt != "N"
+    advantage <- sum(((actual[both] != ref) - (actual[both] != alt))[known])
+    if (advantage < 2L) return(if (near) fit_indel(read, haplotypes, near = FALSE) else call(""))
+  }
   if (alt_fit[["mismatches"]] + 2 <= ref_fit[["mismatches"]]) {
     # The read must also fit ALT better than another indel that the sample carries. A read that
     # ends before the two differ fits both: it still supports ALT unless the other is commoner,
@@ -500,6 +513,16 @@ fit_indel <- function(read, haplotypes, near = TRUE) {
 }
 
 call_read <- function(read, query, haplotypes) {
+  start <- query$position - 1
+  end <- start + nchar(query$ref)
+  required_end <- end + startsWith(query$alt, query$ref)
+  if (any(read$delete_op == "N" & read$delete_start < required_end & read$delete_end > start)) return(call(""))
+  # Resolve SAM SEQ '=' only on the original aligned REF interval.
+  if ("=" %in% read$sequence) {
+    match_ref <- which(read$positions >= start & read$positions < end & read$sequence[read$indices] == "=")
+    bases <- strsplit(query$ref, "", fixed = TRUE)[[1L]]
+    read$sequence[read$indices[match_ref]] <- bases[read$positions[match_ref] - start + 1L]
+  }
   if (!is.null(haplotypes) && !anchored(query)) return(call_complex(read, query, haplotypes))
   cigar <- call_cigar(read, query)
   if (is.null(haplotypes) || cigar$allele == "alt") return(cigar)
@@ -507,8 +530,6 @@ call_read <- function(read, query, haplotypes) {
   if (!is.null(shifted) && (shifted$allele == "alt" || cigar$allele == "ref")) return(shifted)
   if (abs(haplotypes$change) < 3) return(cigar)
   if (cigar$allele == "other") {
-    start <- query$position - 1
-    end <- start + nchar(query$ref)
     if (any(read$insertion_anchors >= start & read$insertion_anchors < end) ||
         any(read$delete_op == "D" & read$delete_start <= end & read$delete_end > start)) return(cigar)
   }
@@ -523,7 +544,7 @@ tag_value <- function(read, tag) {
   if (is.na(value)) "" else unname(value)
 }
 
-molecule_key <- function(read, tag) {
+molecule_key <- function(read, tag, index) {
   value <- if (nzchar(tag)) tag_value(read, tag) else ""
   if (nzchar(value)) {
     if (tag %in% c("RX", "UB")) {
@@ -535,9 +556,7 @@ molecule_key <- function(read, tag) {
     }
     return(list(id = value, missing_tag = FALSE))
   }
-  id <- if (nzchar(read$name)) paste0("pair|", read$name) else {
-    sprintf("alignment|%s:%.0f-%.0f|%d", read$contig, read$start, read$end, read$flag)
-  }
+  id <- if (nzchar(read$name) && read$name != "*") paste0("pair|", read$name) else paste0("read|", index)
   list(id = id, missing_tag = nzchar(tag))
 }
 
@@ -591,7 +610,8 @@ count_variant <- function(reads, query, options) {
       }
     }
   }
-  keys <- lapply(callable_reads, molecule_key, tag = tag)
+  keys <- lapply(seq_along(callable_reads), function(i) molecule_key(callable_reads[[i]], tag, i))
+  anonymous <- any(vapply(keys, function(key) startsWith(key$id, "read|"), logical(1L)))
   counts["reads_missing_molecule_tag"] <- sum(vapply(keys, `[[`, logical(1L), "missing_tag"))
   by_molecule <- split(calls, vapply(keys, `[[`, character(1L), "id"))
   for (molecule in by_molecule) {
@@ -612,7 +632,8 @@ count_variant <- function(reads, query, options) {
     list(read_vaf = vaf(counts[["alt_reads"]], counts[["informative_read_depth"]]),
          molecule_vaf = vaf(counts[["alt_molecules"]], counts[["informative_molecule_depth"]]),
          molecule_tag = paste0(if (nzchar(tag)) tag else "paired fragments by read name",
-                               if (counts[["reads_missing_molecule_tag"]]) " + pair fallback" else "")))
+                               if (counts[["reads_missing_molecule_tag"]]) " + pair fallback" else "",
+                               if (anonymous) " + unnamed reads counted individually" else "")))
 }
 
 annotated_name <- function(query) {

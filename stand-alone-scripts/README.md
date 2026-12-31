@@ -247,4 +247,8 @@ The alignment flag and mapping quality filters apply before the scripts build th
 
 For example, append `--min-mapq 30 --min-baseq 25 --molecule-tag MI` to require those quality thresholds and use MI for molecule grouping. Reads without the selected tag fall back to read-name grouping and are counted in `reads_missing_molecule_tag`. Run any script with `--help` to see its options.
 
+If a read has neither a usable grouping tag nor a read name (SAM `*`), each alignment counts separately. This can count both mates of a fragment. The molecule grouping label flags this fallback.
+
+An aligned `=` in the SAM sequence counts as a match to the supplied REF base. A CIGAR `N` that skips the queried allele or a required insertion flank leaves that read uncalled. When fitting a read to rescue an indel, ALT must have at least two fewer mismatches than REF on the same quality-passing bases with known sequence in both placements.
+
 Unmapped reads and reads marked as failed vendor/platform QC are always excluded, even when `--include-duplicates`, `--include-secondary`, or `--include-supplementary` is enabled.

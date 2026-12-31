@@ -48,7 +48,7 @@ if(BUILD_TESTING)
     find_program(SAMTOOLS_EXECUTABLE samtools)
     find_program(BAM_SEEK_SH_EXECUTABLE sh)
     if(SAMTOOLS_EXECUTABLE)
-        foreach(fixture IN ITEMS qc_fail viewer_b panel_grch37 panel_grch38)
+        foreach(fixture IN ITEMS qc_fail viewer_b panel_grch37 panel_grch38 alleles)
             set(fixture_bam "${CMAKE_CURRENT_BINARY_DIR}/generated/${fixture}.bam")
             add_custom_command(
                 OUTPUT "${fixture_bam}" "${fixture_bam}.bai"
@@ -212,8 +212,9 @@ if(BUILD_TESTING)
         )
         add_custom_target(bam_seek_indel_bam DEPENDS "${BAM_SEEK_INDEL_BAM}" "${BAM_SEEK_INDEL_BAM}.bai")
         add_executable(bam_seek_indel_tests tests/test_indel_calling.cpp)
-        add_dependencies(bam_seek_indel_tests bam_seek_indel_bam)
-        target_compile_definitions(bam_seek_indel_tests PRIVATE BAM_SEEK_INDEL_BAM="${BAM_SEEK_INDEL_BAM}")
+        add_dependencies(bam_seek_indel_tests bam_seek_indel_bam bam_seek_alleles_bam)
+        target_compile_definitions(bam_seek_indel_tests PRIVATE BAM_SEEK_INDEL_BAM="${BAM_SEEK_INDEL_BAM}"
+            BAM_SEEK_ALLELES_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/alleles.bam")
         target_link_libraries(bam_seek_indel_tests PRIVATE bamseek::core)
         add_test(NAME bam_seek_indel_tests COMMAND bam_seek_indel_tests)
 

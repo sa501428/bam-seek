@@ -155,13 +155,7 @@ QString phase_interpretation(const PhaseEvidence& phase) {
 }
 
 bool same_genomic_allele(const VariantQuery& left, const VariantQuery& right) {
-    auto left_contig = normalized_gene(left.contig);
-    auto right_contig = normalized_gene(right.contig);
-    if (left_contig.starts_with("CHR")) left_contig.erase(0, 3);
-    if (right_contig.starts_with("CHR")) right_contig.erase(0, 3);
-    return left_contig == right_contig && left.position == right.position
-        && normalized_gene(left.reference) == normalized_gene(right.reference)
-        && normalized_gene(left.alternate) == normalized_gene(right.alternate);
+    return VisualizationPanel::variant_key(left) == VisualizationPanel::variant_key(right);
 }
 
 QString sanitized_resource_uri(const QString& path) {
@@ -2726,7 +2720,12 @@ void MainWindow::refresh_phasing_variants() {
     for (const auto& item : input.variants) keys << VisualizationPanel::variant_key(item.query);
     QStringList existing;
     for (const auto& choice : phasing_choices_) existing << choice.key;
-    if (keys == existing && !phasing_choices_.empty()) {
+    // Normalized keys preserve selection, but the display and submitted
+    // coordinates must still follow edits to padding or annotations.
+    if (keys == existing && !phasing_choices_.empty()
+        && std::equal(input.variants.begin(), input.variants.end(), phasing_choices_.begin(), [](const auto& item, const auto& choice) {
+            return item.query.source_text == choice.query.source_text && item.origin == choice.origin;
+        })) {
         update_phasing_selection();
         return;
     }
@@ -3211,6 +3210,7 @@ void MainWindow::fill_card_sample(VariantCardSample& sample, const VariantEviden
         .arg(evidence.low_base_quality_alignments)
         .arg(last_filters_.minimum_base_quality)
         .arg(count.depth());
+    if (!evidence.molecule_tag_used.empty()) sample.diagnostic += "\n" + QString::fromStdString(evidence.molecule_tag_used);
 }
 
 void MainWindow::render_variant_cards(QVBoxLayout* layout) {
@@ -3476,7 +3476,9 @@ void MainWindow::update_comparison_narrative() {
     for (const auto& item : result_variants_) {
         if (is_no_call(item.query)) continue;
         const auto key = VisualizationPanel::variant_key(item.query);
-        for (const auto& bam_path : result_run_bams_) {
+        // IGV may have added historical samples since the last calculation.
+        // Include them as unevaluated until their results are available.
+        for (const auto& bam_path : loaded_bam_paths_) {
             const auto pair = key + '\t' + bam_path;
             if (evaluated.contains(pair)) continue;
             if (result_skips_.value(pair).startsWith("Skipped:") && !looked_up_historically.contains(key)) continue;
@@ -3555,7 +3557,14 @@ void MainWindow::update_viewer_state() {
     for (const auto& path : order) {
         const auto loaded = loaded_bam_paths_.indexOf(path);
         const auto index = loaded >= 0 && loaded < loaded_index_paths_.size() ? loaded_index_paths_[loaded] : QString{};
-        bams.append(ViewerBam{path, index, bam_label(path), path == current_bam_path_});
+        QString panel_error;
+        if (loaded >= 0 && static_cast<std::size_t>(loaded) < loaded_engines_.size()) {
+            const auto& engine = loaded_engines_[static_cast<std::size_t>(loaded)];
+            if (const auto error = disease_panel_build_error(engine->sequences())) {
+                panel_error = QString::fromStdString(*error);
+            }
+        }
+        bams.append(ViewerBam{path, index, bam_label(path), path == current_bam_path_, panel_error});
     }
 
     using EvidenceSource = std::vector<std::pair<QString, const VariantEvidence*>>;

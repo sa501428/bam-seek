@@ -103,9 +103,65 @@ void check_indel_phasing(bamseek::EvidenceEngine& engine, const std::string& con
     expect(phase.counts.alternate_alternate == 0, contig + ": phasing called the placeholder SNV");
 }
 
+void check_evidence_boundaries() {
+    bamseek::EvidenceEngine engine({.uri = BAM_SEEK_ALLELES_BAM});
+    for (const auto* contig : {"edge", "edgeN"}) {
+        check_shifted(engine, contig, 99, "ACCGTGATGCA", "A", 0, 0, 0);
+        check_shifted(engine, contig, 99, "ACCGTG", "A", 0, 0, 0);
+    }
+    check_shifted(engine, "chr9", 5070033, "AAATGAA", "A", 0, 0, 0);
+    check_shifted(engine, "chr9", 5073769, "G", "T", 1, 9, 0);
+    const auto bases = engine.base_counts("chr9", 5073769, 5073770, {});
+    expect(bases.reference_matches[0] == 9 && bases.t[0] == 1 && bases.n[0] == 0, "SEQ = counted as N");
+
+    for (const auto* contig : {"skip", "quality"}) {
+        check_shifted(engine, contig, 99, "ACCGTGATGCA", "A", 0, 1, 0);
+        const auto phase = engine.phase_pair({"deletion", contig, 99, "ACCGTGATGCA", "A"},
+                                             {"partner", contig, 98, "G", "T"}, {});
+        expect(phase.counts.reference_reference == 1 && phase.counts.alternate_reference == 0,
+               "a skip or low-quality clip supported a deletion in phasing");
+    }
+    bamseek::FilterSettings relaxed;
+    relaxed.minimum_base_quality = 0;
+    const auto clip = engine.evaluate({bamseek::VariantQuery{"clip", "quality", 99, "ACCGTGATGCA", "A"}}, relaxed);
+    expect(clip.results.size() == 1 && std::get<bamseek::VariantEvidence>(clip.results[0]).counts.alternate_reads == 1,
+           "the distinguishing bases should count at Q0");
+
+    for (const auto mode : {bamseek::MoleculeMode::raw_reads, bamseek::MoleculeMode::auto_detect,
+                            bamseek::MoleculeMode::selected_tag}) {
+        bamseek::FilterSettings filters;
+        filters.molecule_mode = mode;
+        filters.molecule_tag = "MI";
+        const bool raw = mode == bamseek::MoleculeMode::raw_reads;
+        const auto batch = engine.evaluate({bamseek::VariantQuery{"anonymous", "blank", 99, "A", "T"}}, filters);
+        const auto& counts = std::get<bamseek::VariantEvidence>(batch.results.at(0)).counts;
+        expect(counts.reference_molecules == (raw ? 4 : 1) && counts.alternate_molecules == (raw ? 2 : 1),
+               "anonymous reads must remain distinct unless grouped by a real tag");
+        const auto anonymous = engine.phase_pair({"first", "anonymous", 99, "A", "T"},
+                                                 {"second", "anonymous", 109, "A", "T"}, filters);
+        expect(anonymous.counts.alternate_alternate == 2, "identical anonymous spanning records collapsed");
+        // Both targets share tags with the same rare marker, but the left
+        // target is only on improper mates of the reads carrying the marker.
+        const auto local = engine.dev_local_phase({{"first", "local", 99, "A", "T"},
+                                                   {"second", "local", 124, "A", "T"}}, filters);
+        expect(local.size() == 1 && local.front().discovered_snps == 1
+               && local.front().classification == bamseek::DevLocalPhaseClassification::unresolved,
+               "a shared tag linked improper mates through a rare marker");
+        for (const std::string contig : {"phase", "proper", "unrelated", "spanning"}) {
+            const auto phase = engine.phase_pair({"first", contig, 99, "A", "T"},
+                                                 {"second", contig, contig == "spanning" ? 109 : 199, "A", "T"}, filters);
+            const bool valid = contig == "proper" || contig == "spanning";
+            const int expected = valid ? (raw && contig == "spanning" ? 3 : 2) : 0;
+            expect(phase.counts.alternate_alternate == expected && phase.direct_phasing_possible == valid,
+                   contig + ": tags changed the physical linkage requirement");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
+    check_evidence_boundaries();
     bamseek::EvidenceEngine engine({.uri = BAM_SEEK_INDEL_BAM});
     const std::string dup = "ATGTTGTTTTAAGTTAGAGTTGGACATCTATACGTCAGTCCTAAACATAG";
     const std::string novel = "CATTTTAGCGAACAAACCTGACGTAAAGCTTACACTCCTTCCTACACAGC";

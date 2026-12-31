@@ -40,7 +40,39 @@ def write_bam(name, text):
     subprocess.run(["samtools", "index", name], check=True)
 
 
+def check_alleles():
+    write_bam("alleles.bam", (SCRIPTS.parent / "tests/fixtures/alleles.sam").read_bytes())
+    Path("alleles.txt").write_text(
+        "edge 100 ACCGTGATGCA A\nedge 100 ACCGTG A\nedgeN 100 ACCGTGATGCA A\n"
+        "skip 100 ACCGTGATGCA A\nquality 100 ACCGTGATGCA A\nblank 100 A T\n"
+        "chr9 5070034 AAATGAA A\nchr9 5073770 G T\n")
+    args = ("--bam", "alleles.bam", "--variants", "alleles.txt")
+    status, rows, narrative, _ = run("bam_seek_report", *args)
+    assert status == 0 and len(rows) == 8, rows
+    # Neither random clips nor Ns supply a deletion junction. A reference skip
+    # and clips where only Q0 bases discriminate ALT must also stay uncalled.
+    for row in rows[:5]:
+        assert row["alt_reads"] == "0" and row["uncallable_alignments"] == "1", row
+        assert row["ref_reads"] == ("1" if row["contig"] in ("skip", "quality") else "0"), row
+    assert rows[5]["ref_molecules"] == "4" and rows[5]["alt_molecules"] == "2", rows[5]
+    assert "unnamed reads" in rows[5]["molecule_tag"]
+    _, tagged, _, _ = run("bam_seek_report", *args, "--molecule-tag", "MI")
+    assert tagged[5]["ref_molecules"] == tagged[5]["alt_molecules"] == "1", tagged[5]
+    _, relaxed, _, _ = run("bam_seek_report", *args, "--min-baseq", "0")
+    assert relaxed[4]["alt_reads"] == "1", relaxed[4]
+    status, panel, summary, _ = run("bam_seek_disease_panel", "--bam", "alleles.bam")
+    assert status == 0 and len(panel) == 15
+    hits = {row["position"]: row for row in panel}
+    for deletion, snv in ((rows[6], rows[7]), (hits["5070034"], hits["5073770"])):
+        assert deletion["alt_reads"] == "0" and deletion["read_vaf"] == "NA", deletion
+        assert (snv["ref_reads"], snv["alt_reads"], snv["other_reads"]) == ("9", "1", "0"), snv
+        assert snv["read_vaf"] == snv["molecule_vaf"] == "0.1", snv
+    assert hits["5070034"]["status"] == "no_callable_reads"
+    assert "1/10 consensus reads" in summary and "1/10 consensus reads" in narrative
+
+
 def main():
+    check_alleles()
     shifted = {
         "shift_del 1003 AAATGAA A": (20, 20, 0),
         "shift_del 1002 GAAATGA G": (20, 20, 0),

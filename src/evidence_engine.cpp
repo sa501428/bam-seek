@@ -378,7 +378,7 @@ BaseCountWindow empty_count_window(const std::string& contig, const std::int64_t
     window.start = start;
     window.end = end;
     const auto width = static_cast<std::size_t>(end - start);
-    for (auto* column : {&window.a, &window.c, &window.g, &window.t, &window.n,
+    for (auto* column : {&window.a, &window.c, &window.g, &window.t, &window.n, &window.reference_matches,
                          &window.deletions, &window.insertions, &window.low_quality}) {
         column->assign(width, 0);
     }
@@ -415,6 +415,7 @@ struct LocalHaplotypes {
     std::int64_t anchor_index{};  // Index of the anchor (last shared base) in both.
     std::int64_t inserted{};      // Number of inserted bases (0 for a deletion).
     std::int64_t deleted{};       // Number of deleted bases (0 for an insertion).
+    int minimum_base_quality{};
     bool fit_reads = false;       // Long enough to compare whole reads with both haplotypes.
     // The reference with each other insertion (or deletion) that the reads carry.
     // Neighboring duplications, say, can differ from each other by a single base,
@@ -504,6 +505,7 @@ std::optional<LocalHaplotypes> local_haplotypes(const VariantQuery& query, const
     const auto shared = std::min(query.reference.size(), query.alternate.size());
     const auto anchor = query.position + static_cast<std::int64_t>(shared) - 1;
     LocalHaplotypes haplotypes;
+    haplotypes.minimum_base_quality = filters.minimum_base_quality;
     haplotypes.fit_reads = length >= minimum_fitted_indel;
     haplotypes.window_start = std::max<std::int64_t>(0, query.position - flank);
     const auto window_end = query.position + static_cast<std::int64_t>(query.reference.size()) + flank;
@@ -876,6 +878,12 @@ HaplotypeVerdict fit_indel_haplotypes(
     const auto read_base = [&alignment](const std::int64_t index) {
         return static_cast<char>(std::toupper(static_cast<unsigned char>(alignment.sequence[static_cast<std::size_t>(index)])));
     };
+    // A low-quality or ambiguous base must not distinguish the two placements.
+    const auto usable = [&](const std::int64_t index) {
+        const char base = read_base(index);
+        return (base == 'A' || base == 'C' || base == 'G' || base == 'T')
+            && base_quality_at(alignment, static_cast<std::size_t>(index)) >= haplotypes.minimum_base_quality;
+    };
     struct Fit { std::int64_t mismatches = std::numeric_limits<std::int64_t>::max(); std::int64_t offset{}; };
     // Small jitter covers aligners shifting an indel or the alignment start.
     constexpr std::int64_t jitter = 3;
@@ -895,7 +903,7 @@ HaplotypeVerdict fit_indel_haplotypes(
                 const auto position = offset + index;
                 if (position < 0 || position >= static_cast<std::int64_t>(haplotype.size())) continue;
                 const auto expected_base = haplotype[static_cast<std::size_t>(position)];
-                if (expected_base == 'N') continue;
+                if (expected_base == 'N' || !usable(index)) continue;
                 ++compared;
                 if (read_base(index) != expected_base) ++mismatches;
             }
@@ -920,6 +928,25 @@ HaplotypeVerdict fit_indel_haplotypes(
     };
     const auto tolerance = std::max<std::int64_t>(3, (last - first) / 10);
     if (std::min(reference_fit.mismatches, alternate_fit.mismatches) > tolerance) return {near ? HaplotypeFit::poor : HaplotypeFit::tie, 0};
+    // Counting mismatches on different sets of bases can make an unknown
+    // flank look like a perfect match. Verify the margin on the same usable
+    // read bases, with known sequence at both winning placements.
+    if (alternate_fit.mismatches < reference_fit.mismatches) {
+        if (reference_fit.mismatches == std::numeric_limits<std::int64_t>::max()) return {HaplotypeFit::tie, 0};
+        std::int64_t advantage = 0;
+        for (auto index = first; index < last; ++index) {
+            const auto r = reference_fit.offset + index;
+            const auto a = alternate_fit.offset + index;
+            if (r < 0 || r >= static_cast<std::int64_t>(haplotypes.reference.size())
+                || a < 0 || a >= static_cast<std::int64_t>(haplotypes.alternate.size()) || !usable(index)) continue;
+            const auto ref = haplotypes.reference[static_cast<std::size_t>(r)];
+            const auto alt = haplotypes.alternate[static_cast<std::size_t>(a)];
+            if (ref == 'N' || alt == 'N') continue;
+            advantage += (read_base(index) != ref) - (read_base(index) != alt);
+        }
+        if (advantage < 2) return near ? fit_indel_haplotypes(alignment, haplotypes, false)
+                                       : HaplotypeVerdict{HaplotypeFit::tie, 0};
+    }
     // ALT needs two bases of difference: one could be a sequencing error.
     // Subtract from REF so an unavailable ALT fit (INT64_MAX) cannot overflow.
     if (alternate_fit.mismatches <= reference_fit.mismatches - 2) {
@@ -965,6 +992,36 @@ public:
     AlleleCaller(VariantQuery query, const std::vector<igv::Alignment>& alignments, const FilterSettings& filters)
         : query_(std::move(query)), haplotypes_(local_haplotypes(query_, alignments, filters)) {}
     AlleleCall operator()(const igv::Alignment& alignment) const {
+        // A reference skip is not observation of a genomic junction. Resolve
+        // SAM SEQ '=' only at aligned positions where the query supplies REF.
+        const bool equals = alignment.sequence.find('=') != std::string::npos;
+        const auto end = query_.position + static_cast<std::int64_t>(query_.reference.size());
+        const auto required_end = end + (query_.alternate.starts_with(query_.reference) ? 1 : 0);
+        std::optional<igv::Alignment> resolved;
+        auto pos = alignment.interval.start;
+        std::size_t index = 0;
+        for (const auto& operation : alignment.cigar) {
+            const auto kind = operation.operation;
+            const auto length = static_cast<std::int64_t>(operation.length);
+            const bool aligned = kind == 'M' || kind == '=' || kind == 'X';
+            if (kind == 'N' && pos < required_end && pos + length > query_.position) return {Allele::no_call, 0};
+            if (equals && aligned) {
+                for (auto at = std::max(pos, query_.position); at < std::min(pos + length, end); ++at) {
+                    const auto i = index + static_cast<std::size_t>(at - pos);
+                    if (i < alignment.sequence.size() && alignment.sequence[i] == '=') {
+                        if (!resolved) resolved = alignment;
+                        resolved->sequence[i] = query_.reference[static_cast<std::size_t>(at - query_.position)];
+                    }
+                }
+            }
+            if (aligned || kind == 'D' || kind == 'N') pos += length;
+            if (aligned || kind == 'I' || kind == 'S') index += static_cast<std::size_t>(length);
+        }
+        return call(resolved ? *resolved : alignment);
+    }
+
+private:
+    AlleleCall call(const igv::Alignment& alignment) const {
         if (!anchored_or_single_base(query_)) return call_complex_allele(alignment, query_, *haplotypes_);
         const auto cigar_call = call_allele(alignment, query_);
         if (!haplotypes_ || cigar_call.allele == Allele::alternate) return cigar_call;
@@ -986,7 +1043,6 @@ public:
         return cigar_call;
     }
 
-private:
     // Whether the read's CIGAR has an insertion after a REF base, or a
     // deletion touching the REF allele or the base after it.
     bool indel_at_site(const igv::Alignment& alignment) const {
@@ -1034,6 +1090,7 @@ void tally_alignment(BaseCountWindow& window, const igv::Alignment& alignment, c
                         case 'C': ++window.c[index]; break;
                         case 'G': ++window.g[index]; break;
                         case 'T': ++window.t[index]; break;
+                        case '=': ++window.reference_matches[index]; break;
                         default: ++window.n[index]; break;
                     }
                 }
@@ -1103,22 +1160,28 @@ std::string molecule_key(const igv::Alignment& alignment, const std::string& tag
     return key.str();
 }
 
-std::string fragment_key(const igv::Alignment& alignment) {
-    if (!alignment.name.empty()) return "pair|" + alignment.name;
-    std::ostringstream key;
-    key << "alignment|" << alignment.interval.contig << ':' << alignment.interval.start << '-'
-        << alignment.interval.end << '|' << alignment.flags;
-    return key.str();
+bool has_read_name(const igv::Alignment& alignment) {
+    return !alignment.name.empty() && alignment.name != "*";
 }
 
-std::string alignment_record_key(const igv::Alignment& alignment) {
-    std::ostringstream key;
-    key << alignment.name << '|' << alignment.interval.contig << ':' << alignment.interval.start << '-'
-        << alignment.interval.end << '|' << alignment.flags << '|';
-    for (const auto& operation : alignment.cigar) key << operation.length << operation.operation;
-    key << '|' << alignment.sequence;
-    return key.str();
+bool proper_mates(const igv::Alignment& left, const igv::Alignment& right) {
+    constexpr auto proper = flag_paired | flag_proper_pair;
+    if (!has_read_name(left) || left.name != right.name || (left.flags & right.flags & proper) != proper) return false;
+    return ((left.flags & flag_first_mate) && (right.flags & flag_second_mate))
+        || ((left.flags & flag_second_mate) && (right.flags & flag_first_mate));
 }
+
+// HTSlib returns the same records in file order for overlapping windows.
+// Preserve repeated anonymous records within a window, while recognizing
+// each one again when another locus fetches it. Include qualities and tags.
+struct WindowRecordKeys {
+    std::unordered_map<std::string, std::size_t> anonymous;
+
+    std::string operator()(const igv::Alignment& alignment) {
+        if (has_read_name(alignment)) return alignment.raw_record;
+        return alignment.raw_record + '\t' + std::to_string(++anonymous[alignment.raw_record]);
+    }
+};
 
 void add_count(EvidenceCounts& counts, const Allele allele, const bool reverse) {
     switch (allele) {
@@ -1184,6 +1247,7 @@ VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const Varia
     const auto selected_tag = choose_tag(callable_alignments, filters);
     std::unordered_map<std::string, std::vector<Allele>> molecule_calls;
     bool used_fragment_fallback = false;
+    bool anonymous = false;
     for (const auto& called_read : called_reads) {
         const auto& alignment = *called_read.alignment;
         const auto called = called_read.call;
@@ -1191,8 +1255,14 @@ VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const Varia
         auto molecule_id = selected_tag.empty() ? std::string{} : molecule_key(alignment, selected_tag);
         if (molecule_id.empty()) {
             if (!selected_tag.empty()) ++evidence.reads_missing_molecule_tag;
-            molecule_id = fragment_key(alignment);
-            used_fragment_fallback = true;
+            if (has_read_name(alignment)) {
+                molecule_id = "pair|" + alignment.name;
+                used_fragment_fallback = true;
+            } else {
+                // Even identical records may be distinct anonymous reads.
+                molecule_id = "read|" + std::to_string(evidence.reads.size());
+                anonymous = true;
+            }
         }
         std::string summary = allele_name(called.allele);
         summary += " mapQ=";
@@ -1216,6 +1286,7 @@ VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const Varia
     evidence.molecule_counts_available = !molecule_calls.empty();
     evidence.molecule_tag_used = selected_tag.empty() ? "paired fragments by read name" : selected_tag;
     if (!selected_tag.empty() && used_fragment_fallback) evidence.molecule_tag_used += " + pair fallback";
+    if (anonymous) evidence.molecule_tag_used += " + unnamed reads counted individually";
     const bool molecule_threshold_met = evidence.molecule_counts_available
         && evidence.counts.alternate_molecules >= filters.minimum_alternate_molecules;
     evidence.passes_thresholds = evidence.counts.alternate_reads >= filters.minimum_alternate_reads
@@ -1397,27 +1468,26 @@ PhaseEvidence EvidenceEngine::phase_pair(
     struct PhaseCall {
         Allele allele = Allele::no_call;
         std::string alignment_record;
-        std::uint16_t flags{};
+        const igv::Alignment* alignment{};
     };
     struct MoleculeCalls {
         std::vector<PhaseCall> first;
         std::vector<PhaseCall> second;
-        bool grouped_by_tag = false;
     };
     std::unordered_map<std::string, MoleculeCalls> molecule_calls;
     bool used_fragment_fallback = false;
+    std::array<WindowRecordKeys, 2> record_keys;
     for (const auto& called : called_alignments) {
         auto molecule_id = selected_tag.empty() ? std::string{} : molecule_key(*called.alignment, selected_tag);
-        const bool grouped_by_tag = !molecule_id.empty();
+        const auto record = record_keys[static_cast<std::size_t>(called.locus)](*called.alignment);
         if (molecule_id.empty()) {
             if (!selected_tag.empty()) ++evidence.reads_missing_molecule_tag;
-            molecule_id = fragment_key(*called.alignment);
+            molecule_id = has_read_name(*called.alignment) ? "pair|" + called.alignment->name : "record|" + record;
             used_fragment_fallback = true;
         }
         auto& calls = molecule_calls[molecule_id];
-        calls.grouped_by_tag = calls.grouped_by_tag || grouped_by_tag;
         (called.locus == 0 ? calls.first : calls.second).push_back(
-            {called.allele, alignment_record_key(*called.alignment), called.alignment->flags});
+            {called.allele, record, called.alignment});
     }
     evidence.molecule_tag_used = selected_tag.empty() ? "paired fragments by read name" : selected_tag;
     if (!selected_tag.empty() && used_fragment_fallback) evidence.molecule_tag_used += " + pair fallback";
@@ -1427,35 +1497,23 @@ PhaseEvidence EvidenceEngine::phase_pair(
     };
     for (const auto& [identifier, calls] : molecule_calls) {
         (void)identifier;
-        const bool same_read_observes_both = std::any_of(calls.first.begin(), calls.first.end(), [&](const auto& first_call) {
-            return std::any_of(calls.second.begin(), calls.second.end(), [&](const auto& second_call) {
-                return first_call.alignment_record == second_call.alignment_record;
-            });
-        });
-        const bool valid_read_pair_observes_both = std::any_of(calls.first.begin(), calls.first.end(), [&](const auto& first_call) {
-            return std::any_of(calls.second.begin(), calls.second.end(), [&](const auto& second_call) {
-                const bool valid_flags = (first_call.flags & (flag_paired | flag_proper_pair))
-                        == (flag_paired | flag_proper_pair)
-                    && (second_call.flags & (flag_paired | flag_proper_pair)) == (flag_paired | flag_proper_pair);
-                const bool opposite_mates = ((first_call.flags & flag_first_mate) != 0
-                        && (second_call.flags & flag_second_mate) != 0)
-                    || ((first_call.flags & flag_second_mate) != 0
-                        && (second_call.flags & flag_first_mate) != 0);
-                return valid_flags && opposite_mates;
-            });
-        });
-        if (!calls.grouped_by_tag && !same_read_observes_both && !valid_read_pair_observes_both) {
-            ++evidence.counts.noninformative_molecules;
-            continue;
-        }
-        const auto phase_consensus = [](const std::vector<PhaseCall>& observations) {
+        // Tags collapse observations only after a physical link has been
+        // established. A different template sharing the tag cannot vote at
+        // just one locus and change a linked fragment's consensus.
+        const auto linked = [](const PhaseCall& a, const PhaseCall& b) {
+            return a.alignment_record == b.alignment_record || proper_mates(*a.alignment, *b.alignment);
+        };
+        const auto phase_consensus = [&](const auto& observations, const auto& partners) {
             std::vector<Allele> alleles;
-            alleles.reserve(observations.size());
-            for (const auto& observation : observations) alleles.push_back(observation.allele);
+            for (const auto& observation : observations) {
+                if (std::any_of(partners.begin(), partners.end(), [&](const auto& partner) {
+                        return linked(observation, partner);
+                    })) alleles.push_back(observation.allele);
+            }
             return consensus_allele(alleles);
         };
-        const auto first_call = phase_consensus(calls.first);
-        const auto second_call = phase_consensus(calls.second);
+        const auto first_call = phase_consensus(calls.first, calls.second);
+        const auto second_call = phase_consensus(calls.second, calls.first);
         if (!is_informative_allele(first_call) || !is_informative_allele(second_call)) {
             ++evidence.counts.noninformative_molecules;
             continue;
@@ -1566,9 +1624,10 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
     std::unordered_set<std::string> seen_alignments;
     for (const auto& variant : resolved) {
         check_cancel();
+        WindowRecordKeys record_key;
         for (auto alignment : reader_->get(variant.query_window())) {
             if (!include_alignment(alignment, filters)) continue;
-            const auto key = alignment_record_key(alignment);
+            const auto key = record_key(alignment);
             if (seen_alignments.insert(key).second) alignments.push_back(std::move(alignment));
         }
     }
@@ -1592,7 +1651,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
             const auto alignment_snapshot_size = alignments.size();
             for (std::size_t index = 0; index < alignment_snapshot_size; ++index) {
                 const auto& alignment = alignments[index];
-                if (alignment.name.empty() || !alignment.mate
+                if (!has_read_name(alignment) || !alignment.mate
                     || alignment.mate->contig != resolved.front().contig
                     || alignment.mate->start < interval_start || alignment.mate->start >= interval_end
                     || (alignment.flags & (flag_paired | flag_proper_pair)) != (flag_paired | flag_proper_pair)) continue;
@@ -1607,8 +1666,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
                     const bool opposite_mates = ((read_flags & flag_first_mate) != 0 && (mate.flags & flag_second_mate) != 0)
                         || ((read_flags & flag_second_mate) != 0 && (mate.flags & flag_first_mate) != 0);
                     if (mate.name != read_name || !opposite_mates || !include_alignment(mate, filters)) continue;
-                    const auto key = alignment_record_key(mate);
-                    if (seen_alignments.insert(key).second) alignments.push_back(std::move(mate));
+                    if (seen_alignments.insert(mate.raw_record).second) alignments.push_back(std::move(mate));
                 }
             }
             std::vector<const igv::Alignment*> round_pointers;
@@ -1619,9 +1677,9 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
             for (const auto& alignment : alignments) {
                 auto key = round_tag.empty() ? std::string{} : molecule_key(alignment, round_tag);
                 if (key.empty()) {
-                    const bool proper_pair = !alignment.name.empty()
+                    const bool proper_pair = has_read_name(alignment)
                         && (alignment.flags & (flag_paired | flag_proper_pair)) == (flag_paired | flag_proper_pair);
-                    key = proper_pair ? "pair|" + alignment.name : alignment_record_key(alignment);
+                    key = proper_pair ? "pair|" + alignment.name : "record|" + std::to_string(&alignment - alignments.data());
                 }
                 round_groups[key].push_back(&alignment);
             }
@@ -1688,9 +1746,10 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
                 if (queried_positions.size() >= maximum_marker_queries) break;
                 check_cancel();
                 queried_positions.insert(position);
+                WindowRecordKeys record_key;
                 for (auto alignment : reader_->get({resolved.front().contig, position, position + 1})) {
                     if (!include_alignment(alignment, filters)) continue;
-                    const auto key = alignment_record_key(alignment);
+                    const auto key = record_key(alignment);
                     if (seen_alignments.insert(key).second) {
                         alignments.push_back(std::move(alignment));
                         added = true;
@@ -1715,18 +1774,42 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
         auto molecule_id = selected_tag.empty() ? std::string{} : molecule_key(alignment, selected_tag);
         if (molecule_id.empty()) {
             if (!selected_tag.empty()) ++reads_missing_tag;
-            const bool proper_pair = !alignment.name.empty()
+            const bool proper_pair = has_read_name(alignment)
                 && (alignment.flags & (flag_paired | flag_proper_pair)) == (flag_paired | flag_proper_pair);
-            molecule_id = proper_pair ? "pair|" + alignment.name : alignment_record_key(alignment);
+            molecule_id = proper_pair ? "pair|" + alignment.name : "record|" + std::to_string(&alignment - alignments.data());
             used_fragment_fallback = true;
         }
         grouped_alignments[molecule_id].push_back(&alignment);
     }
 
+    // A tag may contain several unrelated templates. Keep the source of
+    // each vote in such families so every marker edge has a physical link.
+    struct Sources {
+        using Reads = std::vector<const igv::Alignment*>;
+        std::map<std::size_t, Reads> alternate;
+        std::map<std::pair<std::int64_t, char>, Reads> bases;
+
+        static bool linked(const Reads& first, const Reads& second) {
+            for (auto* a : first) {
+                for (auto* b : second) {
+                    if (a == b || proper_mates(*a, *b)) return true;
+                }
+            }
+            return false;
+        }
+    };
     struct MoleculeObservations {
         std::vector<Allele> targets;
         std::map<std::int64_t, char> bases;
         std::map<std::int64_t, std::uint8_t> base_strands;
+        std::unique_ptr<Sources> sources;
+
+        bool links_target(std::size_t target, std::int64_t position) const {
+            return !sources || Sources::linked(sources->alternate.at(target), sources->bases.at({position, bases.at(position)}));
+        }
+        bool links_markers(std::int64_t a, std::int64_t b) const {
+            return !sources || Sources::linked(sources->bases.at({a, bases.at(a)}), sources->bases.at({b, bases.at(b)}));
+        }
     };
     std::vector<AlleleCaller> callers;
     callers.reserve(resolved.size());
@@ -1737,6 +1820,9 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
         (void)identifier;
         check_cancel();
         MoleculeObservations molecule;
+        if (records.size() > 2 || (records.size() == 2 && !proper_mates(*records[0], *records[1]))) {
+            molecule.sources = std::make_unique<Sources>();
+        }
         molecule.targets.resize(resolved.size(), Allele::no_call);
         for (std::size_t target = 0; target < resolved.size(); ++target) {
             std::vector<Allele> calls;
@@ -1744,6 +1830,9 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
                 const auto call = callers[target](*alignment);
                 if (call.allele != Allele::no_call && call.minimum_base_quality >= filters.minimum_base_quality) {
                     calls.push_back(call.allele);
+                    if (molecule.sources && call.allele == Allele::alternate) {
+                        molecule.sources->alternate[target].push_back(alignment);
+                    }
                 }
             }
             if (!calls.empty()) molecule.targets[target] = consensus_allele(calls);
@@ -1759,6 +1848,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
                 if (base_and_quality.second < minimum_marker_base_quality
                     || (base != 'A' && base != 'C' && base != 'G' && base != 'T')) continue;
                 ++base_votes[position][base];
+                if (molecule.sources) molecule.sources->bases[{position, base}].push_back(alignment);
                 base_vote_strands[position][base] |= strand;
             }
         }
@@ -1834,7 +1924,8 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
         for (std::size_t marker = 0; marker < markers.size(); ++marker) {
             int cooccurring_molecules = 0;
             for (const auto& molecule : molecules) {
-                if (molecule.targets[target] == Allele::alternate && marker_present(molecule, marker)) {
+                if (molecule.targets[target] == Allele::alternate && marker_present(molecule, marker)
+                    && molecule.links_target(target, markers[marker].position)) {
                     ++cooccurring_molecules;
                 }
             }
@@ -1849,7 +1940,8 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
         for (std::size_t second = first + 1; second < markers.size(); ++second) {
             int cooccurring_molecules = 0;
             for (const auto& molecule : molecules) {
-                if (marker_present(molecule, first) && marker_present(molecule, second)) ++cooccurring_molecules;
+                if (marker_present(molecule, first) && marker_present(molecule, second)
+                    && molecule.links_markers(markers[first].position, markers[second].position)) ++cooccurring_molecules;
             }
             if (cooccurring_molecules < minimum_marker_support) continue;
             graph[first].push_back({second, cooccurring_molecules});
@@ -1921,7 +2013,7 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
             for (const auto& molecule : molecules) {
                 if (molecule.targets[target] != Allele::alternate) continue;
                 const auto allele = common_marker_allele(molecule, marker);
-                if (allele >= 0) ++counts[allele];
+                if (allele >= 0 && molecule.links_target(target, common_markers[marker].position)) ++counts[allele];
             }
             const int selected = counts[1] > counts[0] ? 1 : 0;
             const int support = counts[selected];
@@ -1943,7 +2035,8 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
             for (const auto& molecule : molecules) {
                 const auto left = common_marker_allele(molecule, first);
                 const auto right = common_marker_allele(molecule, second);
-                if (left >= 0 && right >= 0) ++counts[left][right];
+                if (left >= 0 && right >= 0
+                    && molecule.links_markers(common_markers[first].position, common_markers[second].position)) ++counts[left][right];
             }
             const int diagonal = counts[0][0] + counts[1][1];
             const int off_diagonal = counts[0][1] + counts[1][0];
@@ -2261,7 +2354,7 @@ BatchEvidence EvidenceEngine::evaluate(const std::vector<Query>& queries, const 
                         if (position < region->interval.start || position >= region->interval.end || base.second < filters.minimum_base_quality) continue;
                         const auto offset = static_cast<std::size_t>(position - region->interval.start);
                         const auto reference_base = static_cast<char>(std::toupper(static_cast<unsigned char>(reference_bases[offset])));
-                        if (base.first != reference_base && reference_base != 'N' && base.first != 'N') ++alternate_observations[position][base.first];
+                        if (base.first != reference_base && reference_base != 'N' && base.first != 'N' && base.first != '=') ++alternate_observations[position][base.first];
                     }
                 }
                 RegionEvidence region_evidence{*region, "No candidates met the selected thresholds.", {}};

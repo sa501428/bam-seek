@@ -30,6 +30,7 @@ struct ViewerBam {
     QString index_path;
     QString name;
     bool current = false;
+    QString panel_error;
 };
 
 struct ViewerEvidence {
@@ -113,6 +114,7 @@ private:
     void update_locus_text();
     void update_histogram();
     void update_evidence_strip();
+    void change_set(const QString& id);
     void rebuild_set_selector();
     void rebuild_variant_list();
     void select_variant(const QString& key, bool navigate_to);

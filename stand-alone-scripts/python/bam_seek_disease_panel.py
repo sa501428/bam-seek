@@ -5,6 +5,7 @@ import argparse
 from collections import Counter, defaultdict
 import csv
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, replace
 from functools import partial
 import os
@@ -415,7 +416,7 @@ def local_haplotypes(variant, reads, min_baseq):
     return start, index + min(len(ref), len(alt)) - 1, change, reference, alternate, rivals
 
 
-def fit_indel(read, haplotypes, near=True):
+def fit_indel(read, haplotypes, min_baseq, near=True):
     start, anchor, change, reference, alternate, rivals = haplotypes
     expected = read.start - read.leading_clip - start
     # Place the read by its bases at the site, which another gap before it has moved.
@@ -439,6 +440,8 @@ def fit_indel(read, haplotypes, near=True):
     if last - first < 2:
         return None, 0
 
+    usable = [i for i in range(first, last) if read.sequence[i] in "ACGT" and read.qualities[i] >= min_baseq]
+
     def best_fit(haplotype, shifts):
         best, placement = float("inf"), 0
         # A read aligned past the indel may need to move by its length in ALT.
@@ -446,7 +449,7 @@ def fit_indel(read, haplotypes, near=True):
             for shift in shifts:
                 offset = expected + jitter + shift
                 mismatches = compared = 0
-                for index in range(first, last):
+                for index in usable:
                     if mismatches >= best:
                         break
                     pos = offset + index
@@ -466,6 +469,18 @@ def fit_indel(read, haplotypes, near=True):
 
     if min(ref_mismatch, alt_mismatch) > max(3, (last - first) // 10):
         return ("poor" if near else None), 0
+    # Unknown sequence on one side cannot count as a better fit. Compare
+    # both winning placements on the same quality-qualified, known bases.
+    if alt_mismatch < ref_mismatch:
+        if ref_mismatch == float("inf"):
+            return None, 0
+        advantage = 0
+        for i in usable:
+            r, a = ref_offset + i, alt_offset + i
+            if 0 <= r < len(reference) and 0 <= a < len(alternate) and "N" not in (reference[r], alternate[a]):
+                advantage += (read.sequence[i] != reference[r]) - (read.sequence[i] != alternate[a])
+        if advantage < 2:
+            return fit_indel(read, haplotypes, min_baseq, near=False) if near else (None, 0)
     if alt_mismatch + 2 <= ref_mismatch:
         # The read must also fit ALT better than another indel that the sample carries. A read that
         # ends before the two differ fits both: it still supports ALT unless the other is commoner,
@@ -479,10 +494,22 @@ def fit_indel(read, haplotypes, near=True):
     if ref_mismatch < alt_mismatch:
         return "ref", quality(ref_offset, 2)
     # In a long repeat only bases farther away, where the read leaves it, can decide.
-    return fit_indel(read, haplotypes, near=False) if near else (None, 0)
+    return fit_indel(read, haplotypes, min_baseq, near=False) if near else (None, 0)
 
 
-def call_read(read, variant, haplotypes):
+def call_read(read, variant, haplotypes, min_baseq):
+    end = variant.start + len(variant.ref)
+    required_end = end + int(variant.alt.startswith(variant.ref))
+    if any(op == "N" and a < required_end and b > variant.start for a, b, op in read.deletions):
+        return None, 0
+    # SAM SEQ '=' is a reference match only at the original aligned position.
+    if "=" in read.sequence:
+        read = copy(read)
+        sequence = list(read.sequence)
+        for pos, i in read.bases.items():
+            if variant.start <= pos < end and sequence[i] == "=":
+                sequence[i] = variant.ref[pos - variant.start]
+        read.sequence = "".join(sequence)
     if haplotypes is not None and not anchored(variant):
         return call_complex(read, variant, haplotypes)
     allele, quality = call_cigar(read, variant)
@@ -499,7 +526,7 @@ def call_read(read, variant, haplotypes):
             op == "D" and left <= end and right > start for left, right, op in read.deletions
         ):
             return allele, quality
-    fitted, fit_quality = fit_indel(read, haplotypes)
+    fitted, fit_quality = fit_indel(read, haplotypes, min_baseq)
     # A fitted reference cannot supply a missing insertion flank.
     if fitted == "poor" or (fitted == "ref" and (haplotypes[2] > 0 or allele == "ref")):
         return allele, quality
@@ -518,7 +545,7 @@ def count_variant(reads, variant, options):
     haplotypes = local_haplotypes(variant, retained, options.min_baseq)
     callable_reads = []
     for read in retained:
-        allele, quality = call_read(read, variant, haplotypes)
+        allele, quality = call_read(read, variant, haplotypes, options.min_baseq)
         if allele is None:
             counts["uncallable_alignments"] += 1
         elif quality < options.min_baseq:
@@ -537,14 +564,17 @@ def count_variant(reads, variant, options):
         tag = next((candidate for candidate in ("MI", "RX", "UB") if callable_reads and
                     sum(bool(read.tags.get(candidate)) for read, _ in callable_reads) * 10 >= len(callable_reads) * 9), "")
     molecules = defaultdict(Counter)
-    for read, allele in callable_reads:
+    anonymous = False
+    for index, (read, allele) in enumerate(callable_reads):
         key = read.tag_key(tag) if tag else None
         if key is None:
             if tag:
                 counts["reads_missing_molecule_tag"] += 1
-            key = f"pair|{read.name}" if read.name else (
-                f"alignment|{read.contig}:{read.start}-{read.end}|{read.flag}"
-            )
+            if read.name and read.name != "*":
+                key = f"pair|{read.name}"
+            else:
+                key = f"read|{index}"
+                anonymous = True
         molecules[key][allele] += 1
     for votes in molecules.values():
         ref, alt, other = (votes[allele] for allele in ("ref", "alt", "other"))
@@ -553,6 +583,8 @@ def count_variant(reads, variant, options):
     counts["molecule_tag"] = tag or "paired fragments by read name"
     if counts["reads_missing_molecule_tag"]:
         counts["molecule_tag"] += " + pair fallback"
+    if anonymous:
+        counts["molecule_tag"] += " + unnamed reads counted individually"
     for unit, vaf in (("read", "read_vaf"), ("molecule", "molecule_vaf")):
         informative = counts[f"ref_{unit}s"] + counts[f"alt_{unit}s"]
         counts[f"informative_{unit}_depth"] = informative
