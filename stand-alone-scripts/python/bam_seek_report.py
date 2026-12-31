@@ -375,7 +375,8 @@ class Alignment:
         return bool(self.flag & (256 | 2048)), self.contig, min(self.start, self.mate_start), self.template_length
 
     def tag_key(self, tag, shared):
-        """The molecule that the tag names. A read without it takes the tag of its template.
+        """The molecule that the tag names. A read without it takes the tag of its template, and
+        mates that disagree count under both tags together.
 
         MI and a custom tag name the molecule by themselves, and so do the cell and UMI of
         CB and UB: the fragments of one tagged transcript start at different positions. RX,
@@ -385,7 +386,7 @@ class Alignment:
         template = self.template()
 
         def find(name):
-            return molecule_tag(self, name) or shared[name].get(template)
+            return "+".join(sorted(shared[name].get(template, ()))) or molecule_tag(self, name)
 
         value = find(tag)
         if not value or tag not in ("RX", "UB"):
@@ -409,9 +410,9 @@ def molecule_tag(read, name):
 
 
 def shared_tags(reads, tag):
-    """The tag (and for UB the CB) of each template, empty where its reads disagree, and its
-    placement: the first of its reads' answers, primary alignments before others, so that
-    outdated mate fields or a supplementary alignment cannot split it."""
+    """The tags (and for UB the CBs) of each template, and its placement: the first of its
+    reads' answers, primary alignments before others, so that outdated mate fields or a
+    supplementary alignment cannot split it."""
     shared = {tag: {}, "CB": {}, "placement": {}}
     for read in reads:
         template = read.template()
@@ -419,8 +420,8 @@ def shared_tags(reads, tag):
             continue
         for name in {tag, "CB"}:
             value = molecule_tag(read, name)
-            if value and shared[name].setdefault(template, value) != value:
-                shared[name][template] = ""
+            if value:
+                shared[name].setdefault(template, set()).add(value)
         shared["placement"][template] = min(shared["placement"].get(template, read.placement()), read.placement())
     return shared
 
@@ -434,16 +435,17 @@ def agrees(actual, qualities, expected, min_baseq):
     cutoff, and at least half of them pass it."""
     usable = [i for i, quality in enumerate(qualities) if quality >= min_baseq]
     return (len(actual) == len(expected) and len(usable) * 2 >= len(expected)
-            and all(expected[i] in (actual[i], "N") for i in usable))
+            and all(actual[i] == expected[i] for i in usable))
 
 
-def call_complex(read, variant, haplotypes, min_baseq):
+def call_complex(read, variant, haplotypes, min_baseq, observed=None):
     """Compare the read between aligned flanks with REF and ALT.
 
     When the aligner shifts a gap, try the aligned positions beside gaps as
     alternative flanks. Each flank can move independently of the other. The
     bases between such flanks and the variant may include one mismatch, such as
-    a nearby SNP; the variant's own bases may not.
+    a nearby SNP; the variant's own bases may not. observed receives the read's own
+    bases in place of an ALT that changes the length by as much as the read does.
     """
     window, _, change, reference, _, rivals = haplotypes
     start, end = variant.start, variant.start + len(variant.ref)
@@ -464,14 +466,21 @@ def call_complex(read, variant, haplotypes, min_baseq):
         junction = first + len(before)
         for allele, bases, net, allowed in (("alt", variant.alt, change, True), ("ref", variant.ref, 0, allow_reference)):
             resume = junction + 1 + len(bases)
-            if allowed and observed_change == net and same_allele(junction + 1, bases):
-                # ALT may not as well be another allele that more reads carry.
-                if allele == "alt" and any(same_allele(junction + 1, rival) for rival in rivals):
+            if not allowed or observed_change != net:
+                continue
+            around = read.sequence[first + 1:junction + 1] + read.sequence[resume:last]
+            if sum(actual != expected for actual, expected in zip(around, before + after)) > 1:
+                continue
+            if allele == "alt":
+                own = read_bases(read, junction + 1, resume, min_baseq)
+                if observed is not None:
+                    observed.append(own)
+                # ALT may not as well be another allele that as many reads carry.
+                if any(agree(own[0], rival) for rival in rivals):
                     continue
-                around = read.sequence[first + 1:junction + 1] + read.sequence[resume:last]
-                if sum(actual != expected for actual, expected in zip(around, before + after)) <= 1:
-                    # The bases on either side of the allele, and as many of its own as the shorter allele has.
-                    return allele, min(*read.qualities[junction:junction + judged + 1], read.qualities[resume])
+            if same_allele(junction + 1, bases):
+                # The bases on either side of the allele, and as many of its own as the shorter allele has.
+                return allele, min(*read.qualities[junction:junction + judged + 1], read.qualities[resume])
         return ("other", min(read.qualities[first:last + 1])) if need_other else (None, 0)
 
     left, right = start - 1, end
@@ -572,26 +581,27 @@ def call_cigar(read, variant):
     return "other", min(quality, inserted) if inserted is not None else quality
 
 
-def may_be_rival(read, variant, haplotypes, min_baseq):
-    """Whether the read's insertion after the anchor may as well be another one of the same
-    length that more reads carry, since they differ in low-quality bases."""
-    _, anchor, change, _, _, rivals = haplotypes
-    insertion = read.insertions.get(variant.start + len(variant.ref) - 1)
-    return insertion is not None and any(
-        commoner and net == change > 0 and start == anchor + 1 and agrees(*insertion, rival[start:start + change], min_baseq)
-        for rival, net, commoner, start in rivals)
+def may_be_rival(read, haplotypes, min_baseq):
+    """Whether the read's insertion may as well be another one that at least as many reads
+    carry, since they differ only where the read is low-quality."""
+    _, _, change, reference, alternate, rivals = haplotypes
+    rivals = [rival for rival, net, _, as_common in rivals if as_common and net == change > 0]
+    return bool(rivals) and any(
+        net == change and agree(bases, alternate[start:start + len(bases)])
+        and any(agree(with_event(reference, start, net, bases), rival) for rival in rivals)
+        for start, net, bases, _ in indel_events(read, haplotypes, min_baseq))
 
 
 def low_quality_alternate(read, variant, haplotypes, min_baseq):
     """The ALT call of a read whose insertion differs from ALT only in low-quality bases, or
-    None. It may not as well be another insertion that more reads carry."""
+    None. It may not as well be another insertion that as many reads carry."""
     anchor = variant.start + len(variant.ref) - 1
     if (haplotypes[2] < 0 or anchor not in read.insertions or any(a <= anchor + 1 < b for a, b, _ in read.deletions)
             or read.segment(variant.start, len(variant.ref))[0] != variant.ref):
         return None
     bases, qualities = read.insertions[anchor]
     if (not agrees(bases, qualities, variant.alt[len(variant.ref):], min_baseq)
-            or may_be_rival(read, variant, haplotypes, min_baseq)):
+            or may_be_rival(read, haplotypes, min_baseq)):
         return None
     return "alt", min(read.qualities[read.bases[anchor]], qualities[0])
 
@@ -633,73 +643,212 @@ def agree(left, right):
     return len(left) == len(right) and all(a == b or "N" in (a, b) for a, b in zip(left, right))
 
 
-def rival_alleles(reads, variant, min_baseq):
-    """For a delins with a longer ALT, the other alleles of its length that more reads spell
-    out than ALT.
+def read_bases(read, first, last, min_baseq):
+    """The read's bases [first, last) twice: with N for those below the quality cutoff, and as read."""
+    raw = "".join(base if base in "ACGT" else "N" for base in read.sequence[first:last])
+    known = "".join(base if quality >= min_baseq else "N" for base, quality in zip(raw, read.qualities[first:last]))
+    return known, raw
+
+
+def half_known(bases):
+    return bases.count("N") * 2 <= len(bases)
+
+
+def half_shown_known(known, raw):
+    """Whether at least half of the bases that the read shows are known. A clipped read may end
+    within an insertion."""
+    missing = raw.count("N")
+    return not raw or missing < len(raw) and (known.count("N") - missing) * 2 <= len(raw) - missing
+
+
+def spelled_alternate(alternate, reads):
+    """ALT's own bases as the reads that agree with it spell them, from (offset from the start
+    of those bases, known bases, raw bases, count) of each.
+
+    A base that is low-quality in every read is ALT's only if more than half of them still show
+    it; otherwise it is another base that they show. An allele that no read shows is then not taken from reads
+    that merely cannot rule it out.
+    """
+    shown, confirmed = [Counter() for _ in alternate], set()
+    for offset, known, raw, count in reads:
+        for position, (base, quality_base) in enumerate(zip(raw, known), offset):
+            if 0 <= position < len(alternate):
+                if quality_base != "N":
+                    confirmed.add(position)
+                elif base != "N":
+                    shown[position][base] += count
+    spelled = list(alternate)
+    for position, counts in enumerate(shown):
+        total, own = sum(counts.values()), counts.pop(alternate[position], 0)
+        if position not in confirmed and total and own * 2 <= total:
+            spelled[position] = max((base for base in "ACGT" if base != alternate[position]), key=lambda base: counts[base])
+    return "".join(spelled)
+
+
+def tell_apart(count, alternates, same):
+    """How many of the reads of ALT, given as (allele, count), are not the same as another
+    allele, counted no further than needed to compare them with that allele's own count."""
+    alternate_count = 0
+    for alternate, reads in alternates:
+        if alternate_count > count:
+            break
+        if not same(alternate):
+            alternate_count += reads
+    return alternate_count
+
+
+def rival_alleles(reads, variant, haplotypes, min_baseq):
+    """For a delins with a longer ALT, the other alleles of its length that at least as many
+    reads spell out.
 
     Only the first bases of a longer ALT are judged on their quality, so a read of a
-    similar allele could otherwise pass for ALT where they differ.
+    similar allele could otherwise pass for ALT where they differ. As in
+    rival_haplotypes, only reads that tell the two apart are compared.
     """
     alleles = Counter()
     for read in reads if len(variant.alt) > len(variant.ref) else ():
-        left, right = read.bases.get(variant.start - 1), read.bases.get(variant.start + len(variant.ref))
-        if left is not None and right is not None and right - left - 1 == len(variant.alt):
-            bases = "".join(base if base in "ACGT" and quality >= min_baseq else "N" for base, quality in
-                            zip(read.sequence[left + 1:right], read.qualities[left + 1:right]))
-            if bases.count("N") * 2 <= len(bases):
-                alleles[bases] += 1
-    alternate_count, others = 0, []
-    for bases in sorted(alleles, key=lambda allele: (allele.count("N"), allele)):
-        known = next((item for item in others if agree(item[0], bases)), None)
+        observed = []
+        call_complex(read, variant, haplotypes, min_baseq, observed)
+        alleles.update(observed[:1])
+    alternates, others = [], []
+    for bases, raw in sorted(alleles, key=lambda allele: (allele[0].count("N"), allele)):
+        count = alleles[bases, raw]
         if agree(bases, variant.alt):
-            alternate_count += alleles[bases]
-        elif known:
-            known[1] += alleles[bases]
-        else:
-            others.append([bases, alleles[bases]])
-    return [bases for bases, count in others if count > alternate_count]
+            alternates.append((0, bases, raw, count))
+        elif half_known(bases):
+            known = next((item for item in others if agree(item[0], bases)), None)
+            if known:
+                known[1] += count
+            else:
+                others.append([bases, count])
+    counted = [(bases, count) for _, bases, _, count in alternates]
+    rivals = [bases for bases, count in others if count >= tell_apart(count, counted, partial(agree, bases))]
+    spelled = spelled_alternate(variant.alt, alternates)
+    return rivals + [spelled] if spelled != variant.alt else rivals
 
 
-def rival_haplotypes(reads, start, change, reference, alternate, min_baseq):
-    """The local reference with each other insertion (or deletion) that the reads carry, its net length,
-    whether more reads spell it out than ALT, and where a pure insertion starts in it (or None).
+def indel_events(read, haplotypes, min_baseq):
+    """The read's insertions (or deletions) as long as the variant's, or long enough to be
+    fitted: start of the read's bases there in the local reference with the event applied,
+    change in length, and those bases from read_bases.
+
+    An insertion beside a deletion is one event: neither is ALT by itself. A repeat lets the
+    aligner put an insertion elsewhere than the variant list does, so the bases of one as
+    long as the variant's reach from the one place to the other, unless another gap lies
+    between. Of those outside the insertion, a base that differs from the reference is a
+    nearby variant and does not count, except to make up ALT.
+    """
+    start, anchor, change, reference, alternate, _ = haplotypes
+    place = anchor + 1
+    gaps = []  # Reference position, deleted length, read position, inserted length.
+    for op, pos, length, index in read.indels:
+        if op == "N":
+            continue
+        if not gaps or (pos, index) != (gaps[-1][0] + gaps[-1][1], gaps[-1][2] + gaps[-1][3]):
+            gaps.append([pos, 0, index, 0])
+        gaps[-1][3 if op == "I" else 1] += length
+    events = []
+    for pos, deleted, read_index, size in gaps:
+        index = pos - start
+        if ((size if change > 0 else deleted) < min(3, abs(change)) or read_index + size > len(read.sequence)
+                or not 0 < index < len(reference) - deleted):
+            continue
+        offset, first, last = index - read_index, index, index + size
+        if size - deleted == change > 0 and not any(
+                other[0] != pos and other[0] - start <= max(index, place) and sum(other[:2]) - start >= min(index, place)
+                for other in gaps):
+            first = max(offset, min(first, place))
+            last = min(offset + len(read.sequence), max(last, place + change))
+        known, raw = read_bases(read, first - offset, last - offset, min_baseq)
+        if size - deleted == change > 0 and not agree(known, alternate[first:last]):
+            usual = reference[first:index] + known[index - first:index + size - first] + reference[index + size - change:last - change]
+            known = "".join(base if "N" in (base, other) else other for base, other in zip(known, usual))
+        events.append((first, size - deleted, known, raw))
+    return events
+
+
+def with_event(reference, start, net, bases):
+    return reference[:start] + bases + reference[start + len(bases) - net:]
+
+
+def same_event(left, right):
+    """Whether two events, given as (start, change in length, known bases, haplotype), are one."""
+    if left[1] != right[1]:
+        return False
+    first, last = min(left[0], right[0]), max(event[0] + len(event[2]) for event in (left, right))
+    return agree(left[3][first:last], right[3][first:last])
+
+
+def fitted_insertion(read, haplotypes, min_baseq):
+    """The insertion of a read that fits ALT but whose own alignment does not show it, mostly
+    because it is clipped there, as from indel_events. Bases beyond the read's end are N."""
+    start, anchor, change, *_ = haplotypes
+    first, last = start + anchor - 25, start + anchor + 25
+    # Most reads align straight through the site and need no fit.
+    if change < 3 or (first in read.bases and last in read.bases
+                      and not any(first < pos <= last for _, pos, _, _ in read.indels)):
+        return []
+    offsets = []
+    if fit_indel(read, haplotypes, min_baseq, offsets=offsets)[0] != "alt":
+        return []
+    offset, end = offsets[0], anchor + 1 + change
+    first = min(max(offset, anchor + 1), end)
+    last = min(max(offset + len(read.sequence), first), end)
+    return [(anchor + 1, change, *("N" * (first - anchor - 1) + bases + "N" * (end - last)
+                                   for bases in read_bases(read, first - offset, last - offset, min_baseq)))]
+
+
+def rival_haplotypes(reads, haplotypes, min_baseq):
+    """The local reference with each other insertion (or deletion) that the reads carry, its net
+    length, and whether more reads, or at least as many, spell it out than ALT.
 
     Neighboring duplications, say, can differ from each other by a single base, so a
     read of one fits the other far better than REF. Much rarer ones may be errors.
-    An insertion beside a deletion is one event: neither is ALT by itself. Low-quality
-    inserted bases are unknown (N), or each misread copy of ALT would be a rival of its own.
+    ALT and a rival are compared by the reads that tell them apart: one that is
+    low-quality where they differ supports neither.
     """
+    _, anchor, change, reference, alternate, _ = haplotypes
     events = Counter()
     for read in reads:
-        gaps = []  # Reference position, deleted length, read position, inserted length.
-        for op, pos, length, index in read.indels:
-            if op == "N":
-                continue
-            if not gaps or (pos, index) != (gaps[-1][0] + gaps[-1][1], gaps[-1][2] + gaps[-1][3]):
-                gaps.append([pos, 0, index, 0])
-            gaps[-1][3 if op == "I" else 1] += length
-        for pos, deleted, index, size in gaps:
-            inserted = "".join(base if quality >= min_baseq else "N" for base, quality in
-                               zip(read.sequence[index:index + size], read.qualities[index:index + size]))
-            if (inserted.count("N") * 2 <= size and (size if change > 0 else deleted) >= 3
-                    and len(inserted) == size and 0 < pos - start < len(reference) - deleted):
-                events[pos - start, deleted, inserted] += 1
-    alternate_count, rivals = 0, []
-    # Count each other event with the events that agree with it, best known bases first.
-    for index, deleted, inserted in sorted(events, key=lambda event: (event[2].count("N"), event)):
-        count, net = events[index, deleted, inserted], len(inserted) - deleted
-        rival = reference[:index] + inserted + reference[index + deleted:]
-        if net == change and agree(rival, alternate):
-            alternate_count += count
+        events.update(indel_events(read, haplotypes, min_baseq) or fitted_insertion(read, haplotypes, min_baseq))
+    alternates, spelled, others = [], [], []
+    # Take events with the best known bases first, so that they stand for the others.
+    for event in sorted(events, key=lambda event: (event[2].count("N"), event)):
+        (start, net, bases, raw), count = event, events[event]
+        own = start, net, bases, with_event(reference, start, net, bases)
+        if net == change and agree(own[3], alternate):
+            alternates.append((own, count))
+            spelled.append((start - anchor - 1, bases, raw, count))
+        elif half_shown_known(bases, raw):
+            known = next((item for item in others if same_event(item[0], own)), None)
+            if known:
+                known[1] += count
+            else:
+                others.append([own, count])
+    commonest = max((count for _, count in others), default=0)
+    alternate_total = sum(count for _, count in alternates)
+    rivals = []
+    for own, count in others:
+        alternate_count = tell_apart(count, alternates, partial(same_event, own))
+        # Many reads of ALT may be too poor to tell it from a rival that is as common.
+        as_common = count >= alternate_count
+        # A single read that differs from better known ALT bases is ALT with an error.
+        if not as_common and count == 1 and own[1] == change > 0:
             continue
-        known = next((item for item in rivals if item[:2] == [index, deleted] and agree(item[2], inserted)), None)
-        if known:
-            known[3] += count
-        else:
-            rivals.append([index, deleted, inserted, count, rival])
-    commonest = max([alternate_count, *(item[3] for item in rivals)])
-    return [(rival, len(inserted) - deleted, count > alternate_count, None if deleted else index)
-            for index, deleted, inserted, count, rival in rivals if count * 10 >= commonest]
+        if count * 10 >= max(commonest, 0 if as_common else alternate_total):
+            rival, (first, net, bases, _) = own[3], own
+            # What the reads do not show of an insertion at ALT's own place is taken from ALT.
+            if net == change > 0 and first == anchor + 1:
+                last = first + len(bases)
+                filled = "".join(other if base == "N" else base for base, other in zip(rival[first:last], alternate[first:last]))
+                rival = rival[:first] + filled + rival[last:]
+            rivals.append((rival, net, count > alternate_count, as_common))
+    if change > 0:
+        own = alternate[anchor + 1:anchor + 1 + change]
+        shown = spelled_alternate(own, spelled)
+        if shown != own:
+            rivals.append((alternate[:anchor + 1] + shown + alternate[anchor + 1 + change:], change, True, True))
+    return rivals
 
 
 def local_haplotypes(variant, reads, min_baseq):
@@ -728,14 +877,20 @@ def local_haplotypes(variant, reads, min_baseq):
     consensus[index:index + len(ref)] = ref
     reference = "".join(consensus)
     alternate = reference[:index] + alt + reference[index + len(ref):]
-    fitted = anchored(variant) and abs(change) >= 3
-    rivals = rival_haplotypes(reads, start, change, reference, alternate, min_baseq) if fitted else []
+    haplotypes = (start, index + min(len(ref), len(alt)) - 1, change, reference, alternate, [])
     if not anchored(variant):
-        rivals = rival_alleles(reads, variant, min_baseq)
-    return start, index + min(len(ref), len(alt)) - 1, change, reference, alternate, rivals
+        rivals = rival_alleles(reads, variant, haplotypes, min_baseq)
+    # One inserted base is always judged on its quality, but the second of two is not.
+    elif abs(change) >= 3 or change == 2:
+        rivals = rival_haplotypes(reads, haplotypes, min_baseq)
+    else:
+        rivals = []
+    return *haplotypes[:-1], rivals
 
 
-def fit_indel(read, haplotypes, min_baseq, near=True):
+def fit_indel(read, haplotypes, min_baseq, near=True, offsets=None):
+    """Compare the read's bases near the indel with REF, ALT and their rivals. offsets receives
+    the index in ALT's haplotype of the first base of a read that fits ALT."""
     start, anchor, change, reference, alternate, rivals = haplotypes
     expected = read.start - read.leading_clip - start
     # Place the read by its bases at the site, which another gap before it has moved.
@@ -804,21 +959,25 @@ def fit_indel(read, haplotypes, min_baseq, near=True):
             if 0 <= r < len(reference) and 0 <= a < len(alternate) and "N" not in (reference[r], alternate[a]):
                 advantage += (read.sequence[i] != reference[r]) - (read.sequence[i] != alternate[a])
         if advantage < 2:
-            return fit_indel(read, haplotypes, min_baseq, near=False) if near else (None, 0)
+            return fit_indel(read, haplotypes, min_baseq, False, offsets) if near else (None, 0)
     if alt_mismatch + 2 <= ref_mismatch:
         # The read must also fit ALT better than another indel that the sample carries. A read that
         # ends before the two differ fits both: it still supports ALT unless the other is commoner,
-        # since a rarer one may be ALT itself with a sequencing error.
-        fits = [(best_fit(rival, (0, net))[0], commoner) for rival, net, commoner, _ in rivals]
-        rival_mismatch = min((fit for fit, commoner in fits if commoner or fit != alt_mismatch), default=float("inf"))
+        # since a rarer one may be ALT itself with a sequencing error, or is an insertion of the
+        # same length that is as common, as in may_be_rival.
+        fits = [(best_fit(rival, (0, net))[0], commoner or as_common and net == change > 0)
+                for rival, net, commoner, as_common in rivals]
+        rival_mismatch = min((fit for fit, possible in fits if possible or fit != alt_mismatch), default=float("inf"))
         if rival_mismatch == alt_mismatch:
             return None, 0
         allele = "alt" if alt_mismatch < rival_mismatch else "other"
+        if offsets is not None:
+            offsets.append(alt_offset)
         return allele, quality(alt_offset, anchor + max(0, change))
     if ref_mismatch < alt_mismatch:
         return "ref", quality(ref_offset, anchor + max(0, -change))
     # In a long repeat only bases farther away, where the read leaves it, can decide.
-    return fit_indel(read, haplotypes, min_baseq, near=False) if near else (None, 0)
+    return fit_indel(read, haplotypes, min_baseq, False, offsets) if near else (None, 0)
 
 
 def needed_bases(read, variant):
@@ -856,13 +1015,13 @@ def call_read(read, variant, haplotypes, min_baseq):
     if haplotypes is not None and not anchored(variant):
         return call_complex(read, variant, haplotypes, min_baseq)
     allele, quality = call_cigar(read, variant)
-    if haplotypes is not None and allele == "alt" and may_be_rival(read, variant, haplotypes, min_baseq):
+    if haplotypes is not None and allele == "alt" and may_be_rival(read, haplotypes, min_baseq):
         return None, 0
     if haplotypes is None or allele == "alt":
         return allele, quality
     shifted = shifted_indel_call(read, variant, haplotypes)
     if shifted and (shifted[0] == "alt" or allele == "ref"):
-        return shifted
+        return (None, 0) if shifted[0] == "alt" and may_be_rival(read, haplotypes, min_baseq) else shifted
     if abs(haplotypes[2]) < 3:
         return allele, quality
     if allele == "other":

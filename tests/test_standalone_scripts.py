@@ -94,6 +94,20 @@ def check_alleles():
     Path("relative.txt").write_text("relative_ins 100 G GGATTACAGGCATCCGTAACT\nrelative_delins 100 GG TGATTACAGGCATCCGTAACT\n")
     _, relatives, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "relative.txt")
     assert [[row[key] for key in ("ref_reads", "alt_reads", "other_reads")] for row in relatives] == [["2", "0", "3"]] * 2, relatives
+    # Reads that are low-quality at the only base where alleles differ fit all four, but only T
+    # is in the sample, also where every read is low-quality or clipped.
+    inserted = "GATTACAGGCA{}CCGTAACT"
+    for contig, ref, alt in (("absent_ins", "G", "G" + inserted), ("absent_low", "G", "G" + inserted), ("absent_clip", "G", "G" + inserted),
+                             ("absent_ins2", "G", "GC{}"), ("absent_delins", "GG", "T" + inserted), ("absent_repeat", "G", "GCA{}T")):
+        Path("absent.txt").write_text("".join(f"{contig} 100 {ref} {alt.format(base)}\n" for base in "ACGT"))
+        _, absent, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "absent.txt")
+        found = [(row["alt_reads"], row["ref_reads"]) for row in absent]
+        assert found == [("0", "2")] * 3 + [("7", "2")], (contig, found)
+    # Mates that disagree on their tag are still one molecule.
+    Path("clash.txt").write_text("umi_clash 100 A T\n")
+    for tag in ("read-name", "auto", "MI", "RX"):
+        _, (clash,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "clash.txt", "--molecule-tag", tag)
+        assert (clash["alt_molecules"], clash["ref_molecules"], clash["molecule_vaf"]) == ("1", "4", "0.2"), (tag, clash)
     # Each contig holds one molecule: fragments of one cell's transcript, a pair with an
     # outdated mate position, or both strands of a duplex molecule.
     for contig, tags in (("umi_cell", ("UB", "auto")), ("umi_stale", ("RX", "auto")), ("umi_duplex", ("MI", "RX", "auto"))):

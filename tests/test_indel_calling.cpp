@@ -277,6 +277,34 @@ void check_evidence_boundaries() {
                query.contig + ": reads of a similar allele were counted as ALT");
     }
 
+    // Reads that are low-quality at the only base where alleles differ fit all four,
+    // but only T is in the sample, also where every read is low-quality or clipped.
+    struct Absent { std::string contig, reference, before, after; int alternate_reads; };
+    for (const auto& allele : {Absent{"absent_ins", "G", "GGATTACAGGCA", "CCGTAACT", 7}, Absent{"absent_low", "G", "GGATTACAGGCA", "CCGTAACT", 7},
+                               Absent{"absent_clip", "G", "GGATTACAGGCA", "CCGTAACT", 7}, Absent{"absent_ins2", "G", "GC", "", 7},
+                               Absent{"absent_delins", "GG", "TGATTACAGGCA", "CCGTAACT", 7}, Absent{"absent_repeat", "G", "GCA", "T", 7}}) {
+        for (const std::string base : {"A", "C", "G", "T"}) {
+            const auto batch = engine.evaluate({bamseek::VariantQuery{base, allele.contig, 99, allele.reference, allele.before + base + allele.after}}, {});
+            const auto& counts = std::get<bamseek::VariantEvidence>(batch.results.at(0)).counts;
+            expect(counts.reference_reads == 2 && counts.alternate_reads == (base == "T" ? allele.alternate_reads : 0),
+                   allele.contig + " " + base + ": " + std::to_string(counts.alternate_reads) + " ALT and "
+                   + std::to_string(counts.reference_reads) + " REF reads");
+        }
+    }
+    // Mates that disagree on their tag are still one molecule.
+    for (const std::string tag : {"MI", "RX", "auto", "read name"}) {
+        bamseek::FilterSettings filters;
+        filters.molecule_mode = tag == "auto" ? bamseek::MoleculeMode::auto_detect
+            : tag == "read name" ? bamseek::MoleculeMode::raw_reads : bamseek::MoleculeMode::selected_tag;
+        filters.molecule_tag = tag;
+        const auto batch = engine.evaluate({bamseek::VariantQuery{"clash", "umi_clash", 99, "A", "T"}}, filters);
+        const auto& counts = std::get<bamseek::VariantEvidence>(batch.results.at(0)).counts;
+        const auto phase = engine.phase_pair({"first", "umi_clash", 99, "A", "T"}, {"second", "umi_clash", 109, "A", "T"}, filters);
+        expect(counts.alternate_molecules == 1 && counts.reference_molecules == 4 && phase.counts.alternate_alternate == 1
+               && phase.counts.reference_reference == 4 && phase.classification == bamseek::PhaseClassification::indeterminate,
+               tag + ": mates that disagree on their tag were counted as two molecules");
+    }
+
     const auto same_base = engine.phase_pair({"first", "same_base", 99, "A", "C"}, {"second", "same_base", 99, "A", "T"}, {});
     expect(same_base.classification == bamseek::PhaseClassification::indeterminate
            && same_base.reason.find("The variants overlap.") == 0, "two alleles of one base: " + same_base.reason);
