@@ -120,6 +120,28 @@ void check_evidence_boundaries() {
     const auto bases = engine.base_counts("chr9", 5073769, 5073770, {});
     expect(bases.reference_matches[0] == 9 && bases.t[0] == 1 && bases.n[0] == 0, "SEQ = counted as N");
 
+    // SEQ = is REF only where it is aligned. Reads whose bases around an indel stay
+    // unknown must not count as REF; other reads can supply those bases.
+    check_shifted(engine, "eq_hidden", 106, "G", "GCAG", 0, 0, 0);
+    check_shifted(engine, "eq_hidden", 106, "G", "T", 0, 4, 0);
+    check_shifted(engine, "eq_known", 106, "G", "GCAG", 2, 5, 0);
+    // A mate without the tag belongs to the molecule of its tagged mate.
+    for (const std::string tag : {"MI", "RX", "UB"}) {
+        bamseek::FilterSettings filters;
+        filters.molecule_mode = bamseek::MoleculeMode::selected_tag;
+        filters.molecule_tag = tag;
+        const bamseek::VariantQuery first{"first", "half_tag", 99, "A", "T"};
+        const bamseek::VariantQuery second{"second", "half_tag", 109, "A", "T"};
+        const auto batch = engine.evaluate({first}, filters);
+        const auto& evidence = std::get<bamseek::VariantEvidence>(batch.results.at(0));
+        expect(evidence.counts.alternate_reads == 2 && evidence.counts.alternate_molecules == 1
+               && evidence.reads_missing_molecule_tag == 1 && evidence.molecule_tag_used == tag,
+               tag + ": a pair with one untagged mate was not counted as one molecule");
+        const auto phase = engine.phase_pair(first, second, filters);
+        expect(phase.counts.alternate_alternate == 1 && phase.classification == bamseek::PhaseClassification::indeterminate,
+               tag + ": one pair met the two-molecule cis threshold");
+    }
+
     for (const auto* contig : {"skip", "quality"}) {
         check_shifted(engine, contig, 99, "ACCGTGATGCA", "A", 0, 1, 0);
         const auto phase = engine.phase_pair({"deletion", contig, 99, "ACCGTGATGCA", "A"},

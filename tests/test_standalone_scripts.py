@@ -67,6 +67,17 @@ def check_alleles():
     for mode in ("read-name", "auto", "MI"):
         _, (shared,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "shared.txt", "--molecule-tag", mode)
         assert (shared["ref_molecules"], shared["alt_molecules"], shared["molecule_vaf"]) == ("2", "2", "0.5"), shared
+    # A mate without the tag belongs to the molecule of its tagged mate.
+    Path("half_tag.txt").write_text("half_tag 100 A T\n")
+    for tag in ("MI", "RX", "UB"):
+        _, (pair,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "half_tag.txt", "--molecule-tag", tag)
+        assert [pair[key] for key in ("alt_reads", "alt_molecules", "reads_missing_molecule_tag", "molecule_tag")] == [
+            "2", "1", "1", tag], pair
+    # SEQ = must not hide a shifted insertion as REF, unless other reads supply the bases.
+    Path("equals.txt").write_text("eq_hidden 107 G GCAG\neq_hidden 107 G T\neq_known 107 G GCAG\n")
+    _, equals, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "equals.txt")
+    assert [[row[key] for key in ("alt_reads", "ref_reads", "other_reads", "uncallable_alignments")] for row in equals] == [
+        ["0", "0", "0", "4"], ["0", "4", "0", "0"], ["2", "5", "0", "0"]], equals
     # In both families ALT has 4 of 8 reads, ahead of REF and OTHER but not a majority.
     Path("half.txt").write_text("plurality 150 A T\n")
     _, (half,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "half.txt", "--molecule-tag", "MI")

@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QPlainTextEdit>
+#include <QPushButton>
 #include <QSemaphore>
 #include <QSettings>
 #include <QTableWidget>
@@ -300,11 +301,16 @@ struct GuiRegressionTests {
     }
 
     static void finish(MainWindow& window) {
+        // busy() turns false when the worker ends, just before the window is told.
+        // The window unlocks this button only while handling the finished work.
+        const auto pending = [&] {
+            return window.busy() || !window.load_bams_button_->isEnabled() || !window.queued_receiver_bams_.isEmpty();
+        };
         QElapsedTimer timer;
         timer.start();
-        do QCoreApplication::processEvents(QEventLoop::AllEvents, 20); while (window.busy() && timer.elapsed() < 10000);
+        do QCoreApplication::processEvents(QEventLoop::AllEvents, 20); while (pending() && timer.elapsed() < 10000);
         QCoreApplication::processEvents();
-        expect(!window.busy(), "a BAM or calculation did not finish");
+        expect(!pending(), "a BAM or calculation did not finish");
     }
 
     static void disease_panel_build() {

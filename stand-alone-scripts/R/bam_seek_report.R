@@ -595,7 +595,8 @@ local_haplotypes <- function(query, reads, min_baseq) {
   votes <- integer(width * length(bases))
   minimum_vote_quality <- max(10L, min_baseq)
   for (read in reads) {
-    base <- match(read$sequence[read$indices], bases)
+    # In a read that writes its matches as '=', the bases spelled out are its mismatches.
+    base <- if ("=" %in% read$sequence) rep.int(NA_integer_, length(read$indices)) else match(read$sequence[read$indices], bases)
     keep <- !is.na(base) & read$positions >= window_start & read$positions < end &
       read$quality[read$indices] >= minimum_vote_quality
     slots <- (base[keep] - 1L) * width + read$positions[keep] - window_start + 1L
@@ -706,16 +707,37 @@ fit_indel <- function(read, haplotypes, near = TRUE) {
   if (near) fit_indel(read, haplotypes, near = FALSE) else call("")
 }
 
+# The reference interval whose bases decide a read's call: around the variant, and as
+# far as a gap of its size that the aligner may have placed elsewhere.
+needed_bases <- function(read, query) {
+  margin <- 30
+  start <- query$position - 1
+  net <- nchar(query$alt) - nchar(query$ref)
+  own <- read$indel_op == (if (net > 0) "I" else "D") & read$indel_size == abs(net)
+  gap_start <- read$indel_start[own]
+  gap_end <- gap_start + if (net > 0) 0 else abs(net)
+  c(min(start - margin, gap_start - 1), max(start + max(nchar(query$ref), nchar(query$alt)) + margin, gap_end + 1))
+}
+
 call_read <- function(read, query, haplotypes) {
   start <- query$position - 1
   end <- start + nchar(query$ref)
   required_end <- end + startsWith(query$alt, query$ref)
   if (any(read$delete_op == "N" & read$delete_start < required_end & read$delete_end > start)) return(call(""))
-  # Resolve SAM SEQ '=' only on the original aligned REF interval.
+  # SAM SEQ '=' stands for the reference base at its aligned position. The variant supplies
+  # REF, and other reads the bases around it, which can show an indel that is clipped or placed
+  # elsewhere. Where they stay unknown near the variant, the read is not called: it could be an
+  # ALT read that looks like REF. An exact ALT is not called either, or VAF would count only ALT reads.
   if ("=" %in% read$sequence) {
-    match_ref <- which(read$positions >= start & read$positions < end & read$sequence[read$indices] == "=")
-    bases <- strsplit(query$ref, "", fixed = TRUE)[[1L]]
-    read$sequence[read$indices[match_ref]] <- bases[read$positions[match_ref] - start + 1L]
+    known <- if (is.null(haplotypes)) strsplit(query$ref, "", fixed = TRUE)[[1L]] else haplotypes$reference
+    known_start <- if (is.null(haplotypes)) start else haplotypes$start
+    match_ref <- which(read$positions >= known_start & read$positions < known_start + length(known) &
+                         read$sequence[read$indices] == "=")
+    positions <- read$positions[match_ref]
+    bases <- known[positions - known_start + 1L]
+    needed <- needed_bases(read, query)
+    if (any(bases == "N" & positions >= needed[1L] & positions < needed[2L] & (positions < start | positions >= end))) return(call(""))
+    read$sequence[read$indices[match_ref]] <- bases
   }
   if (!is.null(haplotypes) && !anchored(query)) return(call_complex(read, query, haplotypes))
   cigar <- call_cigar(read, query)
@@ -738,25 +760,45 @@ tag_value <- function(read, tag) {
   if (is.na(value)) "" else unname(value)
 }
 
-molecule_key <- function(read, tag, index) {
-  value <- if (nzchar(tag)) tag_value(read, tag) else ""
+# What the reads of one template share, or "" for an unnamed read.
+template_key <- function(read) {
+  if (!nzchar(read$name) || read$name == "*") return("")
+  # Read names are unique only within a read group: merged BAMs can reuse them.
+  paste0("pair|", read$name, " RG=", tag_value(read, "RG"))
+}
+
+# The value of a tag for each template, leaving out those whose reads disagree.
+shared_tag <- function(reads, tag) {
+  values <- vapply(reads, tag_value, character(1L), tag = tag)
+  templates <- vapply(reads, template_key, character(1L))
+  keep <- nzchar(values) & nzchar(templates)
+  known <- unique(data.frame(template = templates[keep], value = values[keep], stringsAsFactors = FALSE))
+  known <- known[!known$template %in% known$template[duplicated(known$template)], ]
+  setNames(known$value, known$template)
+}
+
+# A read without the tag takes the tag of its template, from shared.
+molecule_key <- function(read, tag, index, shared) {
+  template <- template_key(read)
+  find <- function(name) {
+    value <- tag_value(read, name)
+    if (nzchar(value) || !nzchar(template)) return(value)
+    value <- shared[[name]][template]
+    if (is.na(value)) "" else unname(value)
+  }
+  value <- if (nzchar(tag)) find(tag) else ""
+  missing_tag <- nzchar(tag) && !nzchar(tag_value(read, tag))
   if (nzchar(value)) {
     if (tag %in% c("RX", "UB")) {
       value <- sprintf("%s|%s:%.0f|%.0f", value, read$contig, min(read$start, read$mate_start), read$template_length)
       if (tag == "UB") {
-        cell <- tag_value(read, "CB")
+        cell <- find("CB")
         value <- paste(if (nzchar(cell)) cell else "no-CB", value, sep = "|")
       }
     }
-    return(list(id = value, missing_tag = FALSE))
+    return(list(id = value, missing_tag = missing_tag, fallback = FALSE))
   }
-  # Read names are unique only within a read group: merged BAMs can reuse them.
-  id <- if (nzchar(read$name) && read$name != "*") {
-    paste0("pair|", read$name, " RG=", tag_value(read, "RG"))
-  } else {
-    paste0("read|", index)
-  }
-  list(id = id, missing_tag = nzchar(tag))
+  list(id = if (nzchar(template)) template else paste0("read|", index), missing_tag = missing_tag, fallback = nzchar(tag))
 }
 
 count_variant <- function(reads, query, options) {
@@ -809,7 +851,8 @@ count_variant <- function(reads, query, options) {
       }
     }
   }
-  keys <- lapply(seq_along(callable_reads), function(i) molecule_key(callable_reads[[i]], tag, i))
+  shared <- if (nzchar(tag)) sapply(unique(c(tag, "CB")), function(name) shared_tag(reads, name), simplify = FALSE)
+  keys <- lapply(seq_along(callable_reads), function(i) molecule_key(callable_reads[[i]], tag, i, shared))
   anonymous <- any(vapply(keys, function(key) startsWith(key$id, "read|"), logical(1L)))
   counts["reads_missing_molecule_tag"] <- sum(vapply(keys, `[[`, logical(1L), "missing_tag"))
   by_molecule <- split(calls, vapply(keys, `[[`, character(1L), "id"))
@@ -832,7 +875,7 @@ count_variant <- function(reads, query, options) {
     list(read_vaf = vaf(counts[["alt_reads"]], counts[["informative_read_depth"]]),
          molecule_vaf = vaf(counts[["alt_molecules"]], counts[["informative_molecule_depth"]]),
          molecule_tag = paste0(if (nzchar(tag)) tag else "paired fragments by read name",
-                               if (counts[["reads_missing_molecule_tag"]]) " + pair fallback" else "",
+                               if (any(vapply(keys, `[[`, logical(1L), "fallback"))) " + pair fallback" else "",
                                if (anonymous) " + unnamed reads counted individually" else "")))
 }
 

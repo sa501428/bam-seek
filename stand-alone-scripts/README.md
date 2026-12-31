@@ -245,12 +245,12 @@ The alignment flag and mapping quality filters apply before the scripts build th
 | `--include-supplementary` | Exclude supplementary alignments | Add `--include-supplementary` to include them. |
 | `--molecule-tag` | Group fragments by read name | `--molecule-tag auto` checks MI, RX, and UB. `--molecule-tag MI` selects MI explicitly. |
 
-For example, append `--min-mapq 30 --min-baseq 25 --molecule-tag MI` to require those quality thresholds and use MI for molecule grouping. Reads without the selected tag fall back to read-name grouping and are counted in `reads_missing_molecule_tag`. Run any script with `--help` to see its options.
+For example, append `--min-mapq 30 --min-baseq 25 --molecule-tag MI` to require those quality thresholds and use MI for molecule grouping. Reads without the selected tag are counted in `reads_missing_molecule_tag`. Such a read takes the tag of another read of its template, such as its mate, and falls back to read-name grouping if none has it. Run any script with `--help` to see its options.
 
 Read names are matched within each read group (`RG`), since merged BAMs can reuse names. In a BAM without read groups, every template needs its own name.
 
 If a read has neither a usable grouping tag nor a read name (SAM `*`), each alignment counts separately. This can count both mates of a fragment. The molecule grouping label flags this fallback.
 
-An aligned `=` in the SAM sequence counts as a match to the supplied REF base. A CIGAR `N` that skips the queried allele or a required insertion flank leaves that read uncalled. When fitting a read to rescue an indel, ALT must have at least two fewer mismatches than REF on the same quality-passing bases with known sequence in both placements.
+An aligned `=` in the SAM sequence counts as a match to the supplied REF base. For an indel or a change of several bases, the bases around the variant matter too, since the aligner may clip the change or place it elsewhere in a repeat. Reads that spell out their bases supply those hidden by `=`; where none does, the read is uncalled rather than counted as REF. If every read in a BAM uses `=`, such variants therefore have no callable reads there, while single-base variants are counted as usual. A CIGAR `N` that skips the queried allele or a required insertion flank leaves that read uncalled. When fitting a read to rescue an indel, ALT must have at least two fewer mismatches than REF on the same quality-passing bases with known sequence in both placements.
 
 Unmapped reads and reads marked as failed vendor/platform QC are always excluded, even when `--include-duplicates`, `--include-secondary`, or `--include-supplementary` is enabled.

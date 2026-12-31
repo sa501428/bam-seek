@@ -365,15 +365,36 @@ class Alignment:
             return {}
         return {start + i: base for (start, _), run in zip(deletions, runs) for i, base in enumerate(run.upper())}
 
-    def tag_key(self, tag):
-        value = self.tags.get(tag)
+    def template(self):
+        """What the reads of one template share, or None for an unnamed read."""
+        # Read names are unique only within a read group: merged BAMs can reuse them.
+        return f"pair|{self.name} RG={self.tags.get('RG', '')}" if self.name and self.name != "*" else None
+
+    def tag_key(self, tag, shared):
+        """The molecule that the tag names. A read without it takes the tag of its template."""
+        def find(name):
+            return self.tags.get(name) or shared[name].get(self.template())
+
+        value = find(tag)
         if not value:
             return None
         if tag in ("RX", "UB"):
             value = f"{value}|{self.contig}:{min(self.start, self.mate_start)}|{self.template_length}"
             if tag == "UB":
-                value = f"{self.tags.get('CB') or 'no-CB'}|{value}"
+                value = f"{find('CB') or 'no-CB'}|{value}"
         return value
+
+
+def shared_tags(reads, tag):
+    """The tag (and for UB the CB) of each template, empty where its reads disagree."""
+    shared = {tag: {}, "CB": {}}
+    for read in reads:
+        template = read.template()
+        for name, values in shared.items():
+            value = read.tags.get(name)
+            if value and template and values.setdefault(template, value) != value:
+                values[template] = ""
+    return shared
 
 
 def anchored(variant):
@@ -563,7 +584,8 @@ def local_haplotypes(variant, reads, min_baseq):
     votes = defaultdict(Counter)
     minimum_vote_quality = max(10, min_baseq)
     for read in reads:
-        for pos, index in read.bases.items():
+        # In a read that writes its matches as '=', the bases spelled out are its mismatches.
+        for pos, index in read.bases.items() if "=" not in read.sequence else ():
             if start <= pos < end and read.qualities[index] >= minimum_vote_quality and read.sequence[index] in "ACGT":
                 votes[pos][read.sequence[index]] += 1
         # When most reads carry a deletion, the bases it removes are known from them.
@@ -663,18 +685,37 @@ def fit_indel(read, haplotypes, min_baseq, near=True):
     return fit_indel(read, haplotypes, min_baseq, near=False) if near else (None, 0)
 
 
+def needed_bases(read, variant):
+    """The reference interval whose bases decide a read's call: around the variant, and as
+    far as a gap of its size that the aligner may have placed elsewhere."""
+    margin = 30
+    net = len(variant.alt) - len(variant.ref)
+    first, last = variant.start - margin, variant.start + max(len(variant.ref), len(variant.alt)) + margin
+    for op, pos, length, _ in read.indels:
+        if (op, length) == ("I" if net > 0 else "D", abs(net)):
+            first, last = min(first, pos - 1), max(last, pos + (length if op == "D" else 0) + 1)
+    return first, last
+
+
 def call_read(read, variant, haplotypes, min_baseq):
     end = variant.start + len(variant.ref)
     required_end = end + int(variant.alt.startswith(variant.ref))
     if any(op == "N" and a < required_end and b > variant.start for a, b, op in read.deletions):
         return None, 0
-    # SAM SEQ '=' is a reference match only at the original aligned position.
+    # SAM SEQ '=' stands for the reference base at its aligned position. The variant supplies
+    # REF, and other reads the bases around it, which can show an indel that is clipped or placed
+    # elsewhere. Where they stay unknown near the variant, the read is not called: it could be an
+    # ALT read that looks like REF. An exact ALT is not called either, or VAF would count only ALT reads.
     if "=" in read.sequence:
         read = copy(read)
         sequence = list(read.sequence)
+        known_start, known = (variant.start, variant.ref) if haplotypes is None else (haplotypes[0], haplotypes[3])
+        needed_start, needed_end = needed_bases(read, variant)
         for pos, i in read.bases.items():
-            if variant.start <= pos < end and sequence[i] == "=":
-                sequence[i] = variant.ref[pos - variant.start]
+            if known_start <= pos < known_start + len(known) and sequence[i] == "=":
+                sequence[i] = known[pos - known_start]
+                if sequence[i] == "N" and needed_start <= pos < needed_end and not variant.start <= pos < end:
+                    return None, 0
         read.sequence = "".join(sequence)
     if haplotypes is not None and not anchored(variant):
         return call_complex(read, variant, haplotypes)
@@ -729,17 +770,17 @@ def count_variant(reads, variant, options):
     elif tag == "auto":
         tag = next((candidate for candidate in ("MI", "RX", "UB") if callable_reads and
                     sum(bool(read.tags.get(candidate)) for read, _ in callable_reads) * 10 >= len(callable_reads) * 9), "")
+    shared = shared_tags(retained, tag) if tag else {}
     molecules = defaultdict(Counter)
-    anonymous = False
+    anonymous = fallback = False
     for index, (read, allele) in enumerate(callable_reads):
-        key = read.tag_key(tag) if tag else None
+        if tag and not read.tags.get(tag):
+            counts["reads_missing_molecule_tag"] += 1
+        key = read.tag_key(tag, shared) if tag else None
         if key is None:
-            if tag:
-                counts["reads_missing_molecule_tag"] += 1
-            if read.name and read.name != "*":
-                # Read names are unique only within a read group: merged BAMs can reuse them.
-                key = f"pair|{read.name} RG={read.tags.get('RG', '')}"
-            else:
+            fallback = bool(tag)
+            key = read.template()
+            if key is None:
                 key = f"read|{index}"
                 anonymous = True
         molecules[key][allele] += 1
@@ -749,7 +790,7 @@ def count_variant(reads, variant, options):
         call = "ref" if ref > alt + other else "alt" if alt > ref + other else "other"
         counts[f"{call}_molecules"] += 1
     counts["molecule_tag"] = tag or "paired fragments by read name"
-    if counts["reads_missing_molecule_tag"]:
+    if fallback:
         counts["molecule_tag"] += " + pair fallback"
     if anonymous:
         counts["molecule_tag"] += " + unnamed reads counted individually"
