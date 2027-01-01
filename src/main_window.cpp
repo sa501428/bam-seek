@@ -86,6 +86,19 @@ QString display_query(const VariantQuery& query) {
     return clinical + "  ·  " + genomic;
 }
 
+// Long indel alleles are shortened on cards; the full allele is in the tooltip.
+QString card_allele(const std::string& allele) {
+    const auto text = QString::fromStdString(allele);
+    return text.size() <= 12 ? text : text.left(6) + QChar(0x2026) + QString(" (%1 bp)").arg(text.size());
+}
+
+// As display_query, with long alleles cut to their first bases and length.
+QString short_query(VariantQuery query) {
+    query.reference = card_allele(query.reference).toStdString();
+    query.alternate = card_allele(query.alternate).toStdString();
+    return display_query(query);
+}
+
 std::string normalized_gene(std::string gene) {
     std::transform(gene.begin(), gene.end(), gene.begin(), [](const unsigned char character) {
         return static_cast<char>(std::toupper(character));
@@ -313,7 +326,6 @@ ClassifiedInput classified_input(const QPlainTextEdit* current_edit, const QPlai
     return result;
 }
 
-
 // The classified input without the variants marked NOCALL.
 ClassifiedInput without_no_calls(ClassifiedInput input, const QSet<QString>& no_call_keys) {
     std::erase_if(input.variants, [&](const ClassifiedVariant& item) {
@@ -370,6 +382,7 @@ QScrollArea > QWidget > QWidget { background: @BG@; }
 QLabel#SectionTitle { font-size: 16px; font-weight: 650; color: @TAB_SELECTED@; }
 QLabel#SampleName { font-size: 14px; font-weight: 650; color: @TAB_SELECTED@; }
 QLabel#MutedLabel { color: @MUTED@; }
+QLabel#CautionLabel { color: @CAT_HISTORY_TEXT@; font-weight: 600; }
 QLabel#Pill {
     color: @PILL_TEXT@;
     background: @PILL_BG@;
@@ -445,8 +458,10 @@ QPushButton#ThemeButton { padding: 5px 11px; margin: 5px 2px 5px 8px; }
 QPushButton#IgvButton { padding: 5px 10px; color: @IGV_TEXT@; background: @IGV_BG@; border-color: @IGV_BORDER@; }
 QPushButton#IgvButton:hover { background: @IGV_HOVER@; border-color: @IGV_HOVER_BORDER@; }
 QPushButton#ViewToggle { padding: 4px 11px; }
-QTableWidget QPushButton { padding: 5px 10px; }
 QPushButton#NoCallButton { padding: 5px 10px; font-weight: 600; }
+QTableWidget QPushButton, QTableWidget QPushButton#IgvButton, QTableWidget QPushButton#NoCallButton { padding: 2px 7px; }
+QTableWidget#EvidenceTable QHeaderView::section { padding: 9px 4px; }
+QTableWidget#EvidenceTable::item { padding: 6px 2px; }
 QPushButton#NoCallButton:checked { color: @NOCALL_TEXT@; background: @NOCALL_BG@; border-color: @NOCALL_BORDER@; }
 QProgressBar {
     border: 1px solid @FIELD_BORDER@;
@@ -459,6 +474,7 @@ QProgressBar {
 }
 QProgressBar::chunk { background: @PILL_TEXT@; border-radius: 5px; }
 QPushButton#ViewToggle:checked { color: @IGV_TEXT@; background: @IGV_BG@; border-color: @IGV_BORDER@; font-weight: 600; }
+QHeaderView { background: @HEADER@; }
 QHeaderView::section {
     background: @HEADER@;
     color: @HEADER_TEXT@;
@@ -1110,10 +1126,11 @@ MainWindow::MainWindow() {
     molecule_controls->addWidget(molecule_mode_);
     molecule_controls->addSpacing(12);
     molecule_controls->addWidget(muted_label("Tag", evidence_settings_card));
-    molecule_tag_ = new QLineEdit(stored_settings.value("analysis/molecule_tag", "MI").toString().toUpper(),
+    molecule_tag_ = new QLineEdit(stored_settings.value("analysis/molecule_tag", "MI").toString(),
                                   evidence_settings_card);
     molecule_tag_->setPlaceholderText("MI");
     molecule_tag_->setMaxLength(2);
+    molecule_tag_->setToolTip("The BAM tag exactly as in the file: MI and mi are different tags.");
     molecule_tag_->setMaximumWidth(64);
     molecule_tag_->setAlignment(Qt::AlignCenter);
     molecule_tag_->setEnabled(molecule_mode_->currentData().toInt() == static_cast<int>(MoleculeMode::selected_tag));
@@ -1358,7 +1375,7 @@ MainWindow::MainWindow() {
         save_analysis_settings();
     });
     connect(molecule_tag_, &QLineEdit::editingFinished, this, [this] {
-        molecule_tag_->setText(molecule_tag_->text().trimmed().toUpper());
+        molecule_tag_->setText(molecule_tag_->text().trimmed());
         save_analysis_settings();
     });
     render_external_resources();
@@ -1553,7 +1570,7 @@ void MainWindow::save_analysis_settings() {
     settings.setValue("analysis/include_secondary", include_secondary_->isChecked());
     settings.setValue("analysis/include_supplementary", include_supplementary_->isChecked());
     settings.setValue("analysis/molecule_mode", molecule_mode_->currentData().toInt());
-    settings.setValue("analysis/molecule_tag", molecule_tag_->text().trimmed().toUpper());
+    settings.setValue("analysis/molecule_tag", molecule_tag_->text().trimmed());
     settings.setValue("analysis/skip_historical_low_current", skip_historical_->isChecked());
     if (skip_historical_molecules_->hasAcceptableInput()) {
         settings.setValue("analysis/skip_historical_minimum_molecules", skip_historical_molecules_->text().toInt());
@@ -1898,7 +1915,7 @@ FilterSettings MainWindow::filters() const {
     values.maximum_phasing_conflict_fraction = std::clamp(
         maximum_phasing_conflict_percent_->text().toDouble() / 100.0, 0.0, 1.0);
     values.molecule_mode = static_cast<MoleculeMode>(molecule_mode_->currentData().toInt());
-    values.molecule_tag = molecule_tag_->text().trimmed().toUpper().toStdString();
+    values.molecule_tag = molecule_tag_->text().trimmed().toStdString();
     return values;
 }
 
@@ -2029,7 +2046,7 @@ void MainWindow::start_run(const RunKind kind) {
             }
         }
     }
-    last_filters_ = filters();
+    const auto filter_values = filters();
     const auto bams = loaded_bam_paths_;
     const auto engines = loaded_engines_;
     auto cache_snapshot = evidence_cache_;
@@ -2067,7 +2084,7 @@ void MainWindow::start_run(const RunKind kind) {
                                           panel_variants, phase_variants = std::move(phase_variants),
                                           phasing_pairs = std::move(phasing_pairs),
                                           dev_local_phasing_groups = std::move(dev_local_phasing_groups),
-                                          filter_values = last_filters_, bams, engines,
+                                          filter_values, bams, engines,
                                           cache_snapshot = std::move(cache_snapshot),
                                           skip_minimum, current_source, live = live_run_,
                                           current_label = bam_label(current_bam_path_)] {
@@ -3144,12 +3161,6 @@ QStringList MainWindow::display_bam_order(QStringList bams) const {
 
 namespace {
 
-// Long indel alleles are shortened on cards; the full allele is in the tooltip.
-QString card_allele(const std::string& allele) {
-    const auto text = QString::fromStdString(allele);
-    return text.size() <= 12 ? text : text.left(6) + QChar(0x2026) + QString(" (%1 bp)").arg(text.size());
-}
-
 }  // namespace
 
 VariantCardData MainWindow::variant_card_data(const VariantQuery& query, const VariantOrigin origin, const QStringList& bams,
@@ -3213,9 +3224,10 @@ void MainWindow::fill_card_sample(VariantCardSample& sample, const VariantEviden
         .arg(evidence.filtered_alignments)
         .arg(evidence.uncallable_alignments)
         .arg(evidence.low_base_quality_alignments)
-        .arg(last_filters_.minimum_base_quality)
+        .arg(evidence.minimum_base_quality)
         .arg(count.depth());
     if (count.alternate_reads_outside_vaf > 0) sample.diagnostic += "\n" + outside_vaf_label(count);
+    sample.caution = QString::fromStdString(evidence_caution(count));
     if (!evidence.molecule_tag_used.empty()) sample.diagnostic += "\n" + QString::fromStdString(evidence.molecule_tag_used);
 }
 
@@ -3334,6 +3346,7 @@ void MainWindow::render_results() {
             source->setTextInteractionFlags(Qt::TextSelectableByMouse);
             sample_layout->addWidget(source);
             active_table = new QTableWidget(sample_card);
+            active_table->setObjectName("EvidenceTable");
             active_table->setColumnCount(result_headers.size());
             active_table->setHorizontalHeaderLabels(result_headers);
             for (int column = 0; column < result_header_tips.size(); ++column) {
@@ -3346,11 +3359,11 @@ void MainWindow::render_results() {
             active_table->setShowGrid(false);
             active_table->verticalHeader()->setVisible(false);
             active_table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-            active_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+            active_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
             active_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             active_table->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             active_table->horizontalHeader()->setSectionResizeMode(result_headers.size() - 1, QHeaderView::Fixed);
-            active_table->horizontalHeader()->resizeSection(result_headers.size() - 1, 520);
+            active_table->horizontalHeader()->resizeSection(result_headers.size() - 1, 280);
             active_table->setMinimumHeight(90);
             active_table->setMaximumHeight(390);
             sample_layout->addWidget(active_table);
@@ -3360,8 +3373,10 @@ void MainWindow::render_results() {
         const int row = active_table->rowCount();
         active_table->insertRow(row);
         const auto& count = evidence->counts;
-        const QList<QString> values{variant_origin_label(origin), display_query(evidence->query),
-            evidence_present(*evidence) ? "Present"
+        const auto caution = QString::fromStdString(evidence_caution(count));
+        const QList<QString> values{variant_origin_label(origin), short_query(evidence->query),
+            count.informative_read_depth() > 0 && count.mostly_neither_allele() ? "Check REF"
+                : evidence_present(*evidence) ? count.alternate_reads > 0 || count.alternate_molecules > 0 ? "Present" : "Present, not in VAF"
                 : count.informative_read_depth() > 0 ? "Not detected" : "No informative evidence",
             QString::number(count.alternate_reads), QString::number(count.reference_reads),
             count.informative_read_depth() > 0 ? percent(count.allele_fraction()) : "N/A",
@@ -3377,9 +3392,11 @@ void MainWindow::render_results() {
             .arg(evidence->filtered_alignments)
             .arg(evidence->uncallable_alignments)
             .arg(evidence->low_base_quality_alignments)
-            .arg(last_filters_.minimum_base_quality)
+            .arg(evidence->minimum_base_quality)
             .arg(count.depth());
         if (count.alternate_reads_outside_vaf > 0) diagnostic += "\n" + outside_vaf_label(count);
+        if (!caution.isEmpty()) diagnostic.prepend(caution + "\n\n");
+        diagnostic.prepend(display_query(evidence->query) + "\n\n");
         for (int column = 0; column < values.size(); ++column) {
             auto* item = new QTableWidgetItem(values[column]);
             item->setTextAlignment(column >= 2 ? Qt::AlignCenter : Qt::AlignVCenter | Qt::AlignLeft);
@@ -3392,12 +3409,12 @@ void MainWindow::render_results() {
         auto* action_layout = new QHBoxLayout(action_widget);
         action_layout->setContentsMargins(2, 1, 2, 1);
         action_layout->setSpacing(4);
-        auto* copy_button = new QPushButton("Copy identifier", action_widget);
+        auto* copy_button = new QPushButton("Copy", action_widget);
         copy_button->setToolTip("Copy only the structured genomic variant identifier");
-        auto* igv_button = new QPushButton("Open IGV", action_widget);
+        auto* igv_button = new QPushButton("IGV", action_widget);
         igv_button->setObjectName("IgvButton");
         igv_button->setToolTip("Show this variant in the Visualization tab, focused on this BAM");
-        auto* external_button = new QPushButton("External resources", action_widget);
+        auto* external_button = new QPushButton("External", action_widget);
         external_button->setToolTip("Select this variant in the External resources tab");
         auto* no_call_button = new QPushButton("NOCALL", action_widget);
         no_call_button->setObjectName("NoCallButton");
@@ -3421,6 +3438,9 @@ void MainWindow::render_results() {
         });
         connect(external_button, &QPushButton::clicked, this, [this, query] { select_external_variant(query); });
         active_table->setCellWidget(row, result_headers.size() - 1, action_widget);
+        auto* header = active_table->horizontalHeader();
+        action_widget->ensurePolished();
+        header->resizeSection(result_headers.size() - 1, std::max(header->sectionSize(result_headers.size() - 1), action_widget->sizeHint().width() + 8));
         active_table->setRowHeight(row, 38);
     }
     // Size each table once, after its rows are in: resizing per inserted row
@@ -3478,8 +3498,8 @@ void MainWindow::update_comparison_narrative() {
         if (!current_bam) looked_up_historically.insert(key);
     }
     // Tell the narrative which lookups are missing, so that it does not draw
-    // conclusions about every previous sample. A variant whose historical
-    // lookups were all skipped by the Settings minimum stays out of it.
+    // conclusions about every previous sample. It lists the variants whose
+    // historical lookups were all skipped by the Settings minimum.
     for (const auto& item : result_variants_) {
         if (is_no_call(item.query)) continue;
         const auto key = VisualizationPanel::variant_key(item.query);
@@ -3488,12 +3508,12 @@ void MainWindow::update_comparison_narrative() {
         for (const auto& bam_path : loaded_bam_paths_) {
             const auto pair = key + '\t' + bam_path;
             if (evaluated.contains(pair)) continue;
-            if (result_skips_.value(pair).startsWith("Skipped:") && !looked_up_historically.contains(key)) continue;
+            const bool skipped = result_skips_.value(pair).startsWith("Skipped:") && !looked_up_historically.contains(key);
             VariantEvidence missing;
             missing.query = item.query;
             narrative_evidence.push_back({bam_label(bam_path).toStdString(),
                                           !current_bam_path_.isEmpty() && bam_path == current_bam_path_,
-                                          item.origin, std::move(missing), false});
+                                          item.origin, std::move(missing), false, skipped});
         }
     }
     const auto narrative = QString::fromStdString(comparison_narrative(narrative_evidence)).trimmed();
@@ -3612,6 +3632,7 @@ void MainWindow::update_viewer_state() {
             summary.alternate_molecules = count.alternate_molecules;
             summary.reference_molecules = count.reference_molecules;
             summary.molecule_vaf = count.molecule_allele_fraction();
+            summary.caution = QString::fromStdString(evidence_caution(count));
             variant.evidence.insert(path, summary);
         }
         return variant;

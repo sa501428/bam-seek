@@ -1,61 +1,78 @@
-BAM SEEK: KNOWN ISSUES TO INVESTIGATE
-Found in version 0.1.10, December 2026. Its errors in pooled or staggered
-amplicons and in spliced RNA have since been fixed.
+BAM SEEK: KNOWN ISSUES AND LIMITS
+December 2026.
 
-All of these affect the desktop app and the four stand-alone scripts alike.
-The figures come from simulated reads with a known VAF, not from patient BAMs.
-Single-base changes were correct in every situation tested.
+These affect the desktop app and the four stand-alone scripts alike. The figures
+come from simulated reads with a known VAF, not from patient BAMs.
 
 
-1. LONG INDEL WITHIN ABOUT 25 BP OF ANOTHER INDEL   (also in 0.1.9)
+FIXED SINCE 0.1.10
 
-When:    The sample carries a second insertion or deletion, such as a germline
-         one, within about 25 bp of the long indel. Correct again at 45 bp.
-Effect:  VAF can be far off, and a LOW-LEVEL VARIANT CAN BE MISSED.
-         - CALR 52 bp deletion, true 50%, other indel 12 bp away: 15-68%;
-           25 bp away: 40%.
-         - True 5% at about 200-250 reads, homozygous indel 12 bp away: no ALT
-           read in 3 of 10 samples, so it was reported as not observed. 0.1.9
-           missed it in 3 of 10 as well.
-         - A 21 bp duplication was missed in 1 of 10 such samples.
-         - Without the variant, 3 of 20 delins of 5 bp beside a homozygous
-           deletion showed 1 ALT read outside the VAF (new in 0.1.10).
-Cause:   Reads are compared with the reference plus the queried variant, without
-         the other indel. Clipped reads then fit neither allele.
-Idea:    Also compare reads with both alleles carrying the neighboring indel.
-Until then: look at the reads in IGV if another indel lies this close.
-Follow-up simulations of bait-based DNA capture detected the CALR 52 bp
-deletion at 2% and 5% VAF with a 5 bp deletion 12 bp away. Check whether
-the earlier false negatives also occur in clinical capture BAMs.
+- A long indel near another indel had a VAF far off, or was missed.
+- A small indel beside the queried position made duplications of 12-21 bp appear
+  that the sample does not have, at up to 100% VAF.
+- A duplication written at the right end of its repeat (HGVS style) could be
+  reported as absent.
+- A single-base change right before an insertion had a wrong VAF: true 50% read
+  up to 93%.
+- A delins with a longer ALT, or a substitution of many bases, had a VAF too high
+  where many bases are low-quality.
+- Adapter in clipped ends gave single ALT reads. Now 1 of 1800 absent variants did,
+  not counting single-base changes, where it is ordinary sequencing error.
+- A long indel beside an exon edge had a VAF too low in RNA with many unspliced
+  reads.
+tests/fixtures/neighbor_indels.tsv holds a test case for each.
 
 
-2. DELINS WITH A LONGER ALT AT LOW BASE QUALITY   (0.1.9 was further off)
+STILL OPEN
 
-When:    ALT is much longer than REF (tested: 5 bp replaced by 20 bp) and many
-         bases are below the quality cutoff.
-Effect:  VAF too high. True 50%: 53% with 5% low-quality bases, 64% with 15%, 79%
-         with 30%. True 5%, 30% low-quality bases: 17-21%. Presence or absence
-         is not affected.
-Cause:   Clipped ALT reads are judged on two bases, REF reads on seven.
-Idea:    Judge both alleles on the same number of bases.
+1. INDEL TOUCHING THE VARIANT
+
+a) On the same chromosome copy
+When:    The sample has an insertion or deletion within a few bases of the variant,
+         on the same copy, so that together they can be written as another variant.
+Effect:  The variant on its own can be reported with few or no ALT reads: at most 3 in
+         226 of 350 such samples at a true 50%, and 89 of those gave no warning.
+Cause:   Only reads that show exactly the queried change count as ALT.
+Until then: query the variant as the caller wrote it, with both changes together,
+         and look at the reads in IGV before calling a variant absent.
+
+b) On the other chromosome copy
+Effect:  VAF can read 66-100% where the variant is on half of the copies. The
+         variant is still found.
+Cause:   VAF is ALT / (REF + ALT). The reads of the other copy show neither, so
+         they count as OTHER.
+Until then: the app warns when at least a fifth of the reads show another allele
+         (34 of 37 such samples). In the scripts, compare other_reads with
+         ref_reads and alt_reads.
+
+2. DUPLICATION ABOUT AS LONG AS THE READS
+
+When:    Tested: 90 bp duplications with 100 bp reads.
+Effect:  Few reads can tell the two alleles apart, so VAF is N/A or rests on fewer
+         than 20 reads. At a true 10%, 1 of 8 samples showed no ALT read.
+Until then: do not rely on the VAF. Look at the clipped reads in IGV.
+
+3. LOW-LEVEL VARIANTS WITH MANY LOW-QUALITY BASES
+
+When:    30% of bases below the quality cutoff, with 30-130 reads left for VAF.
+Effect:  At a true 5%, 5 of 42 variants showed no ALT read in one of two runs, and
+         none in the other. Too few good reads are left. VAF is not biased.
+
+4. ADAPTER IN READS WITHOUT A MATE
+
+When:    Single-end reads, or mates missing from the BAM, with adapters left in.
+Effect:  A few clipped adapter bases can fit ALT by chance: single ALT reads.
+Until then: trim adapters first. Do not read one ALT read as proof of a variant.
+
+5. PHASING OF SUBCLONAL VARIANTS
+
+When:    A variant in a minority of cells beside an inherited one, both on the same
+         chromosome copy (tested: 5% and 25%).
+Effect:  "Indeterminate" rather than cis. No pair was given the wrong phase.
+Cause:   Molecules of the cells without the variant look like support for trans.
 
 
-3. SINGLE ALT READS FROM UNTRIMMED ADAPTERS   (new in 0.1.10)
+NOT TESTED ON SEQUENCING DATA
 
-When:    Fragments shorter or little longer than the reads (tested: 130 bp mean,
-         100 bp reads), with adapters left in the reads and soft-clipped.
-Effect:  In samples without the variant, 6 of 375 indels, delins and multi-base
-         changes showed one ALT read. None without adapters.
-Cause:   Not traced. Probably clipped adapter bases that fit ALT by chance.
-Idea:    Trim adapters first. Do not read one ALT read as proof of a variant.
-
-
-4. LONG INDEL BESIDE AN EXON EDGE WITH MANY UNSPLICED READS   (0.1.9 was further off)
-
-When:    RNA BAMs in which many reads retain the intron (tested: 30%), and a long
-         indel about 6 bp from the exon edge.
-Effect:  CALR 52 bp deletion, true 50%: 37% (21% in 0.1.9). A 21 bp duplication:
-         43%. Other types were close to 50%. Presence or absence is not affected.
-Cause:   Reads are compared with one sequence, the commonest one. Clipped reads of
-         the other form fit it badly.
-Idea:    Compare each read with both the spliced and the unspliced sequence.
+RNA sequencing, amplicon panels, whole-genome sequencing, and other methods. Testing
+on sequencing data has been limited to bait-based (hybrid-capture) DNA.

@@ -210,10 +210,21 @@ if(BUILD_TESTING)
             COMMAND "${SAMTOOLS_EXECUTABLE}" index -o "${BAM_SEEK_INDEL_BAM}.bai" "${BAM_SEEK_INDEL_BAM}"
             DEPENDS tests/data/indel_clips.sam
         )
-        add_custom_target(bam_seek_indel_bam DEPENDS "${BAM_SEEK_INDEL_BAM}" "${BAM_SEEK_INDEL_BAM}.bai")
+        set(BAM_SEEK_NEIGHBOR_BAM "${CMAKE_CURRENT_BINARY_DIR}/generated/neighbor_indels.bam")
+        add_custom_command(
+            OUTPUT "${BAM_SEEK_NEIGHBOR_BAM}" "${BAM_SEEK_NEIGHBOR_BAM}.bai"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+            COMMAND "${SAMTOOLS_EXECUTABLE}" sort -o "${BAM_SEEK_NEIGHBOR_BAM}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/neighbor_indels.sam"
+            COMMAND "${SAMTOOLS_EXECUTABLE}" index -o "${BAM_SEEK_NEIGHBOR_BAM}.bai" "${BAM_SEEK_NEIGHBOR_BAM}"
+            DEPENDS tests/fixtures/neighbor_indels.sam
+        )
+        add_custom_target(bam_seek_indel_bam DEPENDS "${BAM_SEEK_INDEL_BAM}" "${BAM_SEEK_INDEL_BAM}.bai"
+            "${BAM_SEEK_NEIGHBOR_BAM}" "${BAM_SEEK_NEIGHBOR_BAM}.bai")
         add_executable(bam_seek_indel_tests tests/test_indel_calling.cpp)
         add_dependencies(bam_seek_indel_tests bam_seek_indel_bam bam_seek_alleles_bam)
         target_compile_definitions(bam_seek_indel_tests PRIVATE BAM_SEEK_INDEL_BAM="${BAM_SEEK_INDEL_BAM}"
+            BAM_SEEK_NEIGHBOR_BAM="${BAM_SEEK_NEIGHBOR_BAM}"
+            BAM_SEEK_NEIGHBOR_CALLS="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/neighbor_indels.tsv"
             BAM_SEEK_ALLELES_BAM="${CMAKE_CURRENT_BINARY_DIR}/generated/alleles.bam")
         target_link_libraries(bam_seek_indel_tests PRIVATE bamseek::core)
         add_test(NAME bam_seek_indel_tests COMMAND bam_seek_indel_tests)

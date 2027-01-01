@@ -212,7 +212,6 @@ private:
     bool dark_mode_ = true;
 
     BatchEvidence last_batch_;
-    FilterSettings last_filters_;
     QStringList loaded_bam_paths_;
     QHash<QString, QString> bam_labels_;  // Set by refresh_loaded_bams().
     QStringList loaded_index_paths_;

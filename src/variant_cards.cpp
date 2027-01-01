@@ -146,7 +146,7 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
     grid->setContentsMargins(0, 0, 0, 0);
     grid->setHorizontalSpacing(12);
     grid->setVerticalSpacing(6);
-    const QStringList headings{"Sample", "Reads ALT/depth", "Read VAF", "", "Molecules ALT/depth", "Molecule VAF", "",
+    const QStringList headings{"Sample", "Reads ALT/depth", "Read VAF", "", "Mol. ALT/depth", "Molecule VAF", "",
                                "ALT F/R", ""};
     for (int column = 0; column < headings.size(); ++column) {
         auto* heading = label(headings[column], body_, "MutedLabel");
@@ -154,12 +154,12 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
         grid->addWidget(heading, 0, column);
     }
     // Fixed widths keep the columns aligned from one card to the next.
-    grid->setColumnMinimumWidth(0, 260);
-    grid->setColumnMinimumWidth(1, 120);
+    grid->setColumnMinimumWidth(0, 230);
+    grid->setColumnMinimumWidth(1, 110);
     grid->setColumnMinimumWidth(2, 62);
-    grid->setColumnMinimumWidth(4, 140);
-    grid->setColumnMinimumWidth(5, 92);
-    grid->setColumnMinimumWidth(7, 76);
+    grid->setColumnMinimumWidth(4, 106);
+    grid->setColumnMinimumWidth(5, 88);
+    grid->setColumnMinimumWidth(7, 64);
     grid->setColumnMinimumWidth(8, 86);
     grid->setColumnStretch(0, 1);
     grid->setColumnStretch(3, 2);
@@ -167,19 +167,20 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
 
     rows_.resize(data.samples.size());
     for (std::size_t index = 0; index < data.samples.size(); ++index) {
-        const int grid_row = static_cast<int>(index) + 1;
+        const int grid_row = 2 * static_cast<int>(index) + 1;
         const auto& sample = data.samples[index];
         auto& row = rows_[index];
         auto* name_box = new QWidget(body_);
         auto* name_layout = new QHBoxLayout(name_box);
         name_layout->setContentsMargins(0, 0, 0, 0);
         name_layout->setSpacing(6);
-        name_layout->addWidget(label(sample.current ? "Current" : "Historical", name_box,
-                                     sample.current ? "CurrentRole" : "HistoricalRole"));
+        auto* role = label(sample.current ? "Current" : "Historical", name_box, sample.current ? "CurrentRole" : "HistoricalRole");
+        role->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+        name_layout->addWidget(role);
         row.name = new QLabel(name_box);
         row.name->setMinimumWidth(60);
         row.name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-        row.name->setText(QFontMetrics(row.name->font()).elidedText(sample.bam_name, Qt::ElideMiddle, 150));
+        row.name->setText(QFontMetrics(row.name->font()).elidedText(sample.bam_name, Qt::ElideMiddle, 132));
         name_layout->addWidget(row.name, 1);
         grid->addWidget(name_box, grid_row, 0);
 
@@ -191,6 +192,7 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
         row.molecule_bar = new VafBar(body_);
         row.strands = value_label({}, body_);
         row.note = label({}, body_, "MutedLabel");
+        row.note->setWordWrap(true);  // Or its width would squeeze the other columns.
         row.igv = new QPushButton("Open IGV", body_);
         row.igv->setObjectName("IgvButton");
         row.igv->setToolTip("Show this variant in the Visualization tab, focused on this BAM");
@@ -206,6 +208,9 @@ VariantCard::VariantCard(const VariantCardData& data, const bool dark, QWidget* 
         grid->addWidget(row.molecule_bar, grid_row, 6);
         grid->addWidget(row.strands, grid_row, 7);
         grid->addWidget(row.note, grid_row, 1, 1, 7);
+        row.caution = label({}, body_, "CautionLabel");
+        row.caution->setWordWrap(true);
+        grid->addWidget(row.caution, grid_row + 1, 0, 1, 9);
         grid->addWidget(row.igv, grid_row, 8);
         connect(row.igv, &QPushButton::clicked, this, [this, index] {
             if (rows_[index].sample.open_igv) rows_[index].sample.open_igv();
@@ -253,6 +258,8 @@ void VariantCard::set_sample(const int index, VariantCardSample sample) {
         widget->setVisible(!show_note);
     }
     row.note->setVisible(show_note);
+    row.caution->setVisible(evaluated && covered && !value.caution.isEmpty());
+    row.caution->setText(value.caution);
     row.igv->setVisible(value.state != SampleState::waiting && static_cast<bool>(value.open_igv));
     row.name->setToolTip(value.bam_tooltip + (value.diagnostic.isEmpty() ? QString() : "\n\n" + value.diagnostic));
     if (!evaluated) {

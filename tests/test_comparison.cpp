@@ -174,6 +174,30 @@ int main() {
         return EXIT_FAILURE;
     }
 
+    // Reads that match neither allele, as on another genome build, must not pass for absence.
+    for (const int other_reads : {2, 3, 129}) {
+        auto wrong_build = evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, 2, 0);
+        wrong_build.evidence.counts.other_reads = other_reads;
+        const bool warned = bamseek::comparison_narrative({wrong_build}).find("Check before use — Most reads match neither REF nor ALT for ")
+            != std::string::npos;
+        const bool cautioned = bamseek::evidence_caution(wrong_build.evidence.counts).find("Check the genome build") != std::string::npos;
+        if (warned != (other_reads > 2) || cautioned != warned) {
+            std::cerr << "A REF allele that the reads do not show was not reported\n";
+            return EXIT_FAILURE;
+        }
+    }
+    // Previous samples that were not searched are named as such.
+    {
+        auto skipped = evidence(historical_only, "old.bam", false, bamseek::VariantOrigin::current, 0, 0, 0);
+        skipped.evaluated = false;
+        skipped.skipped = true;
+        const auto narrative = bamseek::comparison_narrative({skipped});
+        if (narrative.find("Not looked up in previous samples —") != 0 || narrative.find("could be evaluated") != std::string::npos) {
+            std::cerr << "Skipped lookups were not reported\n" << narrative << '\n';
+            return EXIT_FAILURE;
+        }
+    }
+
     // ALT reads that VAF leaves out still count as seen, also when no other read is usable.
     for (const int reference_reads : {0, 50}) {
         auto outside = evidence(historical_only, "current.bam", true, bamseek::VariantOrigin::historical, 0, reference_reads, 0);

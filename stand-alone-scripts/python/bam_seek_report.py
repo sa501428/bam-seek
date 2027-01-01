@@ -821,8 +821,9 @@ def fitted_insertion(read, haplotypes, min_baseq):
     """The insertion of a read that fits ALT but whose own alignment does not show it, mostly
     because it is clipped there, as from indel_events. Bases beyond the read's end are N."""
     start, anchor, change, *_ = haplotypes
-    first, last = start + anchor - 25, start + anchor + 25
-    # Most reads align straight through the site and need no fit.
+    first, last = start + anchor - 25, start + anchor + change + 25
+    # Most reads align straight through the site and need no fit. A read of a duplication aligns
+    # through the first copy, and is clipped only after it.
     if change < 1 or (first in read.bases and last in read.bases
                       and not any(first < pos <= last for _, pos, _, _ in read.indels)):
         return []
@@ -1459,6 +1460,12 @@ def alternate_seen(counts):
     return counts["alt_reads"] > 0 or counts["alt_molecules"] > 0 or counts["alt_reads_outside_vaf"] > 0
 
 
+def mostly_neither_allele(counts):
+    """Whether more reads show neither allele than show REF or ALT: a sign that the variant was
+    written for another genome build, or with a wrong position or REF."""
+    return counts["other_reads"] >= 3 and counts["other_reads"] > counts["informative_read_depth"]
+
+
 def historical_paragraph(groups):
     absent, detected, uncovered, unsupported, unevaluated = [], [], [], [], []
     for variant, counts in groups:
@@ -1592,6 +1599,14 @@ def comparison_narrative(variants, observations):
             sentences.append(opening + natural_list(labels) + ending)
     if sentences:
         paragraphs.append("Not assessable in previous samples — " + " ".join(sentences))
+    # With no REF or ALT read at all, the paragraphs above say so.
+    mismatched = [f"{annotated_name(variant)} in {name} ({counts['other_reads']} of {counts['total_read_depth']} reads)"
+                  for variant, samples in zip(variants, observations) for name, _, counts in samples
+                  if informative(counts) and mostly_neither_allele(counts)]
+    if mismatched:
+        paragraphs.append("Check before use — Most reads match neither REF nor ALT for " + natural_list(mismatched)
+                          + ". The genome build, position, or REF allele may be wrong, or the sample may carry "
+                          "another variant there.")
     return "\n\n".join(paragraphs) or "No comparison-specific narrative was generated."
 
 

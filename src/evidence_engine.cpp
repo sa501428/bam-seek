@@ -658,9 +658,11 @@ HaplotypeVerdict fit_indel_haplotypes(const igv::Alignment& alignment, const Loc
 // it, mostly because it is clipped there. Bases beyond the read's end are N.
 std::optional<IndelEvent> fitted_insertion(const igv::Alignment& alignment, const LocalHaplotypes& haplotypes) {
     if (haplotypes.inserted == 0) return std::nullopt;
-    // Most reads align straight through the site and need no fit.
+    // Most reads align straight through the site and need no fit. A read of a
+    // duplication aligns through the first copy, and is clipped only after it.
     constexpr std::int64_t margin = 25;
     const auto anchor = haplotypes.window_start + haplotypes.anchor_index;
+    const auto site_end = anchor + haplotypes.inserted + margin;
     auto position = alignment.interval.start;
     auto block_start = position;
     for (const auto& operation : alignment.cigar) {
@@ -668,7 +670,7 @@ std::optional<IndelEvent> fitted_insertion(const igv::Alignment& alignment, cons
         const char kind = operation.operation;
         const bool aligned = kind == 'M' || kind == '=' || kind == 'X';
         if (aligned || kind == 'D' || kind == 'N') position += length;
-        if (aligned && block_start <= anchor - margin && position > anchor + margin) return std::nullopt;
+        if (aligned && block_start <= anchor - margin && position > site_end) return std::nullopt;
         if (kind == 'I' || kind == 'D' || kind == 'N') block_start = position;
     }
     const auto verdict = fit_indel_haplotypes(alignment, haplotypes);
@@ -2234,6 +2236,7 @@ Allele consensus_allele(const std::vector<Allele>& calls) {
 VariantEvidence evaluate_variant(const igv::AlignmentReader& reader, const VariantQuery& submitted, const FilterSettings& filters) {
     VariantEvidence evidence;
     evidence.query = submitted;
+    evidence.minimum_base_quality = filters.minimum_base_quality;
     const auto [variant, alignments] = place_variant(reader, submitted, filters);
     const AlleleCaller call(variant, alignments, filters);
     std::optional<ComparableReads> comparable;
@@ -2373,6 +2376,21 @@ std::optional<double> EvidenceCounts::strand_bias_p_value() const noexcept {
         if (probability <= observed + 1e-12) p_value += probability;
     }
     return std::min(1.0, p_value);
+}
+
+std::string evidence_caution(const EvidenceCounts& counts) {
+    const auto share = std::to_string(counts.other_reads) + " of " + std::to_string(counts.depth()) + " reads";
+    if (counts.mostly_neither_allele()) {
+        return share + " match neither REF nor ALT. Check the genome build, position, and REF allele, "
+                       "or look for another variant here.";
+    }
+    if (counts.alternate_reads == 0 && counts.alternate_reads_outside_vaf > 0) {
+        return std::to_string(counts.alternate_reads_outside_vaf) + " ALT read(s) found, but not comparable with REF, so not in VAF.";
+    }
+    if (counts.other_reads >= 3 && counts.other_reads * 5 >= counts.depth()) {
+        return share + " show another allele and are left out of VAF.";
+    }
+    return {};
 }
 
 std::string allele_name(const Allele allele) {

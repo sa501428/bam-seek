@@ -1,0 +1,15 @@
+contig	position	ref	alt	true_vaf	alt_reads	ref_reads	other_reads	note
+snv_beside_insertion	701	G	A	0.5	48	39	1	single-base change before an insertion on the other chromosome copy
+absent_duplication_1	722	T	TACTTTCAAAAGTACGATGCCT	0	0	38	0	duplication that the sample lacks, beside a small indel that it has
+absent_duplication_2	719	A	AGACTTGTCGTCCGAGACA	0	0	45	0	duplication that the sample lacks, beside a small indel that it has
+absent_duplication_3	721	T	TTCTCCAGTATCTTCATCT	0	0	47	0	duplication that the sample lacks, beside a small indel that it has
+right_end_duplication	761	T	TAACAATGGTAAGATAGCACGTTATGCCGATCTTAAGGTATGCTGTAATTCCGTCAAAATT	0.4	19	31	0	duplication written at the right end of its repeat
+deletion_near_indel_1	701	CCGTGGGAAGATCATGTAGGCGTATAGGTGCGGCTAAGACAGTACCGATACAT	C	0.5	44	44	0	52 bp deletion 12 bp from another indel
+deletion_near_indel_2	705	GTAATCTCGGTACGTCGTCTGATCAAAACGAACGGACACTCGCTATTAAAAGG	G	0.5	46	42	0	52 bp deletion 12 bp from another indel
+substitution_beside_insertion	701	TTCCATCGG	CGC	0.5	45	40	2	substitution touching an insertion on the other copy
+low_quality_delins_1	701	ACTATAATGCCGCTT	GCTGCCTTCGGCGGG	0.5	52	59	0	delins with 30% low-quality bases
+low_quality_delins_2	701	TAAC	GAACGCGACT	0.5	10	12	0	delins with 30% low-quality bases
+adapter_1	701	TGCCCTTTC	TGG	0	0	94	0	variant that the sample lacks, in reads that run into adapter
+adapter_2	701	T	TACAGGCCGTTACAAAAGTGTG	0	0	119	0	variant that the sample lacks, in reads that run into adapter
+exon_edge_deletion	701	CTTATCAGAAGTTGCAGCACACGAACTTATAAAACTATCCAAGTTCCAGGCAT	C	0.5	28	35	0	52 bp deletion 6 bases from an exon edge, with unspliced reads
+duplication_with_read_error	737	T	TGCCTTTTGTTTGAGGATCGCCTACAGATCATTACCT	0.25	23	66	0	duplication written at the right end, with an error in the one read that spells it out

@@ -504,8 +504,13 @@ std::string comparison_narrative(const std::vector<ComparativeEvidence>& submitt
     std::vector<RetrospectiveVariant> uncovered;
     std::vector<RetrospectiveVariant> unsupported;
     std::vector<RetrospectiveVariant> unevaluated;
+    std::vector<std::string> skipped;
     for (auto& group : current_only) {
         const auto& samples = group.observations;
+        if (std::all_of(samples.begin(), samples.end(), [](const auto* item) { return item->skipped; })) {
+            skipped.push_back(variant_label(group.query));
+            continue;
+        }
         const auto assessed = std::count_if(samples.begin(), samples.end(), [](const auto* item) { return informative(*item); });
         const bool has_prior_evidence = std::any_of(samples.begin(), samples.end(), [](const auto* item) {
             return item->evaluated && alternate_seen(item->evidence);
@@ -528,6 +533,23 @@ std::string comparison_narrative(const std::vector<ComparativeEvidence>& submitt
     if (!partial.empty()) paragraphs.push_back(partial_paragraph(partial));
     if (!uncovered.empty() || !unsupported.empty() || !unevaluated.empty()) {
         paragraphs.push_back(unassessable_paragraph(uncovered, unsupported, unevaluated));
+    }
+    if (!skipped.empty()) {
+        paragraphs.push_back("Not looked up in previous samples — BAM-Seek did not search the previous samples for the "
+            + natural_list(skipped) + (skipped.size() > 1 ? " variants" : " variant")
+            + ", because the current sample has too few ALT molecules (see Settings).");
+    }
+    std::vector<std::string> mismatched;
+    for (const auto& item : evidence) {
+        const auto& counts = item.evidence.counts;
+        // With no REF or ALT read at all, the paragraphs above say so.
+        if (!item.evaluated || !counts.mostly_neither_allele() || counts.informative_read_depth() == 0) continue;
+        mismatched.push_back(annotated_name(item.evidence.query) + " in " + item.bam_name + " (" + std::to_string(counts.other_reads)
+            + " of " + std::to_string(counts.depth()) + " reads)");
+    }
+    if (!mismatched.empty()) {
+        paragraphs.push_back("Check before use — Most reads match neither REF nor ALT for " + natural_list(mismatched)
+            + ". The genome build, position, or REF allele may be wrong, or the sample may carry another variant there.");
     }
 
     std::ostringstream joined;

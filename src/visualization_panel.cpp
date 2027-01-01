@@ -1009,6 +1009,7 @@ void VisualizationPanel::update_evidence_strip() {
                 thousands(e.alternate_molecules + e.reference_molecules),
                 e.alternate_molecules + e.reference_molecules > 0 ? percent(e.molecule_vaf, 2) : "N/A");
         }
+        if (!e.caution.isEmpty()) html += " &nbsp; <span style='color:#c2570c'><b>" + e.caution.toHtmlEscaped() + "</b></span>";
     }
     evidence_strip_->setText(html);
 }

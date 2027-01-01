@@ -46,6 +46,7 @@ struct ViewerEvidence {
     int alternate_molecules{};
     int reference_molecules{};
     double molecule_vaf{};
+    QString caution;
 };
 
 struct ViewerVariant {

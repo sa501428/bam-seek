@@ -74,6 +74,11 @@ struct EvidenceCounts {
     [[nodiscard]] int total_molecule_depth() const noexcept {
         return reference_molecules + alternate_molecules + other_molecules;
     }
+    // Whether more reads show neither allele than show REF or ALT: a sign that the
+    // variant was written for another genome build, or with a wrong position or REF.
+    [[nodiscard]] bool mostly_neither_allele() const noexcept {
+        return other_reads >= 3 && other_reads > informative_read_depth();
+    }
     [[nodiscard]] double allele_fraction() const noexcept;
     [[nodiscard]] double molecule_allele_fraction() const noexcept;
     [[nodiscard]] std::optional<double> strand_bias_p_value() const noexcept;
@@ -86,12 +91,18 @@ struct VariantEvidence {
     int filtered_alignments{};
     int uncallable_alignments{};
     int low_base_quality_alignments{};
+    int minimum_base_quality{};  // The cutoff that this evidence was counted with.
     std::string molecule_tag_used;
     bool molecule_counts_available = false;
     int reads_missing_molecule_tag{};
     bool passes_thresholds = false;
     std::vector<ReadEvidence> reads;
 };
+
+// What a reader of the VAF must know to not misread it, or nothing: that most
+// reads match neither allele, that many are left out for showing another one, or
+// that the only ALT reads are not comparable with REF.
+[[nodiscard]] std::string evidence_caution(const EvidenceCounts& counts);
 
 struct RegionEvidence {
     RegionQuery query;

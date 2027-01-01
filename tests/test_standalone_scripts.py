@@ -3,14 +3,17 @@ on the indel test BAM and on small made-up BAMs, and checks that both languages
 write the same reports.
 Usage: python3 test_standalone_scripts.py INDEL_BAM [RSCRIPT]"""
 import csv
+from itertools import count
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "stand-alone-scripts"
 INDEL_BAM = os.path.abspath(sys.argv[1])
+RUNS = count()
 LANGUAGES = {"python": [sys.executable]}
 if len(sys.argv) > 2:
     LANGUAGES["R"] = [sys.argv[2], "--vanilla"]
@@ -18,16 +21,18 @@ if len(sys.argv) > 2:
 
 def run(name, *args, env=None):
     """Runs one script in each language; returns (status, rows, narrative, stderr) after checking they agree."""
-    results = {}
+    results, running = {}, {}
     for language, command in LANGUAGES.items():
-        prefix = f"{language}-{len(os.listdir())}"
+        prefix = f"{language}-{next(RUNS)}"
         script = SCRIPTS / language / f"{name}.{'py' if language == 'python' else 'R'}"
-        done = subprocess.run([*command, str(script), *args, "--out-prefix", prefix], capture_output=True,
-                              encoding="utf-8", env={**os.environ, **(env or {})})
+        running[language] = prefix, subprocess.Popen(
+            [*command, str(script), *args, "--out-prefix", prefix], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", env={**os.environ, **(env or {})})
+    for language, (prefix, process) in running.items():
+        _, stderr = process.communicate()
         table = Path(prefix + ".tsv")
-        results[language] = (done.returncode, table.read_text(encoding="utf-8") if table.exists() else "",
+        results[language] = (process.returncode, table.read_text(encoding="utf-8") if table.exists() else "",
                              Path(prefix + ".narrative.txt").read_text(encoding="utf-8") if table.exists() else "")
-        stderr = done.stderr
     first = results["python"]
     for language, result in results.items():
         assert result[0] == first[0], f"{name} {args}: {language} exit status {result[0]}: {stderr}"
@@ -170,6 +175,28 @@ def main():
         found = [tuple(int(row[f"{allele}_reads"]) for allele in ("alt", "ref", "other")) for row in rows]
         assert found == [shifted[spelling] for spelling in spellings], f"shifted indels: {found}"
 
+    # Simulated samples of a known VAF that once gave a wrong result; see test_indel_calling.cpp.
+    data = SCRIPTS.parent / "tests/fixtures"
+    subprocess.run(["samtools", "sort", "-o", "neighbor.bam", str(data / "neighbor_indels.sam")], check=True, capture_output=True)
+    subprocess.run(["samtools", "index", "neighbor.bam"], check=True)
+    with open(data / "neighbor_indels.tsv", encoding="utf-8") as table:
+        expected = list(csv.DictReader(table, delimiter="\t"))
+    keys = ("contig", "position", "ref", "alt", "alt_reads", "ref_reads", "other_reads")
+    Path("neighbor.txt").write_text("".join(" ".join(row[key] for key in keys[:4]) + "\n" for row in expected))
+    _, rows, _, _ = run("bam_seek_report", "--bam", "neighbor.bam", "--variants", "neighbor.txt")
+    assert [[row[key] for key in keys] for row in rows] == [[row[key] for key in keys] for row in expected], rows
+    # The panel scripts carry the same calling code.
+    calling = ("complex_quality", "call_complex", "call_cigar", "indel_events", "neighbor_contexts", "leftmost_spelling",
+               "local_haplotypes", "fit_indel", "fit_complex", "comparable", "call_read", "trim_adapters", "count_variant",
+               "read_variant_counts")
+    for language, start in (("python", "def {}("), ("R", "{} <- function(")):
+        report, panel = ((SCRIPTS / language / f"bam_seek_{name}.{'py' if language == 'python' else 'R'}").read_text(encoding="utf-8")
+                         for name in ("report", "disease_panel"))
+        for name in calling:
+            body = report[report.index("\n" + start.format(name)):]
+            body = body[:re.search(r"\n\n(?=\S)|\Z", body).start()]
+            assert body in panel, f"{language}: {name} differs between the two scripts"
+
     # Each contig holds both alleles equally, with fragments that start at every position of
     # either haplotype or at primers. Neither allele may be counted more often.
     calr = "GCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGG"
@@ -219,6 +246,15 @@ def main():
     header = b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr9\tLN:141213431\n@CO\tcaf\xe9\n"
     read = b"r1\t0\tchr9\t101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\n"
     write_bam("small.bam", header + read)
+
+    # Reads that match neither allele, as on another genome build, must not pass for absence.
+    write_bam("build.bam", b"@SQ\tSN:chr9\tLN:141213431\n" + b"".join(
+        f"b{i}\t0\tchr9\t101\t60\t20M\t*\t0\t0\t{'A' * 9}{'C' if i == 0 else 'A'}{'A' * 10}\t{'I' * 20}\n".encode() for i in range(6)))
+    Path("build.txt").write_text("chr9 110 C T\nchr9 115 A T\n")
+    for role, variants in (("--bam", "--current-variants"), ("--current-bam", "--historical-variants")):
+        _, _, narrative, _ = run("bam_seek_report", role, "build.bam", variants, "build.txt")
+        assert ("Check before use — Most reads match neither REF nor ALT for chr9:110 C>T in build.bam (5 of 6 reads). "
+                "The genome build, position, or REF allele may be wrong") in narrative, narrative
 
     # Failed vendor/platform QC is always excluded, including when all optional
     # alignment categories are enabled. Reports and panel scans must agree.

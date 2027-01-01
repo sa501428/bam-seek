@@ -9,6 +9,7 @@
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -244,12 +245,21 @@ struct GuiRegressionTests {
         sample.reference_reads = sample.alternate_reads = sample.other_molecules = 0;
         card.set_sample(0, sample);
         expect(!row.note->isHidden() && row.read_vaf->isHidden(), "no-coverage card retained a VAF measurement");
+
+        sample.reference_reads = 1;
+        sample.caution = "caution";
+        card.set_sample(0, sample);
+        expect(!row.caution->isHidden() && row.caution->text() == "caution", "a card hid its caution");
+        sample.caution.clear();
+        card.set_sample(0, sample);
+        expect(row.caution->isHidden(), "a card kept an old caution");
     }
 
     static void table_vafs() {
         MainWindow window;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 6; ++i) {
             VariantEvidence e;
+            e.minimum_base_quality = 17;
             e.query = {"test", "chr1", i, "A", "G"};
             e.molecule_counts_available = true;
             if (i == 1) e.counts.other_reads = e.counts.other_molecules = 20;
@@ -261,13 +271,21 @@ struct GuiRegressionTests {
                 e.counts.reference_reads = e.counts.alternate_reads = 1;
                 e.counts.other_molecules = 1;
             }
+            if (i == 4) {
+                e.counts.reference_reads = 1;
+                e.counts.other_reads = 129;
+            }
+            if (i == 5) {
+                e.counts.reference_reads = 10;
+                e.counts.alternate_reads_outside_vaf = 7;
+            }
             window.last_batch_.results.emplace_back(e);
             window.result_bam_paths_.append("test.bam");
             window.result_variant_origins_.push_back(VariantOrigin::current);
         }
         window.render_results();
         const auto* table = window.result_tables_.front();
-        expect(table->rowCount() == 4, "sample table lost evidence rows");
+        expect(table->rowCount() == 6, "sample table lost evidence rows");
         for (int row : {0, 1}) {
             expect(table->item(row, 2)->text() == "No informative evidence"
                        && table->item(row, 5)->text() == "N/A" && table->item(row, 8)->text() == "N/A",
@@ -277,6 +295,15 @@ struct GuiRegressionTests {
                "REF-supported zero evidence was not preserved in the table");
         expect(table->item(3, 2)->text() == "Present" && table->item(3, 8)->text() == "N/A",
                "ambiguous molecules showed a measured molecule VAF in the table");
+        expect(table->item(4, 2)->text() == "Check REF" && table->item(4, 2)->toolTip().contains("129 of 130 reads match neither"),
+               "reads that match neither allele passed for absence of the variant");
+        expect(table->item(5, 2)->text() == "Present, not in VAF", "ALT reads outside VAF looked like a measured 0%");
+        // The cutoff is the one the evidence was counted with, whatever the settings say now.
+        window.minimum_baseq_->setText("35");
+        window.render_results();
+        expect(window.result_tables_.front()->item(2, 1)->toolTip().contains("below baseQ 17"), "a tooltip named another baseQ cutoff");
+        window.molecule_tag_->setText("xm");
+        expect(window.filters().molecule_tag == "xm", "a lower-case BAM tag was changed");
     }
 
     static void viewer_vafs() {
@@ -453,6 +480,9 @@ struct GuiRegressionTests {
         window.loaded_bams_->item(1)->setCheckState(Qt::Checked);
         expect(note(0).startsWith("Skipped: qc_fail.bam, the current BAM of this run, has 0/2 ALT reads"),
                "a skipped lookup showed another BAM's counts as its own");
+        window.loaded_bams_->item(0)->setCheckState(Qt::Checked);
+        expect(window.summary_text_->toPlainText().contains("Not looked up in previous samples"),
+               "the narrative did not mention skipped lookups");
 
         // A panel hotspot need not be among the entered variants.
         window.select_external_variant({"hotspot", "9", 5073769, "G", "T"});

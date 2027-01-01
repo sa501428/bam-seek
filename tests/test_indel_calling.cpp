@@ -9,9 +9,12 @@
 
 #include <bamseek/evidence.hpp>
 
+#include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <set>
+#include <sstream>
 #include <string>
 #include <variant>
 #include <vector>
@@ -354,10 +357,35 @@ void check_evidence_boundaries() {
            "a rare marker outranked molecules that show trans");
 }
 
+// Simulated samples of a known VAF in which a neighboring indel, the spelling of a
+// duplication, low-quality bases, adapter or an exon's edge once gave a wrong
+// result. The stand-alone scripts are tested on the same calls.
+void check_neighbors() {
+    bamseek::EvidenceEngine engine({.uri = BAM_SEEK_NEIGHBOR_BAM});
+    std::ifstream calls(BAM_SEEK_NEIGHBOR_CALLS);
+    std::string line;
+    std::getline(calls, line);
+    int checked = 0;
+    while (std::getline(calls, line)) {
+        std::istringstream fields(line);
+        std::string contig, reference, alternate;
+        std::int64_t position{};
+        double truth{};
+        int alt{}, ref{}, other{};
+        fields >> contig >> position >> reference >> alternate >> truth >> alt >> ref >> other;
+        check_shifted(engine, contig, position - 1, reference, alternate, alt, ref, other);
+        const double vaf = static_cast<double>(alt) / (alt + ref);
+        expect(truth == 0 ? alt == 0 : std::abs(vaf - truth) < 0.06, contig + ": the expected calls are far from the true VAF");
+        ++checked;
+    }
+    expect(checked == 14, "neighbor_indels.tsv was not read");
+}
+
 }  // namespace
 
 int main() {
     check_evidence_boundaries();
+    check_neighbors();
     bamseek::EvidenceEngine engine({.uri = BAM_SEEK_INDEL_BAM});
     const std::string dup = "ATGTTGTTTTAAGTTAGAGTTGGACATCTATACGTCAGTCCTAAACATAG";
     const std::string novel = "CATTTTAGCGAACAAACCTGACGTAAAGCTTACACTCCTTCCTACACAGC";
