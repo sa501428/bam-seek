@@ -115,6 +115,10 @@ std::string natural_list(const std::vector<std::string>& values) {
     return joined;
 }
 
+std::string location(const VariantQuery& query) {
+    return query.contig + ':' + std::to_string(query.position + 1) + ' ' + query.reference + '>' + query.alternate;
+}
+
 std::string annotated_name(const VariantQuery& query) {
     std::string label = query.gene;
     if (!query.coding_change.empty()) {
@@ -125,15 +129,13 @@ std::string annotated_name(const VariantQuery& query) {
         label += query.protein_change;
     }
     if (!label.empty()) return label;
-    return query.contig + ':' + std::to_string(query.position + 1) + ' '
-        + query.reference + '>' + query.alternate;
+    return location(query);
 }
 
 std::string phase_variant_name(const VariantQuery& query) {
     if (!query.coding_change.empty()) return query.coding_change;
     if (!query.protein_change.empty()) return query.protein_change;
-    return query.contig + ':' + std::to_string(query.position + 1) + ' '
-        + query.reference + '>' + query.alternate;
+    return location(query);
 }
 
 std::string variant_label(const VariantQuery& query) {
@@ -159,6 +161,10 @@ std::string evidence_item(const VariantEvidence& evidence, const bool force_zero
         const auto molecules = evidence.molecule_counts_available
             ? std::to_string(counts.alternate_molecules) : std::string("N/A");
         details.push_back(molecules + (molecules == "1" ? " molecule" : " molecules"));
+    } else if (!alternate_evidence && counts.alternate_reads_outside_vaf > 0) {
+        // Such as a duplication about as long as the reads, which no read can show to be absent.
+        const auto outside = counts.alternate_reads_outside_vaf;
+        details.push_back(std::to_string(outside) + " ALT read" + (outside == 1 ? "" : "s") + " not comparable with REF");
     }
     std::string detail_text;
     for (const auto& detail : details) {
@@ -171,7 +177,7 @@ std::string evidence_item(const VariantEvidence& evidence, const bool force_zero
 bool alternate_seen(const VariantEvidence& evidence) {
     // A variant is "not seen" only with truly zero ALT reads; any ALT read (or
     // grouped ALT molecule) counts as low-level evidence.
-    return evidence.counts.alternate_reads > 0
+    return evidence.counts.alternate_reads > 0 || evidence.counts.alternate_reads_outside_vaf > 0
         || (evidence.molecule_counts_available && evidence.counts.alternate_molecules > 0);
 }
 
@@ -291,7 +297,7 @@ std::string unassessable_paragraph(
     std::vector<std::string> labels;
     for (const auto& variant : uncovered) labels.push_back(variant_label(variant.query));
     if (!labels.empty()) {
-        paragraph += " No reads in any previous sample from this patient cover the " + natural_list(labels) + ending(labels.size());
+        paragraph += " No usable reads in any previous sample from this patient cover the " + natural_list(labels) + ending(labels.size());
     }
     labels.clear();
     for (const auto& variant : unsupported) labels.push_back(unsupported_variant_item(variant));
@@ -320,7 +326,7 @@ std::string lost_paragraph(const std::vector<const ComparativeEvidence*>& varian
     for (const auto* item : variants) {
         const auto& variant = item->evidence;
         if (!item->evaluated) unevaluated_labels.push_back(variant_label(variant.query));
-        else if (variant.counts.depth() == 0) uncovered_labels.push_back(variant_label(variant.query));
+        else if (variant.counts.depth() == 0 && !alternate_seen(variant)) uncovered_labels.push_back(variant_label(variant.query));
         else if (alternate_seen(variant)) detected_labels.push_back(evidence_item(variant, false, true));
         else if (!informative(*item)) unsupported_labels.push_back(variant_label(variant.query));
         else absent_labels.push_back(evidence_item(variant, false, true));
@@ -342,7 +348,7 @@ std::string lost_paragraph(const std::vector<const ComparativeEvidence*>& varian
             + (detected_labels.size() > 1 ? " have" : " has") + " ALT evidence in the current sample.");
     }
     if (!uncovered_labels.empty()) {
-        sentences.push_back(opening("no") + " reads in the current sample cover the previously reported "
+        sentences.push_back(opening("no") + " usable reads in the current sample cover the previously reported "
             + mutations(uncovered_labels) + ", so " + (uncovered_labels.size() > 1 ? "they" : "it") + " could not be assessed.");
     }
     if (!unsupported_labels.empty()) {
@@ -356,6 +362,35 @@ std::string lost_paragraph(const std::vector<const ComparativeEvidence*>& varian
     std::string paragraph = "Historical variants not currently called —";
     for (const auto& sentence : sentences) paragraph += ' ' + sentence;
     return paragraph;
+}
+
+// Adds the position and alleles to the part of the annotation that names the variant.
+void add_location(VariantQuery& query) {
+    auto& name = !query.coding_change.empty() ? query.coding_change
+        : !query.protein_change.empty() ? query.protein_change : query.gene;
+    if (!name.empty()) name += " at " + location(query);
+}
+
+// Different variants can share a gene and coding change, as on two transcripts.
+// Returns the evidence with such names made distinct, or nothing if all are.
+std::vector<ComparativeEvidence> with_distinct_names(const std::vector<ComparativeEvidence>& evidence) {
+    const auto name = [](const ComparativeEvidence& item) { return uppercase(annotated_name(item.evidence.query)); };
+    std::map<std::string, std::vector<VariantQuery>> named;
+    bool repeated = false;
+    for (const auto& item : evidence) {
+        auto& variants = named[name(item)];
+        const auto& query = item.evidence.query;
+        if (std::none_of(variants.begin(), variants.end(), [&](const auto& other) { return same_annotated_variant(other, query); })) {
+            variants.push_back(query);
+        }
+        repeated = repeated || variants.size() > 1;
+    }
+    if (!repeated) return {};
+    auto renamed = evidence;
+    for (auto& item : renamed) {
+        if (named.at(name(item)).size() > 1) add_location(item.evidence.query);
+    }
+    return renamed;
 }
 
 }  // namespace
@@ -447,7 +482,9 @@ std::vector<ClassifiedVariant> classify_variants(
     return classified;
 }
 
-std::string comparison_narrative(const std::vector<ComparativeEvidence>& evidence) {
+std::string comparison_narrative(const std::vector<ComparativeEvidence>& submitted) {
+    const auto renamed = with_distinct_names(submitted);
+    const auto& evidence = renamed.empty() ? submitted : renamed;
     std::vector<RetrospectiveVariant> current_only;
     std::vector<const ComparativeEvidence*> lost_from_current;
     for (const auto& item : evidence) {
@@ -467,8 +504,13 @@ std::string comparison_narrative(const std::vector<ComparativeEvidence>& evidenc
     std::vector<RetrospectiveVariant> uncovered;
     std::vector<RetrospectiveVariant> unsupported;
     std::vector<RetrospectiveVariant> unevaluated;
+    std::vector<std::string> skipped;
     for (auto& group : current_only) {
         const auto& samples = group.observations;
+        if (std::all_of(samples.begin(), samples.end(), [](const auto* item) { return item->skipped; })) {
+            skipped.push_back(variant_label(group.query));
+            continue;
+        }
         const auto assessed = std::count_if(samples.begin(), samples.end(), [](const auto* item) { return informative(*item); });
         const bool has_prior_evidence = std::any_of(samples.begin(), samples.end(), [](const auto* item) {
             return item->evaluated && alternate_seen(item->evidence);
@@ -492,6 +534,23 @@ std::string comparison_narrative(const std::vector<ComparativeEvidence>& evidenc
     if (!uncovered.empty() || !unsupported.empty() || !unevaluated.empty()) {
         paragraphs.push_back(unassessable_paragraph(uncovered, unsupported, unevaluated));
     }
+    if (!skipped.empty()) {
+        paragraphs.push_back("Not looked up in previous samples — BAM-Seek did not search the previous samples for the "
+            + natural_list(skipped) + (skipped.size() > 1 ? " variants" : " variant")
+            + ", because the current sample has too few ALT molecules (see Settings).");
+    }
+    std::vector<std::string> mismatched;
+    for (const auto& item : evidence) {
+        const auto& counts = item.evidence.counts;
+        // With no REF or ALT read at all, the paragraphs above say so.
+        if (!item.evaluated || !counts.mostly_neither_allele() || counts.informative_read_depth() == 0) continue;
+        mismatched.push_back(annotated_name(item.evidence.query) + " in " + item.bam_name + " (" + std::to_string(counts.other_reads)
+            + " of " + std::to_string(counts.depth()) + " reads)");
+    }
+    if (!mismatched.empty()) {
+        paragraphs.push_back("Check before use — Most reads match neither REF nor ALT for " + natural_list(mismatched)
+            + ". The genome build, position, or REF allele may be wrong, or the sample may carry another variant there.");
+    }
 
     std::ostringstream joined;
     for (std::size_t index = 0; index < paragraphs.size(); ++index) {
@@ -509,8 +568,13 @@ std::string phasing_narrative(const std::vector<ComparativePhaseEvidence>& evide
         const auto& phase = item.evidence;
         const auto sample = item.bam_is_current ? "current sample " : "historical sample ";
         const auto gene = phase.gene.empty() ? std::string("Unannotated") : phase.gene;
-        output << "\n" << sample << item.bam_name << ": " << gene << ' '
-               << phase_variant_name(phase.first) << " and " << phase_variant_name(phase.second) << ' ';
+        auto first = phase_variant_name(phase.first);
+        auto second = phase_variant_name(phase.second);
+        if (uppercase(first) == uppercase(second)) {
+            first += " at " + location(phase.first);
+            second += " at " + location(phase.second);
+        }
+        output << "\n" << sample << item.bam_name << ": " << gene << ' ' << first << " and " << second << ' ';
         switch (phase.classification) {
             case PhaseClassification::cis: output << "are in cis"; break;
             case PhaseClassification::trans: output << "are in trans"; break;

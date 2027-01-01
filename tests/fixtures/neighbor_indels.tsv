@@ -1,0 +1,25 @@
+contig	position	ref	alt	true_vaf	alt_reads	ref_reads	other_reads	note
+snv_beside_insertion	701	G	A	0.5	48	39	1	single-base change before an insertion on the other chromosome copy
+absent_duplication_1	722	T	TACTTTCAAAAGTACGATGCCT	0	0	38	0	duplication that the sample lacks, beside a small indel that it has
+absent_duplication_2	719	A	AGACTTGTCGTCCGAGACA	0	0	45	0	duplication that the sample lacks, beside a small indel that it has
+absent_duplication_3	721	T	TTCTCCAGTATCTTCATCT	0	0	47	0	duplication that the sample lacks, beside a small indel that it has
+right_end_duplication	761	T	TAACAATGGTAAGATAGCACGTTATGCCGATCTTAAGGTATGCTGTAATTCCGTCAAAATT	0.4	19	31	0	duplication written at the right end of its repeat
+deletion_near_indel_1	701	CCGTGGGAAGATCATGTAGGCGTATAGGTGCGGCTAAGACAGTACCGATACAT	C	0.5	44	44	0	52 bp deletion 12 bp from another indel
+deletion_near_indel_2	705	GTAATCTCGGTACGTCGTCTGATCAAAACGAACGGACACTCGCTATTAAAAGG	G	0.5	46	42	0	52 bp deletion 12 bp from another indel
+substitution_beside_insertion	701	TTCCATCGG	CGC	0.5	45	40	2	substitution touching an insertion on the other copy
+low_quality_delins_1	701	ACTATAATGCCGCTT	GCTGCCTTCGGCGGG	0.5	43	51	0	delins with 30% low-quality bases
+low_quality_delins_2	701	TAAC	GAACGCGACT	0.5	15	12	0	delins with 30% low-quality bases
+adapter_1	701	TGCCCTTTC	TGG	0	0	94	0	variant that the sample lacks, in reads that run into adapter
+adapter_2	701	T	TACAGGCCGTTACAAAAGTGTG	0	0	119	0	variant that the sample lacks, in reads that run into adapter
+exon_edge_deletion	701	CTTATCAGAAGTTGCAGCACACGAACTTATAAAACTATCCAAGTTCCAGGCAT	C	0.5	28	35	0	52 bp deletion 6 bases from an exon edge, with unspliced reads
+duplication_with_read_error	737	T	TGCCTTTTGTTTGAGGATCGCCTACAGATCATTACCT	0.25	23	66	0	duplication written at the right end, with an error in the one read that spells it out
+delins_one_base_1	701	G	TGCGCCTTA	0.5	57	50	1	one base replaced by nine, which aligners write as a mismatch and an insertion
+delins_one_base_2	701	A	GCATACAGCTGTAAACCGTGCGTCG	0.5	51	56	2	one base replaced by 25, which aligners write as a mismatch and an insertion
+insertion_near_insertion	701	G	GTCTG	0.5	36	32	0	insertion, with one more base inserted 12 bp later on the same copy
+other_insertion_near_insertion	701	G	GCCTG	0	0	39	29	insertion that differs in one base from the sample's, which has another insertion nearby
+other_insertion_near_exon_edge	992	A	ATCTG	0.5	94	97	1	insertion 8 bases from an exon edge, with unspliced reads
+other_insertion_near_exon_edge	992	A	ACCTG	0	0	97	97	insertion that differs in one base from the sample's, 8 bases from an exon edge
+substitution_at_read_end	501	CGT	GCA	0	0	0	10	substitution whose first two bases are another one, where most reads end
+substitution_at_read_end	501	CG	GC	1	100	0	0	the substitution that the sample has
+substitution_low_quality	501	CGTGAT	GTATCC	0	0	0	20	substitution that differs from the sample's in its last base, which is low-quality in half of the reads
+substitution_low_quality	501	CGTGAT	GTATCA	1	40	0	0	the substitution that the sample has

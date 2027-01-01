@@ -2,6 +2,8 @@
 
 Use the variant-report scripts for your own variant lists. Use the disease-panel scripts to scan the desktop panel’s **15 unique GRCh37/hg19 hotspots across 11 disease groups**.
 
+Like the desktop app, these scripts have so far been tested on bait-based (hybrid-capture) DNA data. RNA sequencing, amplicon panels, and other methods have not been evaluated beyond simulated reads.
+
 ## Setup
 
 Put `samtools` 1.10 or later on your `PATH` and use Python 3.10+ or R 4.0+ (`Rscript`). Each script is self-contained, so you can copy just the `.py` or `.R` file for the workflow you want. The Python scripts use the standard library, and the R scripts use base R. Neither workflow requires a BAM Seek build.
@@ -46,7 +48,7 @@ Rscript stand-alone-scripts/R/bam_seek_report.R \
   --out-prefix reports/one-variant-r
 ```
 
-These commands produce one counts row and a narrative that looks for the supplied current variant in the historical BAM. `--bam` is shorthand for `--historical-bam`, and `--variants` is shorthand for `--current-variants`. For a counts-only check in a single current sample, use `--current-bam` with `--current-variants`. The narrative then records that there are no comparison observations.
+These commands produce one counts row and a narrative that looks for the supplied current variant in the historical BAM. `--bam` is shorthand for `--historical-bam`, and `--variants` is shorthand for `--current-variants`. The current BAM is only ever current: if it is also listed as historical, that entry is ignored with a message. A BAM listed twice as historical counts once. Both hold for links and other spellings of the path. For a counts-only check in a single current sample, use `--current-bam` with `--current-variants`. The narrative then records that there are no comparison observations.
 
 ### One current BAM, two historical BAMs, and multiple variants
 
@@ -108,7 +110,7 @@ A line that cannot be parsed, such as a multiallelic VCF record, a clinical name
 
 The TSV includes REF, ALT, and OTHER read and molecule counts, total and informative depths, REF and ALT strand counts, and alignment-filter counts. VAFs are fractions from 0 to 1, with `NA` for zero informative depth. The `bam` column identifies the supplied path or URL. The narrative uses file names, and adds parent folders when two BAMs have the same file name, such as `2023/tumor.bam` and `2024/tumor.bam`.
 
-The narrative reports prior ALT evidence for current-only variants. It reports zero ALT reads across all historical samples only when every historical BAM has REF support and no ALT reads. When coverage is incomplete, the report identifies unassessable BAMs. If every historical lookup fails, it says that no previous sample could be evaluated. With a current BAM, it also summarizes evidence for historical-only variants in that BAM. The report makes no claim about assay noise, calling thresholds, VAF changes or when a variant arose.
+The narrative reports prior ALT evidence for current-only variants. It reports zero ALT reads across all historical samples only when every historical BAM has REF support and no ALT reads. When coverage is incomplete, the report identifies unassessable BAMs. If every historical lookup fails, it says that no previous sample could be evaluated. With a current BAM, it also summarizes evidence for historical-only variants in that BAM. When most reads match neither REF nor ALT, it says **Check before use**: the variant may be written for another genome build, or with a wrong position or REF allele. The report makes no claim about assay noise, calling thresholds, VAF changes or when a variant arose.
 
 For example, show the columns for alternate read and molecule counts alongside the BAM and locus.
 
@@ -234,7 +236,17 @@ subset(hotspots, status == "alt_reads_observed",
 
 All four scripts use the same flags. Add these to any of the commands above as needed.
 
-The alignment flag and mapping quality filters apply before the scripts build the local reference for indel calls. Only retained reads supply `MD` tags, and aligned bases must meet the higher of Q10 and `--min-baseq` to contribute to the local reference. For insertion REF support, a read must align across the junction with both flanking bases passing `--min-baseq`. Reads ending at the anchor alone cannot establish REF support.
+The alignment flag and mapping quality filters apply before the scripts build the local reference for indel calls. Only retained reads supply `MD` tags, and aligned bases must meet the higher of Q10 and `--min-baseq` to contribute to the local reference. For insertion REF support, a read must align across the junction with both flanking bases passing `--min-baseq`. Reads ending at the anchor alone cannot establish REF support. An insertion directly beside a deletion in a read's alignment replaces bases, so it does not count as either indel alone.
+
+For an indel or delins, REF and ALT are judged on the quality of the same number of bases, so that low-quality bases do not shift VAF with the length of the variant. For an insertion or deletion these are the last base that REF and ALT share and the base that follows it in the read: the first inserted base, the base after the deletion, or the next reference base. For a delins or a change of several bases they are the bases on either side of it and as many of its own bases as the shorter allele has; of more than three such bases, half must pass. A read that ends within a substitution of several bases is not counted, since another one can share the bases that it shows. An insertion of 3 bp or more, or a delins, may differ from the queried allele in low-quality bases as long as at least half of its bases pass the cutoff. It is not counted as ALT if it fits another allele of the same length just as well, unless ALT is the commoner of the two. Only reads that tell the two apart decide which is commoner. Where every read is low-quality at a base, the base that most of them show is taken. Soft-clipped reads take part in this comparison too, and a single read that differs from a commoner ALT is taken for a sequencing error.
+
+A repeat lets one insertion or deletion be written at several positions. Each script counts it at the leftmost one that the reads support, so a duplication gives the same result whether it is written at its left end, as in a VCF, or at its right end, as in HGVS. The report keeps the position that you entered.
+
+Another insertion or deletion within 60 bp that the sample carries, such as a germline one, is taken into account: reads are compared with REF and ALT both with and without it, and in RNA both with and without the intron beside the variant. An insertion right after a single-base change does not hide that change. Where the other chromosome copy carries an indel that touches the variant, its reads show neither allele, so they count as OTHER and are left out of VAF. An indel touching the variant on the same copy can make it a different variant, which is then not counted as ALT; see `KNOWN_ISSUES.txt`. The narrative says so when most reads do.
+
+Where a fragment is shorter than its reads, the overlap of the two mates shows where it ends, and clipped bases beyond that are ignored as adapter. Reads without a mate are not trimmed.
+
+A long deletion shows REF at two junctions and ALT at only one, and a long insertion the reverse, so counting every read that shows its allele would skew VAF. For any variant other than a single-base change, a read therefore counts for VAF only if the same read of the other allele would have been recognized too: one of the same length that starts at the same place. This also covers indels and delins at the edge of a read, whose ALT reads are clipped while REF reads are not. Reads count as coming from amplicons when many of them start at the same positions. In spliced reads, introns beside the variant are skipped, so the bases near it are those of the transcript. Reads left out are uncallable. The `alt_reads_outside_vaf` column gives the number of ALT reads among them. A duplication about as long as the reads can have such ALT reads only: its VAF is then **N/A**, and the variant is still reported as having ALT evidence.
 
 | Option | Default | Example |
 | --- | --- | --- |
@@ -245,10 +257,12 @@ The alignment flag and mapping quality filters apply before the scripts build th
 | `--include-supplementary` | Exclude supplementary alignments | Add `--include-supplementary` to include them. |
 | `--molecule-tag` | Group fragments by read name | `--molecule-tag auto` checks MI, RX, and UB. `--molecule-tag MI` selects MI explicitly. |
 
-For example, append `--min-mapq 30 --min-baseq 25 --molecule-tag MI` to require those quality thresholds and use MI for molecule grouping. Reads without the selected tag fall back to read-name grouping and are counted in `reads_missing_molecule_tag`. Run any script with `--help` to see its options.
+For example, append `--min-mapq 30 --min-baseq 25 --molecule-tag MI` to require those quality thresholds and use MI for molecule grouping. Reads without the selected tag are counted in `reads_missing_molecule_tag`. Such a read takes the tag of another read of its template, such as its mate, and falls back to read-name grouping if none has it. `MI` and a custom tag name a molecule by themselves. The two strands of a duplex molecule count as one: an `/A` or `/B` at the end of `MI` is ignored, and so is the order of the two halves of a dual `RX` such as `ACG-TTA`. `UB` counts together with the cell barcode `CB`, wherever the fragments of the transcript start. `RX`, or `UB` without `CB`, is a bare UMI that unrelated fragments can share, so it counts together with the position and length of the fragment. Mates that disagree on a tag remain one molecule. Run any script with `--help` to see its options.
+
+Read names are matched within each read group (`RG`), since merged BAMs can reuse names. In a BAM without read groups, every template needs its own name.
 
 If a read has neither a usable grouping tag nor a read name (SAM `*`), each alignment counts separately. This can count both mates of a fragment. The molecule grouping label flags this fallback.
 
-An aligned `=` in the SAM sequence counts as a match to the supplied REF base. A CIGAR `N` that skips the queried allele or a required insertion flank leaves that read uncalled. When fitting a read to rescue an indel, ALT must have at least two fewer mismatches than REF on the same quality-passing bases with known sequence in both placements.
+An aligned `=` in the SAM sequence counts as a match to the supplied REF base. For an indel or a change of several bases, the bases around the variant matter too, since the aligner may clip the change or place it elsewhere in a repeat. Reads that spell out their bases supply those hidden by `=`; where none does, the read is uncalled rather than counted as REF. If every read in a BAM uses `=`, such variants therefore have no callable reads there, while single-base variants are counted as usual. A CIGAR `N` that skips the queried allele or a required insertion flank leaves that read uncalled. When fitting a read to rescue an indel, ALT must have at least two fewer mismatches than REF on the same quality-passing bases with known sequence in both placements.
 
 Unmapped reads and reads marked as failed vendor/platform QC are always excluded, even when `--include-duplicates`, `--include-secondary`, or `--include-supplementary` is enabled.

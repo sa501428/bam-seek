@@ -22,6 +22,9 @@ struct ComparativeEvidence {
     // False when the variant has no result in this BAM (the lookup failed, was
     // stopped, or was skipped); evidence then holds only the query.
     bool evaluated = true;
+    // True when the BAM was not searched because the current sample has too few
+    // ALT molecules of the variant (see Settings).
+    bool skipped = false;
 };
 
 struct ComparativePhaseEvidence {

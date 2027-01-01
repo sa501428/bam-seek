@@ -27,7 +27,7 @@ public:
     void set_current(bool current);
     void set_dark(bool dark);
     [[nodiscard]] QSize sizeHint() const override { return {170, 14}; }
-    [[nodiscard]] QSize minimumSizeHint() const override { return {90, 12}; }
+    [[nodiscard]] QSize minimumSizeHint() const override { return {48, 12}; }
 
     // Pixel offset of a fraction within a bar of the given width.
     [[nodiscard]] static double offset(double fraction, double width);
@@ -62,6 +62,7 @@ struct VariantCardSample {
     int reference_molecules{};
     int other_molecules{};
     double molecule_vaf{};
+    QString caution;  // Shown under the counts, when they could be misread.
     QString diagnostic;
     std::function<void()> open_igv;
 };
@@ -110,6 +111,7 @@ private:
         VafBar* molecule_bar{};
         QLabel* strands{};
         QLabel* note{};
+        QLabel* caution{};
         QPushButton* igv{};
     };
     std::vector<Row> rows_;

@@ -115,7 +115,7 @@ int main() {
         || at(window.a, 14) != 2 || at(window.t, 14) != 3 || at(window.c, 14) != 1 || at(window.n, 14) != 1
         || at(window.g, 14) != 0 || at(window.deletions, 14) != 0
         || at(window.a, 34) != 4 || at(window.insertions, 34) != 1
-        || at(window.a, 35) != 3 || at(window.deletions, 35) != 1 || at(window.insertions, 35) != 0) {
+        || at(window.g, 35) != 3 || at(window.deletions, 35) != 1 || at(window.insertions, 35) != 0) {
         std::cerr << "Base-count window regression\n";
         return EXIT_FAILURE;
     }

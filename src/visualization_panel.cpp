@@ -194,19 +194,21 @@ void VisualizationPanel::build_ui() {
     forward_button_ = new QPushButton(QString(QChar(0x2192)), main);
     forward_button_->setToolTip("Forward (Alt+Right)");
     for (auto* button : {back_button_, forward_button_}) {
+        button->setObjectName("CompactButton");  // The usual padding would leave no room for the label.
         button->setFixedWidth(34);
         button->setEnabled(false);
         toolbar->addWidget(button);
     }
     locus_edit_ = new QLineEdit(main);
     locus_edit_->setPlaceholderText("chr9:5,073,770, chr9:5,073,700-5,073,840, or a gene");
-    locus_edit_->setMinimumWidth(260);
+    locus_edit_->setMinimumWidth(200);
     toolbar->addWidget(locus_edit_, 1);
     auto* zoom_out = new QPushButton(QString(QChar(0x2212)), main);
     zoom_out->setToolTip("Zoom out (-)");
     auto* zoom_in = new QPushButton("+", main);
     zoom_in->setToolTip("Zoom in (+)");
     for (auto* button : {zoom_out, zoom_in}) {
+        button->setObjectName("CompactButton");
         button->setFixedWidth(34);
         toolbar->addWidget(button);
     }
@@ -218,12 +220,14 @@ void VisualizationPanel::build_ui() {
     auto* display_group = new QButtonGroup(this);
     auto* color_group = new QButtonGroup(this);
     for (auto* button : {squished_button_, expanded_button_}) {
+        button->setObjectName("ToolbarButton");
         button->setCheckable(true);
         display_group->addButton(button);
         toolbar->addWidget(button);
     }
     toolbar->addSpacing(4);
     for (auto* button : {first_of_pair_button_, read_strand_button_}) {
+        button->setObjectName("ToolbarButton");
         button->setCheckable(true);
         color_group->addButton(button);
         toolbar->addWidget(button);
@@ -233,6 +237,7 @@ void VisualizationPanel::build_ui() {
     first_of_pair_button_->setToolTip("Color reads by the strand of the first read in the pair (C toggles)");
     read_strand_button_->setToolTip("Color reads by their own strand (C toggles)");
     auto* sort_button = new QPushButton("S · sort", main);
+    sort_button->setObjectName("ToolbarButton");
     sort_button->setToolTip("Sort reads by the base at the center (S)");
     toolbar->addWidget(sort_button);
     reference_button_ = new QToolButton(main);
@@ -252,6 +257,7 @@ void VisualizationPanel::build_ui() {
     reference_button_->setMenu(reference_menu);
     toolbar->addWidget(reference_button_);
     auto* help_button = new QPushButton("?", main);
+    help_button->setObjectName("CompactButton");
     help_button->setFixedWidth(30);
     help_button->setToolTip("Keyboard shortcuts (?)");
     toolbar->addWidget(help_button);
@@ -271,9 +277,9 @@ void VisualizationPanel::build_ui() {
     histogram_header->addWidget(histogram_bam_selector_);
     auto* legend = new QLabel(
         "<span style='color:#16a34a'>■</span> A &nbsp;<span style='color:#2563eb'>■</span> C &nbsp;"
-        "<span style='color:#d19a00'>■</span> G &nbsp;<span style='color:#dc2626'>■</span> T &nbsp;"
+        "<span style='color:#b98300'>■</span> G &nbsp;<span style='color:#dc2626'>■</span> T &nbsp;"
         "<span style='color:#a21caf'>■</span> del &nbsp;<span style='color:#0891b2'>■</span> ins &nbsp;"
-        "<span style='color:#a16207'>■</span> N &nbsp; ┄ 2% · 5% &nbsp; ★ N&gt;5% &nbsp; reference base dimmed", main);
+        "<span style='color:#6b7280'>■</span> N &nbsp; ┄ 2% · 5% &nbsp; ★ N&gt;5% &nbsp; reference base dimmed", main);
     legend->setObjectName("MutedLabel");
     histogram_header->addWidget(legend, 1);
     hover_label_ = new QLabel(main);
@@ -484,6 +490,13 @@ void VisualizationPanel::set_variant_sets(const QList<ViewerVariantSet>& sets, c
     update_evidence_strip();
 }
 
+void VisualizationPanel::set_dark(const bool dark) {
+    if (dark == dark_) return;
+    dark_ = dark;
+    rebuild_variant_list();
+    update_evidence_strip();
+}
+
 void VisualizationPanel::show_variant(const VariantQuery& query, const QString& set_id, const QString& bam_path) {
     initial_selection_done_ = true;
     if (std::any_of(sets_.begin(), sets_.end(), [&](const auto& set) { return set.id == set_id; })) {
@@ -558,6 +571,8 @@ void VisualizationPanel::rebuild_set_selector() {
 
 void VisualizationPanel::rebuild_variant_list() {
     const auto* set = current_set();
+    const QColor muted(dark_ ? "#98a4b9" : "#5b667a");
+    const QColor present(dark_ ? "#88e1d4" : "#087568");
     variants_->blockSignals(true);
     variants_->clear();
     QTreeWidgetItem* active_item = nullptr;
@@ -603,12 +618,12 @@ void VisualizationPanel::rebuild_variant_list() {
                 } else if (found == variant.evidence.constEnd()) {
                     child->setText(1, QString(QChar(0x2014)));
                     child->setText(2, "not run");
-                    child->setForeground(2, QColor(130, 136, 146));
+                    child->setForeground(2, muted);
                 } else {
                     const auto& e = *found;
                     child->setText(1, QString("%1/%2").arg(thousands(e.alternate), thousands(e.depth)));
                     child->setText(2, e.depth > 0 ? percent(e.vaf) : "N/A");
-                    child->setForeground(2, e.present ? QColor(0, 150, 100) : QColor(130, 136, 146));
+                    child->setForeground(2, e.present ? present : muted);
                     child->setToolTip(0, QString("%1 · REF %2 · ALT %3 · OTHER/N %4 · ALT F/R %5/%6%7")
                         .arg(bam.name).arg(e.reference).arg(e.alternate).arg(e.other).arg(e.alternate_forward)
                         .arg(e.alternate_reverse)
@@ -997,7 +1012,8 @@ void VisualizationPanel::update_evidence_strip() {
     if (current_set_id_.startsWith("panel:") && !bam.panel_error.isEmpty()) {
         html += bam.panel_error.toHtmlEscaped();
     } else if (found == variant->evidence.constEnd()) {
-        html += "<span style='color:#6b7280'>VAF not calculated for this BAM. Click Calculate VAFs in the VAF workspace.</span>";
+        html += QString("<span style='color:%1'>VAF not calculated for this BAM. Click Calculate VAFs in the VAF workspace.</span>")
+            .arg(dark_ ? "#98a4b9" : "#5b667a");
     } else {
         const auto& e = *found;
         html += QString("REF <b>%1</b> &nbsp; ALT <b>%2</b> &nbsp; OTHER/N <b>%3</b> &nbsp; ALT F/R %4/%5 &nbsp; "
@@ -1008,6 +1024,9 @@ void VisualizationPanel::update_evidence_strip() {
             html += QString(" &nbsp; molecules %1/%2 · %3").arg(thousands(e.alternate_molecules),
                 thousands(e.alternate_molecules + e.reference_molecules),
                 e.alternate_molecules + e.reference_molecules > 0 ? percent(e.molecule_vaf, 2) : "N/A");
+        }
+        if (!e.caution.isEmpty()) {
+            html += QString(" &nbsp; <span style='color:%1'><b>").arg(dark_ ? "#ffd18a" : "#9a5b05") + e.caution.toHtmlEscaped() + "</b></span>";
         }
     }
     evidence_strip_->setText(html);

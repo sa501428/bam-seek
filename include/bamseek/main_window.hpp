@@ -77,6 +77,16 @@ private:
     [[nodiscard]] std::vector<VariantQuery> checked_phasing_variants() const;
     void start_live_phasing();
     void render_phasing();
+    void filter_phasing_results();
+    // Whether the variant boxes still hold what the last calculation was given.
+    [[nodiscard]] bool entered_variants_unchanged() const;
+    void refresh_edited_variants();
+    // Whether a setting that the last run of this kind depends on was changed since.
+    [[nodiscard]] bool settings_changed(RunKind kind) const;
+    // What changed since the last run of this kind, as a sentence; empty while its results still apply.
+    [[nodiscard]] QString outdated_reason(RunKind kind) const;
+    void refresh_outdated_notes();
+    void refresh_narrative();
     void start_run(RunKind kind);
     void show_results();
     void render_results();
@@ -141,6 +151,7 @@ private:
     QPushButton* clear_historical_button_{};
     void update_clear_variant_buttons();
     QPlainTextEdit* summary_text_{};
+    QLabel* results_outdated_label_{};
     QWidget* sample_results_container_{};
     QVBoxLayout* sample_results_layout_{};
     std::vector<QTableWidget*> result_tables_;
@@ -167,6 +178,7 @@ private:
     QPushButton* phasing_stop_button_{};
     QProgressBar* phasing_progress_{};
     QLabel* phasing_status_{};
+    QLabel* phasing_outdated_label_{};
     QWidget* phasing_results_section_{};
     QLabel* phasing_summary_{};
     QTableWidget* phasing_matrix_{};
@@ -177,6 +189,7 @@ private:
     QLabel* dev_local_phasing_summary_{};
     QTableWidget* dev_local_phasing_results_{};
     QTabWidget* tabs_{};
+    QLabel* disease_panel_outdated_label_{};
     QWidget* disease_panel_container_{};
     QVBoxLayout* disease_panel_layout_{};
     QPushButton* disease_panel_run_button_{};
@@ -212,7 +225,6 @@ private:
     bool dark_mode_ = true;
 
     BatchEvidence last_batch_;
-    FilterSettings last_filters_;
     QStringList loaded_bam_paths_;
     QHash<QString, QString> bam_labels_;  // Set by refresh_loaded_bams().
     QStringList loaded_index_paths_;
@@ -227,6 +239,11 @@ private:
     QStringList disease_panel_run_bams_;
     QHash<QString, QString> disease_panel_failures_;  // "variant key\tBAM path" -> why there is no result.
     RunKind run_kind_ = RunKind::variants;
+    // The settings of the latest run, and those behind the results on screen.
+    FilterSettings run_filters_;
+    FilterSettings result_filters_;
+    FilterSettings disease_panel_filters_;
+    FilterSettings phase_filters_;
     std::vector<PhaseEvidence> phase_results_;
     QStringList phase_result_bam_paths_;
     std::vector<DevLocalPhaseEvidence> dev_local_phase_results_;

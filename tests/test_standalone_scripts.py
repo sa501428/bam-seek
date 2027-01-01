@@ -3,14 +3,17 @@ on the indel test BAM and on small made-up BAMs, and checks that both languages
 write the same reports.
 Usage: python3 test_standalone_scripts.py INDEL_BAM [RSCRIPT]"""
 import csv
+from itertools import count
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "stand-alone-scripts"
 INDEL_BAM = os.path.abspath(sys.argv[1])
+RUNS = count()
 LANGUAGES = {"python": [sys.executable]}
 if len(sys.argv) > 2:
     LANGUAGES["R"] = [sys.argv[2], "--vanilla"]
@@ -18,16 +21,18 @@ if len(sys.argv) > 2:
 
 def run(name, *args, env=None):
     """Runs one script in each language; returns (status, rows, narrative, stderr) after checking they agree."""
-    results = {}
+    results, running = {}, {}
     for language, command in LANGUAGES.items():
-        prefix = f"{language}-{len(os.listdir())}"
+        prefix = f"{language}-{next(RUNS)}"
         script = SCRIPTS / language / f"{name}.{'py' if language == 'python' else 'R'}"
-        done = subprocess.run([*command, str(script), *args, "--out-prefix", prefix], capture_output=True,
-                              encoding="utf-8", env={**os.environ, **(env or {})})
+        running[language] = prefix, subprocess.Popen(
+            [*command, str(script), *args, "--out-prefix", prefix], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", env={**os.environ, **(env or {})})
+    for language, (prefix, process) in running.items():
+        _, stderr = process.communicate()
         table = Path(prefix + ".tsv")
-        results[language] = (done.returncode, table.read_text(encoding="utf-8") if table.exists() else "",
+        results[language] = (process.returncode, table.read_text(encoding="utf-8") if table.exists() else "",
                              Path(prefix + ".narrative.txt").read_text(encoding="utf-8") if table.exists() else "")
-        stderr = done.stderr
     first = results["python"]
     for language, result in results.items():
         assert result[0] == first[0], f"{name} {args}: {language} exit status {result[0]}: {stderr}"
@@ -56,6 +61,72 @@ def check_alleles():
         assert row["ref_reads"] == ("1" if row["contig"] in ("skip", "quality") else "0"), row
     assert rows[5]["ref_molecules"] == "4" and rows[5]["alt_molecules"] == "2", rows[5]
     assert "unnamed reads" in rows[5]["molecule_tag"]
+    # ACCC>ATTT written as an insertion beside a deletion is neither of the two.
+    Path("replace.txt").write_text("replace 100 ACCC ATTT\nreplace 100 A ATTT\nreplace 103 C CTTT\nreplace 100 ACCC A\n")
+    _, replaced, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "replace.txt")
+    found = {(row["ref"], row["alt"]): (row["alt_reads"], row["ref_reads"], row["other_reads"]) for row in replaced}
+    assert found == {("ACCC", "ATTT"): ("4", "4", "0"), ("A", "ATTT"): ("0", "4", "3"),
+                     ("C", "CTTT"): ("0", "4", "0"), ("ACCC", "A"): ("0", "4", "3")}, found
+    # Two read groups reuse the same read names, one with REF and one with ALT.
+    Path("shared.txt").write_text("shared 100 A T\n")
+    for mode in ("read-name", "auto", "MI"):
+        _, (shared,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "shared.txt", "--molecule-tag", mode)
+        assert (shared["ref_molecules"], shared["alt_molecules"], shared["molecule_vaf"]) == ("2", "2", "0.5"), shared
+    # A mate without the tag belongs to the molecule of its tagged mate.
+    Path("half_tag.txt").write_text("half_tag 100 A T\n")
+    for tag in ("MI", "RX", "UB"):
+        _, (pair,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "half_tag.txt", "--molecule-tag", tag)
+        assert [pair[key] for key in ("alt_reads", "alt_molecules", "reads_missing_molecule_tag", "molecule_tag")] == [
+            "2", "1", "1", tag], pair
+    # SEQ = must not hide a shifted insertion as REF, unless other reads supply the bases.
+    Path("equals.txt").write_text("eq_hidden 107 G GCAG\neq_hidden 107 G T\neq_known 107 G GCAG\n")
+    _, equals, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "equals.txt")
+    assert [[row[key] for key in ("alt_reads", "ref_reads", "other_reads", "uncallable_alignments")] for row in equals] == [
+        ["0", "0", "0", "4"], ["0", "4", "0", "0"], ["2", "5", "0", "0"]], equals
+    # In both families ALT has 4 of 8 reads, ahead of REF and OTHER but not a majority.
+    Path("half.txt").write_text("plurality 150 A T\n")
+    _, (half,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "half.txt", "--molecule-tag", "MI")
+    assert (half["alt_reads"], half["alt_molecules"], half["other_molecules"], half["molecule_vaf"]) == ("8", "0", "2", "NA"), half
+    # One wrong low-quality base inside a long allele must not remove the read, for either
+    # allele; a low-quality base at the junction must.
+    Path("balance.txt").write_text("quality_del 100 GGTAAACCAGGTCTCTCCGCC G\nquality_ins 100 G GGATTACAGGCATCCGTAACT\n"
+                                   "quality_delins 100 GGTAAACCAGGTCTCT TG\n")
+    _, balance, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "balance.txt")
+    for row in balance:
+        assert [row[key] for key in ("ref_reads", "alt_reads", "other_reads", "low_base_quality_alignments")] == [
+            "2", "2", "0", "2"], row
+    # Reads of a similar allele are not ALT where a low-quality base hides the difference.
+    Path("relative.txt").write_text("relative_ins 100 G GGATTACAGGCATCCGTAACT\nrelative_delins 100 GG TGATTACAGGCATCCGTAACT\n")
+    _, relatives, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "relative.txt")
+    assert [[row[key] for key in ("ref_reads", "alt_reads", "other_reads")] for row in relatives] == [["2", "0", "3"]] * 2, relatives
+    # Reads that are low-quality at the only base where alleles differ fit all four, but only T
+    # is in the sample, also where every read is low-quality or clipped.
+    inserted = "GATTACAGGCA{}CCGTAACT"
+    for contig, ref, alt in (("absent_ins", "G", "G" + inserted), ("absent_low", "G", "G" + inserted), ("absent_clip", "G", "G" + inserted),
+                             ("absent_ins2", "G", "GC{}"), ("absent_delins", "GG", "T" + inserted), ("absent_repeat", "G", "GCA{}T")):
+        Path("absent.txt").write_text("".join(f"{contig} 100 {ref} {alt.format(base)}\n" for base in "ACGT"))
+        _, absent, _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "absent.txt")
+        found = [(row["alt_reads"], row["ref_reads"]) for row in absent]
+        assert found == [("0", "2")] * 3 + [("7", "2")], (contig, found)
+    # Mates that disagree on their tag are still one molecule.
+    Path("clash.txt").write_text("umi_clash 100 A T\n")
+    for tag in ("read-name", "auto", "MI", "RX"):
+        _, (clash,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "clash.txt", "--molecule-tag", tag)
+        assert (clash["alt_molecules"], clash["ref_molecules"], clash["molecule_vaf"]) == ("1", "4", "0.2"), (tag, clash)
+    # Each contig holds one molecule: fragments of one cell's transcript, a pair with an
+    # outdated mate position, or both strands of a duplex molecule.
+    for contig, tags in (("umi_cell", ("UB", "auto")), ("umi_stale", ("RX", "auto")), ("umi_duplex", ("MI", "RX", "auto"))):
+        Path("umi.txt").write_text(f"{contig} 100 A T\n")
+        for tag in tags:
+            _, (row,), _, _ = run("bam_seek_report", "--bam", "alleles.bam", "--variants", "umi.txt", "--molecule-tag", tag)
+            assert (row["alt_molecules"], row["ref_molecules"], row["other_molecules"]) == ("1", "0", "0"), row
+    # Reads that were all filtered do not leave the position without reads.
+    Path("filtered.txt").write_text("G NM_1:c.5A>T umi_cell:100 A>T\nG NM_2:c.5A>T umi_cell:110 A>T\n")
+    for role, variants in (("--bam", "--current-variants"), ("--current-bam", "--historical-variants")):
+        _, (row, _), wording, _ = run("bam_seek_report", role, "alleles.bam", variants, "filtered.txt", "--min-mapq", "61")
+        assert row["filtered_alignments"] == "3" and "o usable reads in " in wording, wording
+        # Two transcripts can give different variants one gene and coding change.
+        assert "G c.5A>T at umi_cell:100 A>T and G c.5A>T at umi_cell:110 A>T" in wording, wording
     _, tagged, _, _ = run("bam_seek_report", *args, "--molecule-tag", "MI")
     assert tagged[5]["ref_molecules"] == tagged[5]["alt_molecules"] == "1", tagged[5]
     _, relaxed, _, _ = run("bam_seek_report", *args, "--min-baseq", "0")
@@ -95,7 +166,7 @@ def main():
         "dup_error 1001 G GAGACAATGTAGATTCAAGGAACTCCCCAAACGTTC": (19, 20, 1),
         "delins_nearby 100 A CC": (1, 1, 1),
         "delins_shifted_nearby 100 A CC": (1, 1, 0),
-        f"long_ref_only 100 A{'C' * 100} A": (0, 1, 0),
+        f"long_ref_only 100 A{'C' * 100} A": (0, 0, 0),  # Nothing known beside it.
     }
     # The first two are one variant, so they go in separate lists to count both spellings.
     for spellings in (list(shifted)[:1], list(shifted)[1:]):
@@ -103,6 +174,52 @@ def main():
         _, rows, _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "shifted.txt")
         found = [tuple(int(row[f"{allele}_reads"]) for allele in ("alt", "ref", "other")) for row in rows]
         assert found == [shifted[spelling] for spelling in spellings], f"shifted indels: {found}"
+
+    # Simulated samples of a known VAF that once gave a wrong result; see test_indel_calling.cpp.
+    data = SCRIPTS.parent / "tests/fixtures"
+    subprocess.run(["samtools", "sort", "-o", "neighbor.bam", str(data / "neighbor_indels.sam")], check=True, capture_output=True)
+    subprocess.run(["samtools", "index", "neighbor.bam"], check=True)
+    with open(data / "neighbor_indels.tsv", encoding="utf-8") as table:
+        expected = list(csv.DictReader(table, delimiter="\t"))
+    keys = ("contig", "position", "ref", "alt", "alt_reads", "ref_reads", "other_reads")
+    Path("neighbor.txt").write_text("".join(" ".join(row[key] for key in keys[:4]) + "\n" for row in expected))
+    _, rows, _, _ = run("bam_seek_report", "--bam", "neighbor.bam", "--variants", "neighbor.txt")
+    assert [[row[key] for key in keys] for row in rows] == [[row[key] for key in keys] for row in expected], rows
+    # The panel scripts carry the same calling code.
+    calling = ("complex_quality", "call_complex", "call_cigar", "indel_events", "neighbor_contexts", "leftmost_spelling",
+               "may_be_rival", "rival_alleles", "rival_haplotypes", "place_rivals",
+               "local_haplotypes", "fit_indel", "fit_complex", "comparable", "call_read", "trim_adapters", "count_variant",
+               "read_variant_counts", "distinct_bams")
+    for language, start in (("python", "def {}("), ("R", "{} <- function(")):
+        report, panel = ((SCRIPTS / language / f"bam_seek_{name}.{'py' if language == 'python' else 'R'}").read_text(encoding="utf-8")
+                         for name in ("report", "disease_panel"))
+        for name in calling:
+            body = report[report.index("\n" + start.format(name)):]
+            body = body[:re.search(r"\n\n(?=\S)|\Z", body).start()]
+            assert body in panel, f"{language}: {name} differs between the two scripts"
+
+    # Each contig holds both alleles equally, with fragments that start at every position of
+    # either haplotype or at primers. Neither allele may be counted more often.
+    calr = "GCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGG"
+    Path("mixtures.txt").write_text(
+        f"mix_deletion 1001 {calr} G\nmix_primers 1001 {calr} G\n"
+        f"mix_pooled 1001 {calr} G\nmix_spliced 1001 {calr} G\n"
+        "mix_insertion 1001 G GTTCATCAGGTACCATTGCAGAACT\n"
+        "mix_duplication 1001 G GGGGTTTTCCGCA\nmix_shorter 1001 GACGTAGTACGCGGTAACATGCGCACGCAG TA\n"
+        "mix_longer 1001 GC TACCATTGCAGAACTTGGCA\n")
+    _, mixtures, _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "mixtures.txt")
+    for row in mixtures:
+        assert int(row["alt_reads"]) >= 16 and row["read_vaf"] == row["molecule_vaf"] == "0.5", row
+    # The intron beside the variant must not make a REF read look like ALT.
+    Path("spliced.txt").write_text("spliced_ref 1001 G GG\n")
+    _, (spliced,), _, _ = run("bam_seek_report", "--bam", INDEL_BAM, "--variants", "spliced.txt")
+    assert int(spliced["ref_reads"]) > 50 and spliced["alt_reads"] == spliced["alt_reads_outside_vaf"] == "0", spliced
+    # Reads cannot give the VAF of a duplication longer than they are, but must not deny it.
+    Path("long.txt").write_text("mix_too_long 1001 G GTTTCCTTAGTTCTCATCCCTACGCATTCCTAGCAATGATTGCTAGAGAGAGAGGGGTTGG\n")
+    for role, variants in (("--bam", "--current-variants"), ("--current-bam", "--historical-variants")):
+        _, (long,), narrative, _ = run("bam_seek_report", role, INDEL_BAM, variants, "long.txt")
+        assert long["read_vaf"] == "NA" and int(long["alt_reads_outside_vaf"]) > 0, long
+        assert "ALT evidence" in narrative and "ALT reads not comparable with REF" in narrative, narrative
 
     # End-of-read, clipped, spanning, explicit ALT and low-quality right flanks.
     Path("boundary.txt").write_text("chr9 100 A AT\nchr9 139390648 CAG C\n")
@@ -130,6 +247,15 @@ def main():
     header = b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr9\tLN:141213431\n@CO\tcaf\xe9\n"
     read = b"r1\t0\tchr9\t101\t60\t50M\t*\t0\t0\t" + b"A" * 50 + b"\t" + b"I" * 50 + b"\n"
     write_bam("small.bam", header + read)
+
+    # Reads that match neither allele, as on another genome build, must not pass for absence.
+    write_bam("build.bam", b"@SQ\tSN:chr9\tLN:141213431\n" + b"".join(
+        f"b{i}\t0\tchr9\t101\t60\t20M\t*\t0\t0\t{'A' * 9}{'C' if i == 0 else 'A'}{'A' * 10}\t{'I' * 20}\n".encode() for i in range(6)))
+    Path("build.txt").write_text("chr9 110 C T\nchr9 115 A T\n")
+    for role, variants in (("--bam", "--current-variants"), ("--current-bam", "--historical-variants")):
+        _, _, narrative, _ = run("bam_seek_report", role, "build.bam", variants, "build.txt")
+        assert ("Check before use — Most reads match neither REF nor ALT for chr9:110 C>T in build.bam (5 of 6 reads). "
+                "The genome build, position, or REF allele may be wrong") in narrative, narrative
 
     # Failed vendor/platform QC is always excluded, including when all optional
     # alignment categories are enabled. Reports and panel scans must agree.
@@ -279,6 +405,19 @@ def main():
     assert run("bam_seek_report", "--bam", "small.bam", "--variants", "one.txt", "--unknown")[0] == 2
     assert run("bam_seek_report", "--bam", "small.bam", "--variants", "one.txt", "--include-secondary=1")[0] == 2
     assert run("bam_seek_disease_panel", "--bam=small.bam", "--min-baseq=300")[0] == 2
+
+    # The current BAM is only current, and a file listed twice as historical counts once, also through
+    # a link or another spelling of its path.
+    Path("linked.bam").symlink_to("small.bam")
+    for name, variants in (("bam_seek_report", ("--variants", "one.txt")), ("bam_seek_disease_panel", ())):
+        for bams, note in ((("--current-bam", "small.bam", "--bam", "other.bam"), "is the current BAM, so it is not used as historical"),
+                           (("--current-bam", "small.bam"), "is the current BAM, so it is not used as historical"),
+                           (("--bam", "small.bam", "--bam", "other.bam"), "is listed more than once, so it is used once")):
+            expected = run(name, *bams, *variants)
+            assert expected[0] == 0 and " BAM, so " not in expected[3], expected[3]
+            again = ("small.bam", "./small.bam", "p23/../small.bam", os.path.abspath("small.bam"), "linked.bam")
+            repeated = run(name, *bams, *(part for bam in again for part in ("--bam", bam)), *variants)
+            assert repeated[:3] == expected[:3] and all(f": {bam} {note}" in repeated[3] for bam in again), repeated
 
     Path("unusable.txt").write_text("chrX 5 A G\n")
     assert run("bam_seek_report", "--bam", "small.bam", "--variants", "unusable.txt")[0] != 0

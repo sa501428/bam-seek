@@ -46,6 +46,7 @@ struct ViewerEvidence {
     int alternate_molecules{};
     int reference_molecules{};
     double molecule_vaf{};
+    QString caution;
 };
 
 struct ViewerVariant {
@@ -79,6 +80,8 @@ public:
     void set_bams(const QList<ViewerBam>& bams);
     void set_filters(const FilterSettings& filters);
     void set_variant_sets(const QList<ViewerVariantSet>& sets, bool calculated);
+    // The list and the texts follow the theme. Tracks and histogram always have a white background, as in IGV.
+    void set_dark(bool dark);
     void show_variant(const VariantQuery& query, const QString& set_id, const QString& bam_path);
 
     [[nodiscard]] static QString variant_key(const VariantQuery& query);
@@ -133,6 +136,7 @@ private:
     QList<ViewerBam> bams_;
     QList<ViewerVariantSet> sets_;
     bool calculated_ = false;
+    bool dark_ = true;
     FilterSettings filters_;
     QString current_set_id_ = "entered";
     QString active_key_;
