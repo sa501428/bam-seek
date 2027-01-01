@@ -1408,6 +1408,15 @@ class StoreOnce(argparse.Action):
         setattr(namespace, self.dest, value)
 
 
+def repeated_bams(bams):
+    """The first two arguments that name one BAM file, also through a link or another spelling of its path."""
+    for i, second in enumerate(bams):
+        for first in bams[:i]:
+            if first == second or (os.path.exists(first) and os.path.exists(second) and os.path.samefile(first, second)):
+                return first, second
+    return None
+
+
 def parse_options():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--current-bam", action=StoreOnce, metavar="BAM")
@@ -1422,6 +1431,9 @@ def parse_options():
     options = parser.parse_args()
     if not options.current_bam and not options.historical_bam:
         parser.error("provide at least one BAM")
+    repeated = repeated_bams([bam for bam in (options.current_bam, *options.historical_bam) if bam])
+    if repeated:
+        parser.error("give each BAM once, as current or historical; these are the same file: " + " and ".join(repeated))
     if not options.out_prefix:
         parser.error("--out-prefix requires a nonempty path")
     if not all(0 <= quality <= 255 for quality in (options.min_mapq, options.min_baseq)):

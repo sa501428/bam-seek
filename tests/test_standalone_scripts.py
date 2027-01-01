@@ -189,7 +189,7 @@ def main():
     calling = ("complex_quality", "call_complex", "call_cigar", "indel_events", "neighbor_contexts", "leftmost_spelling",
                "may_be_rival", "rival_alleles", "rival_haplotypes", "place_rivals",
                "local_haplotypes", "fit_indel", "fit_complex", "comparable", "call_read", "trim_adapters", "count_variant",
-               "read_variant_counts")
+               "read_variant_counts", "repeated_bams")
     for language, start in (("python", "def {}("), ("R", "{} <- function(")):
         report, panel = ((SCRIPTS / language / f"bam_seek_{name}.{'py' if language == 'python' else 'R'}").read_text(encoding="utf-8")
                          for name in ("report", "disease_panel"))
@@ -405,6 +405,14 @@ def main():
     assert run("bam_seek_report", "--bam", "small.bam", "--variants", "one.txt", "--unknown")[0] == 2
     assert run("bam_seek_report", "--bam", "small.bam", "--variants", "one.txt", "--include-secondary=1")[0] == 2
     assert run("bam_seek_disease_panel", "--bam=small.bam", "--min-baseq=300")[0] == 2
+
+    # One file is one sample, also through a link or another spelling of its path.
+    Path("linked.bam").symlink_to("small.bam")
+    for again in ("small.bam", "./small.bam", "p23/../small.bam", os.path.abspath("small.bam"), "linked.bam"):
+        for bams in (("--current-bam", "small.bam", "--bam", "other.bam", "--bam", again), ("--bam", again, "--bam", "small.bam")):
+            for name, variants in (("bam_seek_report", ("--variants", "one.txt")), ("bam_seek_disease_panel", ())):
+                status, rows, _, stderr = run(name, *bams, *variants)
+                assert status == 2 and not rows and "these are the same file: " in stderr and again in stderr, stderr
 
     Path("unusable.txt").write_text("chrX 5 A G\n")
     assert run("bam_seek_report", "--bam", "small.bam", "--variants", "unusable.txt")[0] != 0

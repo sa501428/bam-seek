@@ -8,15 +8,20 @@
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSemaphore>
 #include <QSettings>
 #include <QTableWidget>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QtConcurrent>
 
@@ -553,6 +558,120 @@ struct GuiRegressionTests {
         expect(pairs(1) && window.phasing_summary_->text().contains("2 checked pair(s) have no result yet"),
                "pairs that were not phased were not pointed out");
     }
+
+    // Results of earlier settings stay on screen, with a note, and the note goes when the change is undone.
+    static void changed_settings() {
+        MainWindow window;
+        window.start_bam_preparation({BAM_SEEK_QC_BAM}, true);
+        finish(window);
+        window.current_query_text_->setPlainText("chr1 110 A T\nchr1 112 A G");
+        window.run_queries();
+        finish(window);
+        window.run_disease_panel();
+        finish(window);
+        for (const auto& choice : window.phasing_choices_) choice.box->setChecked(true);
+        window.run_phasing();
+        finish(window);
+        const auto summary = window.summary_text_->toPlainText();
+        const auto viewer_note = [&](const int set) {
+            window.update_viewer_state();
+            return window.visualization_->sets_[set].note.contains("earlier settings");
+        };
+        // Which results carry a note: VAFs, disease panel, phasing.
+        const auto noted = [&](const bool vafs, const bool panel, const bool phasing) {
+            return window.results_outdated_label_->isHidden() != vafs && window.disease_panel_outdated_label_->isHidden() != panel
+                && window.phasing_outdated_label_->isHidden() != phasing && viewer_note(0) == vafs && viewer_note(1) == panel
+                && window.copy_summary_button_->isEnabled() != vafs && (window.summary_text_->toPlainText() == summary) != vafs;
+        };
+        expect(!summary.isEmpty() && noted(false, false, false), "results of the current settings were called outdated");
+
+        for (auto* box : {window.minimum_mapq_, window.minimum_baseq_}) {
+            const auto before = box->text();
+            box->setText("37");
+            expect(noted(true, true, true), "results of another quality cutoff had no note");
+            box->setText(before);
+            expect(noted(false, false, false), "undoing a quality cutoff did not remove the notes");
+        }
+        for (auto* box : {window.include_duplicates_, window.include_secondary_, window.include_supplementary_}) {
+            box->toggle();
+            expect(noted(true, true, true), "results of other alignment flags had no note");
+            box->toggle();
+            expect(noted(false, false, false), "undoing an alignment flag did not remove the notes");
+        }
+        window.minimum_phasing_support_->setText("3");
+        expect(noted(false, false, true), "a phasing setting did not mark the phasing results alone");
+        window.phasing_choices_[0].box->setChecked(false);
+        expect(noted(false, false, false), "the phasing note stayed without phasing results");
+        window.phasing_choices_[0].box->setChecked(true);
+        expect(noted(false, false, true), "the phasing note did not come back with the results");
+        window.minimum_phasing_support_->setText("2");
+
+        // The tag counts only while a specific tag is selected.
+        window.molecule_tag_->setText("RX");
+        expect(noted(false, false, false), "an unused molecule tag marked the results");
+        window.molecule_mode_->setCurrentIndex(window.molecule_mode_->findData(static_cast<int>(MoleculeMode::selected_tag)));
+        expect(noted(true, true, true), "results of another molecule grouping had no note");
+        window.run_queries();
+        finish(window);
+        expect(noted(false, true, true), "calculating again did not clear the note of the VAFs alone");
+        window.molecule_tag_->setText("MI");
+        expect(!window.results_outdated_label_->isHidden(), "results of another molecule tag had no note");
+
+        // A setting can change while a calculation with the earlier one is still running.
+        window.run_queries();
+        expect(window.results_outdated_label_->isHidden(), "the note stayed while the results were being replaced");
+        window.minimum_baseq_->setText("31");
+        finish(window);
+        expect(!window.results_outdated_label_->isHidden() && !window.copy_summary_button_->isEnabled(),
+               "a setting changed during the calculation went unnoticed");
+        window.minimum_baseq_->setText("20");
+        expect(window.results_outdated_label_->isHidden(), "the results were not tied to the settings they were started with");
+
+        // The cards and tables of an edited variant list carry the note too.
+        window.current_query_text_->setPlainText("chr1 110 A T");
+        expect(window.results_outdated_label_->text().startsWith("The variant lists were changed"),
+               "results of an edited variant list had no note");
+        window.minimum_baseq_->setText("31");
+        expect(window.results_outdated_label_->text().startsWith("The variant lists and the settings were changed"),
+               "the note did not name both changes");
+        window.clear_loaded_bams();
+        expect(window.results_outdated_label_->isHidden() && window.disease_panel_outdated_label_->isHidden()
+               && window.phasing_outdated_label_->isHidden(), "a note stayed after the results were cleared");
+        window.minimum_baseq_->setText("20");
+        window.molecule_mode_->setCurrentIndex(0);
+        window.save_analysis_settings();
+    }
+
+    // One file under several paths is one sample, whether typed, dropped or sent by IGV.
+    static void repeated_bam() {
+        const QString bam = BAM_SEEK_QC_BAM;
+        const QFileInfo file(bam);
+        QTemporaryDir folder;
+        const auto link = folder.filePath("linked.bam");
+        expect(folder.isValid() && QFile::link(bam, link) && QFile::link(bam + ".bai", link + ".bai"), "could not link the test BAM");
+        const QStringList spellings{bam, file.path() + "/./" + file.fileName(),
+                                    file.path() + "/../" + file.dir().dirName() + '/' + file.fileName(), link};
+        MainWindow window;
+        window.enqueue_received_bams(spellings);
+        finish(window);
+        expect(window.loaded_bam_paths_ == QStringList{bam}, "IGV could add one BAM under several paths");
+        window.loaded_bams_->item(0)->setCheckState(Qt::Checked);
+        for (const auto& spelling : spellings) {
+            QString warning;
+            QTimer::singleShot(0, [&warning] {
+                if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                    warning = box->text();
+                    box->reject();
+                }
+            });
+            window.start_bam_preparation({spelling}, true);
+            expect(warning.contains("already in the BAM panel"), "adding the same BAM again gave no explanation");
+        }
+        expect(!window.busy() && window.loaded_bam_paths_ == QStringList{bam}, "one BAM could be both current and historical");
+        window.enqueue_received_bams({BAM_SEEK_VIEWER_B_BAM});
+        finish(window);
+        expect(window.loaded_bam_paths_.size() == 2, "another BAM was taken for the same file");
+    }
 };
 
 }  // namespace bamseek
@@ -578,6 +697,8 @@ int main(int argc, char** argv) {
     bamseek::GuiRegressionTests::changed_sources();
     bamseek::GuiRegressionTests::receiver_and_no_call();
     bamseek::GuiRegressionTests::edited_variants();
+    bamseek::GuiRegressionTests::changed_settings();
+    bamseek::GuiRegressionTests::repeated_bam();
     if (bamseek::GuiRegressionTests::failures != 0) return EXIT_FAILURE;
     std::cout << "GUI regression tests passed\n";
     return EXIT_SUCCESS;

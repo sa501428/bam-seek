@@ -48,7 +48,7 @@ Rscript stand-alone-scripts/R/bam_seek_report.R \
   --out-prefix reports/one-variant-r
 ```
 
-These commands produce one counts row and a narrative that looks for the supplied current variant in the historical BAM. `--bam` is shorthand for `--historical-bam`, and `--variants` is shorthand for `--current-variants`. For a counts-only check in a single current sample, use `--current-bam` with `--current-variants`. The narrative then records that there are no comparison observations.
+These commands produce one counts row and a narrative that looks for the supplied current variant in the historical BAM. `--bam` is shorthand for `--historical-bam`, and `--variants` is shorthand for `--current-variants`. Give each BAM once: the scripts stop if two arguments name the same file, also through a link or another spelling of its path. A copy of a BAM is not recognized, so leave copies of the current sample out of the historical BAMs. For a counts-only check in a single current sample, use `--current-bam` with `--current-variants`. The narrative then records that there are no comparison observations.
 
 ### One current BAM, two historical BAMs, and multiple variants
 

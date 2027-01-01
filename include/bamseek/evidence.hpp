@@ -40,6 +40,8 @@ struct FilterSettings {
     double maximum_phasing_conflict_fraction = 0.1;
     MoleculeMode molecule_mode = MoleculeMode::raw_reads;
     std::string molecule_tag;
+
+    bool operator==(const FilterSettings&) const = default;
 };
 
 [[nodiscard]] std::string evidence_cache_key(const VariantQuery& query, const FilterSettings& filters);

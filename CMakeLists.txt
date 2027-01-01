@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(bam_seek VERSION 0.1.14 LANGUAGES CXX)
+project(bam_seek VERSION 0.1.15 LANGUAGES CXX)
 
 include(CTest)
 

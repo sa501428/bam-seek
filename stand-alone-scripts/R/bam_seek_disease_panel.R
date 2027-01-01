@@ -1553,6 +1553,13 @@ filter_usage <- paste(
   sep = "\n"
 )
 
+# The first two arguments that name one BAM file, also through a link or another spelling of its path.
+repeated_bams <- function(bams) {
+  files <- normalizePath(bams, mustWork = FALSE)
+  second <- which(duplicated(files))
+  if (length(second)) bams[c(match(files[second[1L]], files), second[1L])]
+}
+
 parse_options <- function(args) {
   options <- list(min_mapq = 20L, min_baseq = 20L, include_duplicates = FALSE,
                   include_secondary = FALSE, include_supplementary = FALSE, molecule_tag = "read-name")
@@ -1599,6 +1606,10 @@ parse_options <- function(args) {
   }
   if (is.null(options$out_prefix)) stop("--out-prefix is required")
   if (is.null(options$current_bam) && is.null(options$historical_bam)) stop("provide at least one BAM")
+  repeated <- repeated_bams(c(options$current_bam, options$historical_bam))
+  if (!is.null(repeated)) {
+    stop("give each BAM once, as current or historical; these are the same file: ", paste(repeated, collapse = " and "))
+  }
   if (!options$molecule_tag %in% c("auto", "read-name") &&
       !grepl("^[A-Za-z][A-Za-z0-9]$", options$molecule_tag)) {
     stop("a selected BAM tag must contain exactly two valid tag characters")

@@ -226,6 +226,19 @@ std::string sanitized_error(std::string message, const QString& resource) {
     return sanitized.toStdString();
 }
 
+// One spelling for every path or link to the same file, so that a BAM is not taken for two samples.
+QString resource_identity(const QString& path) {
+    if (path.startsWith("https://")) return QUrl(path).adjusted(QUrl::RemoveFragment).toString(QUrl::FullyEncoded);
+    const auto canonical = QFileInfo(path).canonicalFilePath();
+    return canonical.isEmpty() ? path : canonical;  // Empty when the file is gone.
+}
+
+bool lists_resource(const QStringList& paths, const QString& path) {
+    return paths.contains(path) || std::any_of(paths.begin(), paths.end(), [identity = resource_identity(path)](const auto& other) {
+        return resource_identity(other) == identity;
+    });
+}
+
 QString index_path_for(const QString& bam) {
     const QFileInfo info(bam);
     const QStringList candidates{
@@ -256,6 +269,15 @@ void append_resource_lines(QPlainTextEdit* edit, const QStringList& paths) {
     auto cursor = edit->textCursor();
     cursor.movePosition(QTextCursor::End);
     edit->setTextCursor(cursor);
+}
+
+// Said beside results that a changed setting or variant list no longer matches.
+QLabel* outdated_label(QWidget* parent) {
+    auto* label = new QLabel(parent);
+    label->setObjectName("CautionLabel");
+    label->setWordWrap(true);
+    label->setVisible(false);
+    return label;
 }
 
 QString percent(const double fraction) {
@@ -760,6 +782,8 @@ MainWindow::MainWindow() {
         "By variant: each variant with its read and molecule VAF in every BAM, current first; bars give 0–10% the first 40% of their width. "
         "By sample: one table per BAM. Category badges describe how each variant relates to the current and historical call sets.",
         results_card));
+    results_outdated_label_ = outdated_label(results_card);
+    results_layout->addWidget(results_outdated_label_);
     sample_results_container_ = new QWidget(results_card);
     sample_results_layout_ = new QVBoxLayout(sample_results_container_);
     sample_results_layout_->setContentsMargins(0, 4, 0, 4);
@@ -859,6 +883,8 @@ MainWindow::MainWindow() {
     auto* phasing_results_layout = new QVBoxLayout(phasing_results_card);
     phasing_results_layout->setContentsMargins(14, 12, 14, 14);
     phasing_results_layout->setSpacing(8);
+    phasing_outdated_label_ = outdated_label(phasing_results_card);
+    phasing_results_layout->addWidget(phasing_outdated_label_);
     phasing_results_section_ = new QWidget(phasing_results_card);
     auto* phasing_matrix_layout = new QVBoxLayout(phasing_results_section_);
     phasing_matrix_layout->setContentsMargins(0, 0, 0, 4);
@@ -993,6 +1019,8 @@ MainWindow::MainWindow() {
     disease_actions->addWidget(disease_panel_status_, 1);
     disease_intro_layout->addLayout(disease_actions);
     disease_page_layout->addWidget(disease_intro);
+    disease_panel_outdated_label_ = outdated_label(disease_panel_content);
+    disease_page_layout->addWidget(disease_panel_outdated_label_);
     disease_panel_container_ = new QWidget(disease_panel_content);
     disease_panel_layout_ = new QVBoxLayout(disease_panel_container_);
     disease_panel_layout_->setContentsMargins(0, 0, 0, 0);
@@ -1381,6 +1409,18 @@ MainWindow::MainWindow() {
         molecule_tag_->setText(molecule_tag_->text().trimmed());
         save_analysis_settings();
     });
+    // The results on screen stay, with a note, when a setting behind them changes.
+    const auto settings_edited = [this] {
+        refresh_outdated_notes();
+        refresh_narrative();
+    };
+    for (auto* box : {minimum_mapq_, minimum_baseq_, minimum_phasing_support_, maximum_phasing_conflict_percent_, molecule_tag_}) {
+        connect(box, &QLineEdit::textChanged, this, settings_edited);
+    }
+    for (auto* box : {include_duplicates_, include_secondary_, include_supplementary_}) {
+        connect(box, &QCheckBox::toggled, this, settings_edited);
+    }
+    connect(molecule_mode_, &QComboBox::currentIndexChanged, this, settings_edited);
     render_external_resources();
     refresh_phasing_variants();
 
@@ -1646,8 +1686,8 @@ void MainWindow::start_bam_preparation(const QStringList& pending, const bool cl
             issues.append(resource_label(bam) + ": no adjacent .bai or .csi index was found.");
             continue;
         }
-        if (loaded_bam_paths_.contains(bam) || candidates.contains(bam)) {
-            issues.append(resource_label(bam) + ": already in the BAM panel.");
+        if (lists_resource(loaded_bam_paths_, bam) || lists_resource(candidates, bam)) {
+            issues.append(sanitized_resource_uri(bam) + ": this file is already in the BAM panel.");
             continue;
         }
         candidates.append(bam);
@@ -1740,8 +1780,8 @@ void MainWindow::bams_loaded() {
 void MainWindow::enqueue_received_bams(const QStringList& paths) {
     for (auto path : paths) {
         path = path.trimmed();
-        if (path.isEmpty() || loaded_bam_paths_.contains(path) || preparing_bam_paths_.contains(path)
-            || queued_receiver_bams_.contains(path)) continue;
+        if (path.isEmpty() || lists_resource(loaded_bam_paths_, path) || lists_resource(preparing_bam_paths_, path)
+            || lists_resource(queued_receiver_bams_, path)) continue;
         queued_receiver_bams_.append(path);
     }
     if (queued_receiver_bams_.isEmpty()) return;
@@ -1901,6 +1941,7 @@ void MainWindow::clear_results() {
     render_phasing();
     summary_text_->clear();
     copy_summary_button_->setEnabled(false);
+    refresh_outdated_notes();
     schedule_viewer_update();
 }
 
@@ -2050,6 +2091,7 @@ void MainWindow::start_run(const RunKind kind) {
         }
     }
     const auto filter_values = filters();
+    run_filters_ = filter_values;
     const auto bams = loaded_bam_paths_;
     const auto engines = loaded_engines_;
     auto cache_snapshot = evidence_cache_;
@@ -2484,6 +2526,7 @@ void MainWindow::start_run(const RunKind kind) {
         }
         return combined;
     }));
+    refresh_outdated_notes();  // The results being replaced need no note any more.
 }
 
 void MainWindow::show_results() {
@@ -2513,6 +2556,7 @@ void MainWindow::show_results() {
         dev_local_phase_result_bam_paths_ = std::move(combined.dev_local_phase_result_bams);
         phase_run_variants_ = std::move(combined.phase_variants);
         phase_run_bams_ = combined.bams;
+        phase_filters_ = run_filters_;
         render_phasing();
         int cis = 0;
         int trans = 0;
@@ -2534,6 +2578,7 @@ void MainWindow::show_results() {
         disease_panel_result_bam_paths_ = std::move(combined.disease_panel_result_bams);
         disease_panel_run_bams_ = combined.bams;
         disease_panel_failures_ = combined.failures;
+        disease_panel_filters_ = run_filters_;
         render_disease_panel();
         update_viewer_state();
         int present = 0;
@@ -2558,6 +2603,7 @@ void MainWindow::show_results() {
         last_batch_ = std::move(combined.batch);
         result_bam_paths_ = std::move(combined.result_bams);
         result_variant_origins_ = std::move(combined.result_variant_origins);
+        result_filters_ = run_filters_;
         render_results();
         update_viewer_state();
         status_->setText(QString("%1 VAF result(s) ready · %2 reused · %3 calculated · %4 issue(s)")
@@ -2566,6 +2612,7 @@ void MainWindow::show_results() {
             + (combined.skipped > 0 ? QString(" · %1 historical lookup(s) skipped").arg(combined.skipped) : QString())
             + stopped_text);
     }
+    refresh_outdated_notes();
     if (!queued_receiver_bams_.isEmpty()) {
         QTimer::singleShot(0, this, [this] { load_queued_receiver_bams(); });
     }
@@ -2803,8 +2850,50 @@ void MainWindow::refresh_edited_variants() {
     render_external_resources();
     refresh_phasing_variants();
     schedule_viewer_update();
+    refresh_outdated_notes();
+    refresh_narrative();
+}
+
+void MainWindow::refresh_narrative() {
     // A running variant calculation rewrites the narrative when it finishes.
     if (!result_variants_.empty() && !(watcher_.isRunning() && run_kind_ == RunKind::variants)) update_comparison_narrative();
+}
+
+bool MainWindow::settings_changed(const RunKind kind) const {
+    if (kind == RunKind::variants ? result_variants_.empty()
+        : kind == RunKind::disease_panel ? disease_panel_run_bams_.isEmpty() : phase_run_bams_.isEmpty()) return false;
+    // Leave out what does not affect these results.
+    const auto relevant = [kind](FilterSettings values) {
+        if (values.molecule_mode != MoleculeMode::selected_tag) values.molecule_tag.clear();
+        if (kind != RunKind::phasing) {
+            values.minimum_phasing_support = 0;
+            values.maximum_phasing_conflict_fraction = 0.0;
+        }
+        return values;
+    };
+    return relevant(filters()) != relevant(kind == RunKind::variants ? result_filters_
+        : kind == RunKind::disease_panel ? disease_panel_filters_ : phase_filters_);
+}
+
+QString MainWindow::outdated_reason(const RunKind kind) const {
+    const bool settings = settings_changed(kind);
+    const bool variants = kind == RunKind::variants && !result_variants_.empty() && !entered_variants_unchanged();
+    if (!settings && !variants) return {};
+    return QString("%1 changed after this calculation.")
+        .arg(settings && variants ? "The variant lists and the settings were" : variants ? "The variant lists were" : "The settings were");
+}
+
+void MainWindow::refresh_outdated_notes() {
+    const auto show = [this](QLabel* label, const RunKind kind, const QString& remedy, const bool has_rows = true) {
+        // The results of a run in progress replace these.
+        const auto reason = !has_rows || (watcher_.isRunning() && run_kind_ == kind) ? QString() : outdated_reason(kind);
+        label->setText(reason.isEmpty() ? QString() : reason + ' ' + remedy);
+        label->setVisible(!reason.isEmpty());
+    };
+    show(results_outdated_label_, RunKind::variants, "Click Calculate VAFs to update these results.");
+    show(disease_panel_outdated_label_, RunKind::disease_panel, "Click Run disease panel to update these results.");
+    show(phasing_outdated_label_, RunKind::phasing, "Click Try phasing to update these results.",
+         phasing_empty_label_->isHidden());
 }
 
 bool MainWindow::entered_variants_unchanged() const {
@@ -3064,6 +3153,7 @@ void MainWindow::filter_phasing_results() {
     dev_local_phasing_results_->setFixedHeight(std::min(330, 42 + local_rows * 38));
     dev_local_phasing_section_->setVisible(local_rows > 0);
     phasing_empty_label_->setVisible(pairs == 0 && rows == 0 && local_rows == 0);
+    refresh_outdated_notes();
 }
 
 void MainWindow::start_live_results(const std::vector<ClassifiedVariant>& variants, const QStringList& bams) {
@@ -3531,9 +3621,9 @@ std::vector<std::size_t> MainWindow::result_display_order() const {
 }
 
 void MainWindow::update_comparison_narrative() {
-    // The text of another variant list must not be copied as that of this one.
-    if (!result_variants_.empty() && !entered_variants_unchanged()) {
-        summary_text_->setPlainText("The variant lists were edited after this calculation. Click Calculate VAFs to update the summary.");
+    // The text of other variant lists or settings must not be copied as that of these.
+    if (const auto reason = outdated_reason(RunKind::variants); !reason.isEmpty()) {
+        summary_text_->setPlainText(reason + " Click Calculate VAFs to update the summary.");
         copy_summary_button_->setEnabled(false);
         return;
     }
@@ -3706,11 +3796,16 @@ void MainWindow::update_viewer_state() {
         entered.variants.append(make_variant(item.query, item.origin == VariantOrigin::current ? "current"
             : item.origin == VariantOrigin::historical ? "historical" : "both", entered_evidence));
     }
+    const QString older_settings = "The settings were changed after the last run. These VAFs use the earlier settings, and the "
+                                   "histogram uses the new ones. Click %1 to update the VAFs.";
+    if (settings_changed(RunKind::variants)) entered.note = older_settings.arg("Calculate VAFs");
     sets.append(entered);
     const auto& groups = disease_panel_groups();
+    const auto panel_note = settings_changed(RunKind::disease_panel) ? older_settings.arg("Run disease panel") : QString();
     for (std::size_t group_index = 0; group_index < groups.size(); ++group_index) {
         ViewerVariantSet set{"panel:" + QString::number(group_index), QString::fromStdString(groups[group_index].disease),
                              QString::fromStdString(groups[group_index].note), 0, {}};
+        if (!panel_note.isEmpty()) set.note = set.note.isEmpty() ? panel_note : panel_note + '\n' + set.note;
         for (const auto& query : groups[group_index].variants) set.variants.append(make_variant(query, "panel", panel_evidence));
         sets.append(set);
     }
