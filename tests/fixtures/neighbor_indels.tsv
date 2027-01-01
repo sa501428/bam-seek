@@ -8,8 +8,10 @@ deletion_near_indel_1	701	CCGTGGGAAGATCATGTAGGCGTATAGGTGCGGCTAAGACAGTACCGATACAT	
 deletion_near_indel_2	705	GTAATCTCGGTACGTCGTCTGATCAAAACGAACGGACACTCGCTATTAAAAGG	G	0.5	46	42	0	52 bp deletion 12 bp from another indel
 substitution_beside_insertion	701	TTCCATCGG	CGC	0.5	45	40	2	substitution touching an insertion on the other copy
 low_quality_delins_1	701	ACTATAATGCCGCTT	GCTGCCTTCGGCGGG	0.5	52	59	0	delins with 30% low-quality bases
-low_quality_delins_2	701	TAAC	GAACGCGACT	0.5	10	12	0	delins with 30% low-quality bases
+low_quality_delins_2	701	TAAC	GAACGCGACT	0.5	15	12	0	delins with 30% low-quality bases
 adapter_1	701	TGCCCTTTC	TGG	0	0	94	0	variant that the sample lacks, in reads that run into adapter
 adapter_2	701	T	TACAGGCCGTTACAAAAGTGTG	0	0	119	0	variant that the sample lacks, in reads that run into adapter
 exon_edge_deletion	701	CTTATCAGAAGTTGCAGCACACGAACTTATAAAACTATCCAAGTTCCAGGCAT	C	0.5	28	35	0	52 bp deletion 6 bases from an exon edge, with unspliced reads
 duplication_with_read_error	737	T	TGCCTTTTGTTTGAGGATCGCCTACAGATCATTACCT	0.25	23	66	0	duplication written at the right end, with an error in the one read that spells it out
+delins_one_base_1	701	G	TGCGCCTTA	0.5	57	50	1	one base replaced by nine, which aligners write as a mismatch and an insertion
+delins_one_base_2	701	A	GCATACAGCTGTAAACCGTGCGTCG	0.5	51	56	2	one base replaced by 25, which aligners write as a mismatch and an insertion

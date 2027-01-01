@@ -1,8 +1,8 @@
 BAM SEEK: KNOWN ISSUES AND LIMITS
 December 2026.
 
-These affect the desktop app and the four stand-alone scripts alike. The figures
-come from simulated reads with a known VAF, not from patient BAMs.
+The VAF limitations apply to the desktop app and the stand-alone scripts unless
+otherwise noted. The figures come from simulated reads with a known VAF.
 
 
 FIXED SINCE 0.1.10
@@ -21,6 +21,16 @@ FIXED SINCE 0.1.10
 - A long indel beside an exon edge had a VAF too low in RNA with many unspliced
   reads.
 tests/fixtures/neighbor_indels.tsv holds a test case for each.
+
+
+FIXED SINCE THE 0.1.12 RELEASE
+
+- One base replaced by several (a delins such as A>CCCGAGACC) had a VAF too low in
+  0.1.11 and 0.1.12: a true 50% read 39-47% with 9 new bases and 12-36% with 25.
+  Results from those versions for such variants should be calculated again.
+- Phasing could call "trans" for a rare variant on the same copy as a common one.
+  Such pairs are now "Indeterminate": see item 5.
+tests/fixtures/neighbor_indels.tsv and alleles.sam hold the test cases.
 
 
 STILL OPEN
@@ -43,7 +53,8 @@ Cause:   VAF is ALT / (REF + ALT). The reads of the other copy show neither, so
          they count as OTHER.
 Until then: the app warns when at least a fifth of the reads show another allele
          (34 of 37 such samples). In the scripts, compare other_reads with
-         ref_reads and alt_reads.
+         ref_reads and alt_reads. There is no warning for a single-base change
+         opposite a deletion: see item 12.
 
 2. DUPLICATION ABOUT AS LONG AS THE READS
 
@@ -64,12 +75,99 @@ When:    Single-end reads, or mates missing from the BAM, with adapters left in.
 Effect:  A few clipped adapter bases can fit ALT by chance: single ALT reads.
 Until then: trim adapters first. Do not read one ALT read as proof of a variant.
 
-5. PHASING OF SUBCLONAL VARIANTS
+5. PHASING OF SUBCLONAL VARIANTS (DESKTOP)
 
 When:    A variant in a minority of cells beside an inherited one, both on the same
-         chromosome copy (tested: 5% and 25%).
-Effect:  "Indeterminate" rather than cis. No pair was given the wrong phase.
+         chromosome copy. Or a variant on both copies beside one on a single copy.
+Effect:  "Indeterminate" rather than cis. No pair was given the wrong phase: none of
+         240 with the rarer variant at 2-4% VAF and the other at 50%, at 1500-5000x
+         with and without PCR chimeras, and none of 384 with both at 50%.
 Cause:   Molecules of the cells without the variant look like support for trans.
+Until then: compare AB with Ab and aB. If most molecules with the rarer variant
+         are AB, the two are on the same copy.
+
+
+ADDITIONAL CHECKS IN 0.1.12
+
+6. SHIFTED CALR DELETION WITHOUT MD TAGS
+
+When all 100 reads carried the 52 bp deletion aligned seven bases left of the
+panel position, no read supplied the missing reference bases. Without MD tags,
+the panel reported N/A and classified all 100 Q40 reads as low quality. Adding
+MD tags or querying the equivalent left-aligned allele gave 100/100 ALT.
+Check the alignment and the caller's exact allele if the panel shows N/A.
+
+7. DUPLICATION COUNTS IN UNPAIRED READS
+
+With staggered 150 bp reads and soft-clipped ends, a 50% mixture for a 52 bp
+duplication gave 73 ALT and 95 REF reads (43.5%). The paired-end controls
+gave the expected 20% and 50%. Detection was unaffected in these tests.
+
+8. SAME BAM USED FOR BOTH SAMPLE ROLES (PYTHON AND R GENERAL REPORTS)
+
+Both scripts accept the same BAM as current and historical. The comparison
+then describes the current sample's ALT reads as prior evidence. Check that
+the historical input list excludes the current sample.
+
+9. OLD SUMMARY AFTER EDITING VARIANTS (DESKTOP)
+
+Editing or clearing the current variant list leaves the previous comparison
+visible and Copy summary enabled. Run Calculate VAFs again before copying.
+
+10. TWO DESCRIPTIONS OF ONE DUPLICATION (GENERAL REPORTS AND DESKTOP PHASING)
+
+Without matching annotations, equivalent insertions at opposite ends of a
+repeat can remain separate rows. In tests with 4, 30 and 52 bp duplications,
+direct phasing reported cis because the same 20 ALT reads supported both
+descriptions. Use one normalized description per event before phasing.
+
+11. CONSENSUS READ LABEL IN COMPARISON TEXT
+
+The narrative calls the read counts "consensus reads" even for ordinary
+paired reads. The software does not verify that the input BAM contains
+consensus sequences. Use the molecule counts for grouped evidence.
+
+
+FINAL REVIEW OF 0.1.12
+
+12. SINGLE-BASE CHANGE OPPOSITE A DELETION: NO WARNING
+
+When:    The other chromosome copy has a deletion over the position (tested: 1, 3,
+         11 and 30 bp).
+Effect:  As in item 1b, VAF is too high: a true 50% read 94-100%, a true 10% 14-23%.
+         Here the app gives no warning, and the reads with the deletion are listed
+         as "low base quality" rather than OTHER, in the scripts too.
+Cause:   A deleted base has no quality, so it fails the base quality cutoff.
+Until then: if many reads are listed as low quality, look for a deletion in IGV.
+
+13. VARIANTS THAT COULD NOT BE LOOKED UP (DESKTOP)
+
+When:    The contig is missing from every BAM, or a line cannot be read.
+Effect:  The variant has no card and no table row once the run ends. Only
+         "N issue(s)" in the status line tells, with the reason in its tooltip.
+Until then: compare the number of cards with the number of variants entered.
+
+14. OLD RESULTS AFTER CHANGING FILTERS (DESKTOP)
+
+Changing a quality cutoff or another filter leaves the previous VAFs on screen
+without a note, while the histogram in Visualization uses the new filters. Run
+Calculate VAFs again. See also item 9.
+
+15. SMALL INPUT LIMITS (DESKTOP; FROM READING THE CODE, NOT TESTED)
+
+- Where the system writes decimals with a comma, a phasing conflict of "7,5" % is
+  accepted but may be used as 0.
+- The locus box does not take contig names with "-" or "*", such as HLA contigs.
+
+16. BAM WITHOUT BASE QUALITIES
+
+Every read is counted as low quality, so VAF is N/A. Set the base quality cutoff
+to 0 for such a BAM.
+
+Checked without a new problem: VAF of substitutions, insertions, deletions and
+duplications of 1-52 bp at a true 10% and 50%, also with a quarter of the bases
+low-quality; simulated amplicons; and the disease panel positions and scripts.
+App, Python and R agreed on every sample compared.
 
 
 NOT TESTED ON SEQUENCING DATA

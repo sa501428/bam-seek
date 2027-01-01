@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -123,6 +124,12 @@ struct PhaseCounts {
     [[nodiscard]] int cis_supporting_molecules() const noexcept { return alternate_alternate; }
     [[nodiscard]] int trans_supporting_molecules() const noexcept {
         return alternate_reference + reference_alternate;
+    }
+    // The share of the molecules with the rarer ALT that carry the other ALT too. The
+    // many molecules of a commoner variant say nothing about where a rarer one is.
+    [[nodiscard]] double trans_conflict_fraction() const noexcept {
+        const int rarer = alternate_alternate + std::min(alternate_reference, reference_alternate);
+        return rarer == 0 ? 0.0 : static_cast<double>(alternate_alternate) / rarer;
     }
 };
 

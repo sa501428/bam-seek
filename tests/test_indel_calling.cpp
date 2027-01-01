@@ -355,6 +355,24 @@ void check_evidence_boundaries() {
            && contradicted.front().discovered_snps == 1
            && contradicted.front().classification == bamseek::DevLocalPhaseClassification::unresolved,
            "a rare marker outranked molecules that show trans");
+    // Five of the seven molecules with the rarer variant also carry the commoner one,
+    // whose many other molecules (60) must not make the pair trans.
+    const bamseek::VariantQuery rarer{"rarer", "rare_cis", 99, "A", "T"};
+    const bamseek::VariantQuery commoner{"commoner", "rare_cis", 119, "A", "T"};
+    for (const auto& [first, second] : {std::pair{rarer, commoner}, std::pair{commoner, rarer}}) {
+        const auto phase = engine.phase_pair(first, second, {});
+        expect(phase.counts.alternate_alternate == 5 && phase.counts.trans_supporting_molecules() == 62
+               && phase.classification == bamseek::PhaseClassification::indeterminate,
+               "a rare variant on the same copy as a common one was called " + bamseek::phase_name(phase.classification));
+    }
+    bamseek::FilterSettings lenient;
+    lenient.maximum_phasing_conflict_fraction = 0.75;
+    expect(engine.phase_pair(rarer, commoner, lenient).classification == bamseek::PhaseClassification::trans,
+           "the conflict limit was not applied to the molecules with the rarer variant");
+    const auto markers = engine.dev_local_phase({rarer, commoner}, {});
+    expect(markers.size() == 1 && markers.front().classification == bamseek::DevLocalPhaseClassification::unresolved
+           && markers.front().reason.find("The markers suggest trans") == 0,
+           "markers outranked molecules that carry both variants: " + markers.front().reason);
 }
 
 // Simulated samples of a known VAF in which a neighboring indel, the spelling of a
@@ -378,7 +396,7 @@ void check_neighbors() {
         expect(truth == 0 ? alt == 0 : std::abs(vaf - truth) < 0.06, contig + ": the expected calls are far from the true VAF");
         ++checked;
     }
-    expect(checked == 14, "neighbor_indels.tsv was not read");
+    expect(checked == 16, "neighbor_indels.tsv was not read");
 }
 
 }  // namespace

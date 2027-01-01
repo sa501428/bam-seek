@@ -848,8 +848,14 @@ neighbor_contexts <- function(reads, haplotypes, first, last, is_anchored) {
     if (grepl("N", fields[i, 3L], fixed = TRUE) || !(before[i] || after[i]) ||
         counts[[i]] * 20 < sum(read_start < start[i] & start[i] < read_end)) next
     bases <- strsplit(fields[i, 3L], "", fixed = TRUE)[[1L]]
+    applied <- with_event(haplotypes$reference, start[i], net[i], bases)
+    # Aligners write a delins as mismatches and an indel. That indel is part of ALT, from
+    # which REF with it differs only in the replaced bases.
+    if (!is_anchored && net[i] == haplotypes$change &&
+        sum(applied != haplotypes$alternate & applied != "N" & haplotypes$alternate != "N") <=
+          min(last - first, last - first + haplotypes$change)) next
     contexts[[length(contexts) + 1L]] <- list(
-      reference = with_event(haplotypes$reference, start[i], net[i], bases),
+      reference = applied,
       alternate = with_event(haplotypes$alternate, start[i] + if (after[i]) haplotypes$change else 0, net[i], bases),
       net = net[i], moved = if (before[i]) net[i] else 0)
     if (length(contexts) == 4L) break

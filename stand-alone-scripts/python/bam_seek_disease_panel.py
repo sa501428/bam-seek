@@ -699,7 +699,14 @@ def neighbor_contexts(reads, haplotypes, min_baseq, first, last, is_anchored):
             continue
         if count * 20 < sum(read.start < start + begin < read.end for read in reads):
             continue
-        contexts.append((with_event(reference, begin, net, bases),
+        applied = with_event(reference, begin, net, bases)
+        # Aligners write a delins as mismatches and an indel. That indel is part of ALT, from
+        # which REF with it differs only in the replaced bases.
+        if not is_anchored and net == change and sum(
+                left != right and "N" not in (left, right) for left, right in zip(applied, alternate)
+        ) <= min(last - first, last - first + change):
+            continue
+        contexts.append((applied,
                          with_event(alternate, begin + (change if after else 0), net, bases), net, net if before else 0))
         if len(contexts) == 4:
             break

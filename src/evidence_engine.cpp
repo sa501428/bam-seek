@@ -689,7 +689,8 @@ std::optional<IndelEvent> fitted_insertion(const igv::Alignment& alignment, cons
 
 // Adds a context for each insertion or deletion near the variant that enough
 // reads carry not to be an error. One at the place of a queried insertion or
-// deletion is another allele of it instead (see add_rivals).
+// deletion is another allele of it instead (see add_rivals). Aligners write a
+// delins as mismatches and an indel: that indel is part of ALT, not a neighbor.
 void add_neighbors(LocalHaplotypes& haplotypes, const std::vector<igv::Alignment>& alignments, const FilterSettings& filters,
                    const std::int64_t reference_start, const std::int64_t reference_end, const bool anchored) {
     std::map<IndelEvent, std::int64_t> counts;
@@ -712,6 +713,7 @@ void add_neighbors(LocalHaplotypes& haplotypes, const std::vector<igv::Alignment
     // Only a neighbor within the compared bases can disturb the comparison.
     constexpr std::int64_t distance = 60;
     constexpr std::size_t maximum_contexts = 4;
+    const auto replaced = std::min(reference_end - reference_start, reference_end - reference_start + haplotypes.change());
     for (const auto& [event, count] : neighbors) {
         (void)count;
         if (haplotypes.contexts.size() == maximum_contexts) break;
@@ -719,9 +721,14 @@ void add_neighbors(LocalHaplotypes& haplotypes, const std::vector<igv::Alignment
         const bool before = event_end <= reference_start && event_end >= reference_start - distance;
         const bool after = event.start >= reference_end + (anchored ? 1 : 0) && event.start <= reference_end + distance;
         if (!before && !after) continue;
+        auto applied = event.applied(haplotypes.reference);
+        // REF with the delins' own indel differs from ALT only in the replaced bases.
+        if (!anchored && event.net == haplotypes.change()
+            && std::inner_product(applied.begin(), applied.end(), haplotypes.alternate.begin(), std::int64_t{0}, std::plus<>(),
+                                  [](const char left, const char right) { return left != right && left != 'N' && right != 'N'; }) <= replaced) continue;
         auto moved = event;
         if (after) moved.start += haplotypes.change();
-        haplotypes.contexts.push_back({event.applied(haplotypes.reference), moved.applied(haplotypes.alternate),
+        haplotypes.contexts.push_back({std::move(applied), moved.applied(haplotypes.alternate),
                                        event.net, before ? event.net : 0});
     }
 }
@@ -2677,7 +2684,7 @@ PhaseEvidence EvidenceEngine::phase_pair(
         return finish();
     }
     const auto cis_conflict_fraction = static_cast<double>(trans_support) / static_cast<double>(alternate_bearing);
-    const auto trans_conflict_fraction = static_cast<double>(cis_support) / static_cast<double>(alternate_bearing);
+    const auto trans_conflict_fraction = evidence.counts.trans_conflict_fraction();
     const bool cis_call = cis_support >= filters.minimum_phasing_support
         && cis_conflict_fraction <= filters.maximum_phasing_conflict_fraction;
     const bool trans_call = evidence.counts.alternate_reference >= filters.minimum_phasing_support
@@ -3269,9 +3276,8 @@ std::vector<DevLocalPhaseEvidence> EvidenceEngine::dev_local_phase(
                 check_cancel();
                 const auto direct = phase_pair(resolved[first], resolved[second], filters);
                 const auto& counts = direct.counts;
-                const int alternate_bearing = counts.cis_supporting_molecules() + counts.trans_supporting_molecules();
                 const bool direct_cis = counts.alternate_alternate >= filters.minimum_phasing_support
-                    && counts.alternate_alternate > filters.maximum_phasing_conflict_fraction * alternate_bearing;
+                    && counts.trans_conflict_fraction() > filters.maximum_phasing_conflict_fraction;
                 const bool marker_cis = evidence.classification == DevLocalPhaseClassification::cis;
                 if (marker_cis ? direct.classification == PhaseClassification::trans : direct_cis) {
                     contradiction = std::string("The markers suggest ") + (marker_cis ? "cis" : "trans")
