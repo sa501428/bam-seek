@@ -77,6 +77,10 @@ private:
     [[nodiscard]] std::vector<VariantQuery> checked_phasing_variants() const;
     void start_live_phasing();
     void render_phasing();
+    void filter_phasing_results();
+    // Whether the variant boxes still hold what the last calculation was given.
+    [[nodiscard]] bool entered_variants_unchanged() const;
+    void refresh_edited_variants();
     void start_run(RunKind kind);
     void show_results();
     void render_results();

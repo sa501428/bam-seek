@@ -376,8 +376,8 @@ void check_evidence_boundaries() {
 }
 
 // Simulated samples of a known VAF in which a neighboring indel, the spelling of a
-// duplication, low-quality bases, adapter or an exon's edge once gave a wrong
-// result. The stand-alone scripts are tested on the same calls.
+// duplication, a similar allele, low-quality bases, adapter or the edge of an exon
+// or read once gave a wrong result. The stand-alone scripts are tested on the same calls.
 void check_neighbors() {
     bamseek::EvidenceEngine engine({.uri = BAM_SEEK_NEIGHBOR_BAM});
     std::ifstream calls(BAM_SEEK_NEIGHBOR_CALLS);
@@ -396,7 +396,7 @@ void check_neighbors() {
         expect(truth == 0 ? alt == 0 : std::abs(vaf - truth) < 0.06, contig + ": the expected calls are far from the true VAF");
         ++checked;
     }
-    expect(checked == 16, "neighbor_indels.tsv was not read");
+    expect(checked == 24, "neighbor_indels.tsv was not read");
 }
 
 }  // namespace

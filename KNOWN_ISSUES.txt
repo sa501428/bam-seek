@@ -5,34 +5,6 @@ The VAF limitations apply to the desktop app and the stand-alone scripts unless
 otherwise noted. The figures come from simulated reads with a known VAF.
 
 
-FIXED SINCE 0.1.10
-
-- A long indel near another indel had a VAF far off, or was missed.
-- A small indel beside the queried position made duplications of 12-21 bp appear
-  that the sample does not have, at up to 100% VAF.
-- A duplication written at the right end of its repeat (HGVS style) could be
-  reported as absent.
-- A single-base change right before an insertion had a wrong VAF: true 50% read
-  up to 93%.
-- A delins with a longer ALT, or a substitution of many bases, had a VAF too high
-  where many bases are low-quality.
-- Adapter in clipped ends gave single ALT reads. Now 1 of 1800 absent variants did,
-  not counting single-base changes, where it is ordinary sequencing error.
-- A long indel beside an exon edge had a VAF too low in RNA with many unspliced
-  reads.
-tests/fixtures/neighbor_indels.tsv holds a test case for each.
-
-
-FIXED SINCE THE 0.1.12 RELEASE
-
-- One base replaced by several (a delins such as A>CCCGAGACC) had a VAF too low in
-  0.1.11 and 0.1.12: a true 50% read 39-47% with 9 new bases and 12-36% with 25.
-  Results from those versions for such variants should be calculated again.
-- Phasing could call "trans" for a rare variant on the same copy as a common one.
-  Such pairs are now "Indeterminate": see item 5.
-tests/fixtures/neighbor_indels.tsv and alleles.sam hold the test cases.
-
-
 STILL OPEN
 
 1. INDEL TOUCHING THE VARIANT
@@ -103,16 +75,14 @@ With staggered 150 bp reads and soft-clipped ends, a 50% mixture for a 52 bp
 duplication gave 73 ALT and 95 REF reads (43.5%). The paired-end controls
 gave the expected 20% and 50%. Detection was unaffected in these tests.
 
-8. SAME BAM USED FOR BOTH SAMPLE ROLES (PYTHON AND R GENERAL REPORTS)
+8. SAME BAM USED FOR BOTH SAMPLE ROLES (GENERAL REPORTS)
 
 Both scripts accept the same BAM as current and historical. The comparison
 then describes the current sample's ALT reads as prior evidence. Check that
-the historical input list excludes the current sample.
-
-9. OLD SUMMARY AFTER EDITING VARIANTS (DESKTOP)
-
-Editing or clearing the current variant list leaves the previous comparison
-visible and Copy summary enabled. Run Calculate VAFs again before copying.
+the historical input list excludes the current sample. The desktop app also
+accepts the same local file under different path spellings, such as paths with
+and without a "./" segment. This reproduced the false prior-evidence statement
+in the desktop comparison.
 
 10. TWO DESCRIPTIONS OF ONE DUPLICATION (GENERAL REPORTS AND DESKTOP PHASING)
 
@@ -151,23 +121,301 @@ Until then: compare the number of cards with the number of variants entered.
 
 Changing a quality cutoff or another filter leaves the previous VAFs on screen
 without a note, while the histogram in Visualization uses the new filters. Run
-Calculate VAFs again. See also item 9.
+Calculate VAFs again. Editing the variant lists does clear the summary.
 
-15. SMALL INPUT LIMITS (DESKTOP; FROM READING THE CODE, NOT TESTED)
+15. SMALL INPUT LIMITS (DESKTOP)
 
-- Where the system writes decimals with a comma, a phasing conflict of "7,5" % is
-  accepted but may be used as 0.
-- The locus box does not take contig names with "-" or "*", such as HLA contigs.
+- With the German locale, the phasing conflict field accepts "7,5" for 7.5%
+  and uses 0%. The validator and the conversion use different locales.
+- The locus box rejects contig names with "-" or "*", such as HLA contigs
+  (from code review).
 
 16. BAM WITHOUT BASE QUALITIES
 
-Every read is counted as low quality, so VAF is N/A. Set the base quality cutoff
-to 0 for such a BAM.
+Every read is counted as low quality, so VAF is N/A. For single-base changes, set the
+base quality cutoff to 0. Insertions, deletions and delins stay N/A even then.
 
 Checked without a new problem: VAF of substitutions, insertions, deletions and
 duplications of 1-52 bp at a true 10% and 50%, also with a quarter of the bases
 low-quality; simulated amplicons; and the disease panel positions and scripts.
 App, Python and R agreed on every sample compared.
+
+
+FINAL REVIEW OF 0.1.13
+
+Reproduction files for item 18, and for item 17 before its fix (verified on 310373c)
+
+- ZIP bundle
+  /private/tmp/bam-seek-vaf-handoff.3rfAZa/bam-seek-vaf-repro.zip
+- Developer handoff
+  /private/tmp/bam-seek-vaf-handoff.3rfAZa/bam-seek-vaf-repro/DEVELOPER_HANDOFF.md
+- Runner
+  /private/tmp/bam-seek-vaf-handoff.3rfAZa/bam-seek-vaf-repro/reproduce.py
+- Indexed BAMs, SAMs, query files and reference
+  /private/tmp/bam-seek-vaf-handoff.3rfAZa/bam-seek-vaf-repro/fixtures/
+
+These are local temporary paths. Share or keep a copy of the ZIP to preserve
+the fixtures. After extracting it, run the following from bam-seek-vaf-repro
+with Python 3.10+, Rscript and samtools on PATH.
+
+    python3 reproduce.py /path/to/bam-seek
+
+The runner prints Python and R counts. In the desktop app, load the same BAMs,
+paste the matching query file into Current variants, and click Calculate VAFs
+with the default filters. Both fixtures use MAPQ 60 and baseQ 40. For visual
+inspection, select fixtures/reference.fa in Visualization.
+
+18. ADAPTER TRIMMING CAN PAIR UNRELATED READS ACROSS READ GROUPS
+
+Lower priority. Adapter trimming pairs reads by name and strand alone.
+In a merged BAM with names reused across read groups, this can treat
+unrelated reads as mates, remove real ALT bases, or leave adapter in place.
+The risk is greatest when inputs were renamed with non-unique identifiers,
+such as simple numbers, especially with short fragments or amplicons.
+Standard Illumina read names typically distinguish runs, lanes and clusters.
+
+In a separate developer stress test, eight simulated BAMs reused each name
+for two or four unrelated read pairs in different read groups.
+
+  Sample type                               VAFs changed   Largest change
+  Ordinary 100/150 bp reads, long insertions     0 of 616    None
+  Long duplications, 75 bp reads                 5 of 120     1 percentage point
+  Fragments shorter than reads, with adapter   151 of 260     7 percentage points
+  Amplicons                                    15 of 520    12 percentage points
+
+No variant dropped to 0% in that stress test. The targeted fixture below
+is a separate edge case. It pairs unrelated reads with nearly matching
+sequence and opposing soft clips. Reusing the names removed all 20 ALT
+calls and changed a true 50% VAF to 0% without a caution in the desktop,
+Python and R. Inspect clipped ALT evidence if merged BAMs reuse read names.
+
+Run fixtures/trim-control.bam and fixtures/trim-collision.bam against
+fixtures/trim-query.txt (chr1:501 CGT>GCA). Both BAMs have 20 REF reads, 20
+true ALT reads in read group a with CIGAR 50M50S, and 20 unrelated reads
+in group b with CIGAR 50S50M. The unrelated reads stop before the variant.
+Their names change from decoy0–decoy19 to alt0–alt19, matching the ALT
+read names in group a. All other record fields are identical. The ALT and
+unrelated records have SAM flags 73 and 153, respectively, and neither has
+a mapped mate. The control gives 20 REF, 20 ALT and 20 uncallable. The
+collision gives 20 REF, 0 ALT and 40 uncallable.
+
+- Desktop trimming in src/evidence_engine.cpp:982. The phasing mate-link
+  helper in src/evidence_engine.cpp:2174 checks template identity and mate
+  coordinates.
+- Python trimming in stand-alone-scripts/python/bam_seek_report.py:1302
+  and stand-alone-scripts/python/bam_seek_disease_panel.py:1144.
+- R trimming in stand-alone-scripts/R/bam_seek_report.R:1431
+  and stand-alone-scripts/R/bam_seek_disease_panel.R:1246.
+
+Verify mate identity before trimming, including read group and mate flags.
+Both BAMs should give 20 REF, 20 ALT, 20 uncallable and 50% VAF. Preserve
+trimming for verified mates with adapter read-through.
+
+19. DELINS AT THE END OF A CONTIG
+
+A one-base-to-three-base replacement at the first or last base of a contig
+gave N/A with all 40 Q40 reads classified as uncallable. The 20 REF and 20 ALT
+reads covered the available flank. An interior control gave 20 REF, 20 ALT
+and 50%. The desktop, Python and R agreed.
+
+20. UNKNOWN MAPPING QUALITY PASSES THE MINIMUM
+
+SAM MAPQ 255 means mapping quality is unavailable. The filter compares it
+numerically, so it passes every allowed minimum. Ten MAPQ 60 REF reads and
+ten MAPQ 255 ALT reads gave 50% in the desktop, Python and R. This also
+affects phasing, which uses the same mapping-quality filter.
+
+21. MOLECULE IDS REUSED ACROSS READ GROUPS
+
+MI grouping assumes IDs are unique across the BAM. In a merged BAM with
+20 REF reads in one group and 20 ALT reads in another, sharing the same
+20 MI values, the desktop, Python and R reported 50% read VAF and N/A
+molecule VAF. All 20 groups became ambiguous. This applies to selected MI
+and to auto-detection when it selects MI. Use globally unique MI values
+or check the read-name grouping when investigating merged BAMs.
+
+22. TRANS IN A MIXTURE OF SUBCLONES (DESKTOP)
+
+Direct phasing describes the observed molecules. It cannot establish whether
+they came from the same cells or assign parental homologs without a linked
+marker. In a simulated mixture where two separate subclones carried A or B
+on the same parental homolog, the direct result was trans (AB=0, Ab=25,
+aB=25, ab=50). A linked heterozygous marker identified the same homolog for
+both variants. See also item 5.
+
+23. REFERENCE BUILD IN VISUALIZATION (DESKTOP, FROM CODE REVIEW)
+
+Visualization defaults to hg19. Choosing a local reference changes the
+displayed bases, while gene annotations and genome-specific external lookup
+links still use GRCh37/hg19. The reference choice in Visualization applies
+to the displayed sequence. Calculate VAFs and Try phasing do not use it to
+validate submitted REF alleles. Check the BAM and query builds independently,
+especially when viewing GRCh38 BAMs.
+
+24. LARGE PHASING SELECTIONS (DESKTOP, FROM CODE REVIEW)
+
+Direct computation stops at 10,000 variant pairs per run. The result matrix
+still constructs a row for every selected pair and searches the returned
+results for each cell. It can show uncalculated pairs and become slow or
+consume substantial memory for large selections, even after stopping a run.
+
+The items below come from a second review with a separately written read
+simulator (about 8,000 simulated variants), a comparison of the app, Python and R on
+28,637 random variant and BAM pairs, and a randomized test of the desktop app. All
+counts of the three agreed, so items 26 to 30 apply to all of them.
+
+26. A NEARLY IDENTICAL VARIANT IN THE SAMPLE CAN BE COUNTED AS ALT
+
+When:    The sample has a change of 15-70 bp, or a delins, that differs from the
+         queried one by 1-3 bases.
+Effect:  The queried variant can get the VAF of the real one. With the real one at
+         50%, 112 of 2849 such absent variants read 20% or more, 109 of them without a
+         warning. Another 294 read 2-20%, mostly delins, and substitutions queried
+         where the sample has a delins of another length.
+         No insertion or deletion of up to 12 bp read 20% or more. Of 127 substitutions
+         queried where the sample has another one of the same length, 1 had an ALT read.
+         Related variants at CALR del52, JAK2 exon 12 and EGFR exon 19 were told
+         apart, except that CALR del52 read 3% in a sample with a 55 bp deletion.
+Cause:   Reads of a long change are mostly clipped. If none spells it out in its
+         alignment, the queried version is the best match. A read that ends within a
+         delins can still count as ALT, from the bases that it shows.
+Until then: the VAF is that of a change at this place. Confirm its exact length and
+         bases in IGV before reporting the HGVS name.
+
+27. BRAF V600E IS ALSO POSITIVE FOR V600K
+
+When:    A single-base change is queried and the sample has a larger change that
+         contains it. Applies to the app, the reports and the disease panel.
+Effect:  Samples with V600K, V600D or the TG>AA form of V600E at 30% were counted as
+         V600E A>T at about 27%. V600R was told apart. The base is there, but the
+         protein change is another one.
+Until then: look at the neighboring bases in IGV, or query V600K as well.
+
+28. CHANGE OF SEVERAL BASES INSIDE A REPEAT: VAF TOO LOW
+
+When:    A substitution of several bases or a delins inside a tandem repeat, mostly
+         of 20-40 bp. Plain insertions, deletions and single bases are not affected.
+Effect:  No warning. Of 240 such variants at a true 50%, 23 read below 40% with 75 bp
+         reads (lowest 16%), 11 with 100 bp (lowest 20%) and 3 with 150 bp (lowest
+         32%). At a true 100%, the lowest read 46%. The variant was always found.
+Cause:   Where a read ends inside the repeat, the aligner writes ALT as an insertion.
+         It is then taken for a neighboring insertion, and the read for REF.
+Until then: treat such a VAF as a minimum.
+
+29. LONG NEW INSERTION IN SHORT READS: VAF TOO LOW
+
+When:    Inserted bases that are not a duplication, longer than about a third of the
+         read.
+Effect:  No warning. A true 50% read 39% with 25-32 bp inserted in 75 bp reads and 34%
+         with 38-45 bp; 39% with 62-70 bp in 100 bp reads; 44% with 112-120 bp in 150
+         bp reads (medians of 24). Duplications of up to 70 bp were not affected.
+Cause:   Reads that lie mostly in the insertion cannot be aligned, so they are not at
+         this place in the BAM. The REF reads that they stand against are counted.
+
+30. DUPLICATION CALLED WHERE TWO BASE CHANGES LIE CLOSE TOGETHER
+
+When:    The sample has two single-base changes on the same copy, inside the bases that
+         the queried duplication would repeat, and no duplication.
+Effect:  False ALT reads without a warning. With the changes on 60% of reads, the median
+         was 3% for 20 bp, 9% for 40 bp and 16% for 60 bp with 100 bp reads, and about
+         half of that with 150 bp reads. With the changes on 50%, about half of the
+         samples were affected, up to 21% (28% in another run). One change alone had no
+         effect.
+Cause:   The commonest bases serve as the reference. Reads of the other copy then fit
+         the duplication better.
+Until then: confirm a duplication by reads that cross from one copy to the next.
+
+32. EXPERIMENTAL LOCAL PHASING CAN CALL CIS FOR A TRANS PAIR (DESKTOP)
+
+When:    "Also try experimental local phasing" is on, and a position between the
+         variants has the same sequencing error in 3-6% of reads.
+Effect:  4 of 100 trans pairs were called cis. Direct phasing called none of them cis.
+         It gave no wrong phase in 160 other pairs, apart from separate subclones
+         (item 22).
+Cause:   Such an error looks like a rare marker on both copies.
+Until then: do not report a local cis result without direct phasing.
+
+
+DESKTOP APP, SAME REVIEW
+
+In the randomized test, about 58,000 values shown in tables, cards and phasing were
+compared with the calculation. All matched, and there was no crash.
+
+33. BAM REPLACED WHILE THE APP IS OPEN
+
+When:    A BAM is written again under the same path, then Calculate VAFs is clicked.
+Effect:  The VAFs of the old file are shown. Changing a filter does not help, since the
+         old file stays open.
+Until then: remove the BAM and add it again, or restart the app.
+
+34. HISTOGRAM TEXT IN VISUALIZATION
+
+- Without a reference base (offline, or still loading) the line under the histogram
+  shows "REF=?" and "non-ref 100%", whatever the reads show. A, C, G and T are right.
+- After another variant, filter or BAM is chosen, the line keeps the old counts until
+  a bar is clicked again. It does not name the BAM.
+- Clicking a BAM under a variant that is not selected selects only the variant. The
+  histogram stays on the previous BAM. Click again.
+- With an empty quality box, the histogram uses a cutoff of 0.
+
+35. SIMILAR BAM NAMES LOOK THE SAME
+
+Names are shortened in the middle, so "S1234567-tumor-2023-panel.dedup.bam" and the
+same name with 2024 look identical on cards and in phasing tables. The values are
+right. Hover for the full path, or use By sample.
+
+36. ROUNDING
+
+1 ALT read in 3,000 is shown as 0.0% in the Visualization list, and 1 in 25,000 as
+0.00% on the cards. 2,999 of 3,000 is shown as 100.0%. Read the counts beside it.
+
+37. MANY VARIANTS, AND CLOSING THE APP
+
+- The window does not respond while tables are built: about 6 s for 200 variants in 5
+  BAMs, 25 s for 400. Phasing every pair of 100 variants took 15 s, of 140 variants
+  62 s (see item 24).
+- Closing the window during a run leaves the process working until every lookup is
+  done. Click Stop first.
+
+38. SMALLER POINTS
+
+- Variants marked NOCALL stay hidden in Phasing and Visualization after BAMs are
+  added, while the cards with the NOCALL button are gone. Calculate VAFs again.
+- Results of an earlier phasing setting stay on screen, as in item 14.
+- Where "," separates thousands, the count boxes accept "1,000" but use 0 or the
+  lowest value.
+- "Copy variants" leaves out REF>ALT for variants without a gene, and never names the
+  BAM.
+- The viewer asks to "Click Calculate VAFs" for a BAM that was skipped on purpose.
+- The links for JAK2 exon 12 and CALR search for "JAK2 (ex12)" and "CALR (ex9)".
+- Sending a VCF or BED through the IGV receiver opens a "No BAMs added" message.
+
+39. SMALLER POINTS IN THE SCRIPTS
+
+- A BAM that was cut off and then indexed gives no error. Variants beyond the cut read
+  N/A with "No usable reads". Run samtools quickcheck on a BAM first.
+- The same BAM listed twice as historical counts as two samples. See also item 8.
+
+
+FIXED AFTER 0.1.13
+
+Versions up to 0.1.13 have these errors. Items keep their numbers, so 9, 17, 25 and 31
+are missing above. Calculate results again for variants that 17, 25 or 31 describes.
+
+- 9. Desktop: after the variant lists were edited, the old summary could still be
+  copied. It now gives way to a note until the lists match the calculation or Calculate
+  VAFs is run again. Phasing shows only the pairs that are still entered and checked.
+- 17. Reads that end within a substitution of several bases could count as ALT of
+  another substitution with the same first or last bases, and give a false cis. For
+  CGT>GCA in a sample with CG>GC, 90 of 100 reads did. Such reads now count for
+  neither allele. VAF is unchanged on average but rests on about 5% fewer reads (40%
+  fewer for a 19 bp substitution in 75 bp reads).
+- 25. An insertion or deletion that the sample lacks could get the VAF of a similar one
+  that it has, if another insertion or deletion lay within about 20 bp on the same
+  copy. The 48 simulated samples that read 36-53% (true 0%) now read at most 0.7%.
+- 31. The same near an exon edge in RNA with spliced and unspliced reads: with NPM1
+  type A at 50%, types B and D read up to 33%, and now 0-0.2%.
+tests/fixtures/neighbor_indels.tsv holds a test case for 17, 25 and 31.
 
 
 NOT TESTED ON SEQUENCING DATA

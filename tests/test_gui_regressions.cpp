@@ -494,6 +494,65 @@ struct GuiRegressionTests {
                    && window.external_variant_identifier_->text().contains("110"),
                "External resources did not return to the entered variant");
     }
+
+    // Editing the variants must not leave a summary or a phase that is no longer about them.
+    static void edited_variants() {
+        MainWindow window;
+        window.enqueue_received_bams({BAM_SEEK_QC_BAM, BAM_SEEK_VIEWER_B_BAM});
+        finish(window);
+        const QString first = "chr1 110 A T", second = "chr1 112 A G", third = "chr1 114 A C";
+        window.current_query_text_->setPlainText(first);
+        window.run_queries();
+        finish(window);
+        const auto summary = window.summary_text_->toPlainText();
+        const auto current = [&] {
+            return window.summary_text_->toPlainText() == summary && window.copy_summary_button_->isEnabled();
+        };
+        const auto outdated = [&] {
+            return window.summary_text_->toPlainText().contains("Click Calculate VAFs") && !window.copy_summary_button_->isEnabled();
+        };
+        expect(summary.contains("1/1 consensus reads") && current(), "no summary was written to begin with");
+        window.current_query_text_->setPlainText(first + '\n' + second);
+        expect(outdated(), "adding a variant left the old summary to copy");
+        window.current_query_text_->setPlainText("  " + first + "\n\n");
+        expect(current(), "an edit that changes no variant removed the summary");
+        window.current_query_text_->clear();
+        expect(outdated(), "clearing the variants left the old summary to copy");
+        window.historical_query_text_->setPlainText(first);
+        expect(outdated(), "moving a variant to the other list left the old summary to copy");
+        window.historical_query_text_->clear();
+        window.current_query_text_->setPlainText(first);
+        expect(current(), "undoing an edit did not restore the summary");
+
+        window.current_query_text_->setPlainText(first + '\n' + second + '\n' + third);
+        for (const auto& choice : window.phasing_choices_) choice.box->setChecked(true);
+        window.run_phasing();
+        finish(window);
+        const auto shown = [](const QTableWidget* table) {
+            int rows = 0;
+            for (int row = 0; row < table->rowCount(); ++row) rows += table->isRowHidden(row) ? 0 : 1;
+            return rows;
+        };
+        const auto pairs = [&](const int expected) {
+            return shown(window.phasing_matrix_) == expected && shown(window.phasing_results_) == expected * 2
+                && window.phasing_results_section_->isHidden() == (expected == 0)
+                && window.phasing_empty_label_->isHidden() == (expected > 0)
+                && (expected == 0 || window.phasing_summary_->text().startsWith(QString::number(expected) + " pair(s) in 2 BAM(s)"));
+        };
+        expect(window.phasing_choices_.size() == 3 && pairs(3), "the phasing run did not show its three pairs");
+        window.phasing_choices_[2].box->setChecked(false);
+        expect(pairs(1), "unchecking a variant left its pairs in the phasing results");
+        window.phasing_choices_[2].box->setChecked(true);
+        expect(pairs(3), "checking the variant again did not restore its pairs");
+        window.current_query_text_->setPlainText(second + '\n' + third);
+        expect(pairs(1), "removing a variant left its pairs in the phasing results");
+        window.current_query_text_->setPlainText(second);
+        expect(pairs(0), "a single variant still had phasing results");
+        window.current_query_text_->setPlainText(first + '\n' + second + "\nchr1 116 A C");
+        for (const auto& choice : window.phasing_choices_) choice.box->setChecked(true);
+        expect(pairs(1) && window.phasing_summary_->text().contains("2 checked pair(s) have no result yet"),
+               "pairs that were not phased were not pointed out");
+    }
 };
 
 }  // namespace bamseek
@@ -518,6 +577,7 @@ int main(int argc, char** argv) {
     bamseek::GuiRegressionTests::disease_panel_build();
     bamseek::GuiRegressionTests::changed_sources();
     bamseek::GuiRegressionTests::receiver_and_no_call();
+    bamseek::GuiRegressionTests::edited_variants();
     if (bamseek::GuiRegressionTests::failures != 0) return EXIT_FAILURE;
     std::cout << "GUI regression tests passed\n";
     return EXIT_SUCCESS;

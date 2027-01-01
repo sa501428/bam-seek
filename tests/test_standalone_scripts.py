@@ -187,6 +187,7 @@ def main():
     assert [[row[key] for key in keys] for row in rows] == [[row[key] for key in keys] for row in expected], rows
     # The panel scripts carry the same calling code.
     calling = ("complex_quality", "call_complex", "call_cigar", "indel_events", "neighbor_contexts", "leftmost_spelling",
+               "may_be_rival", "rival_alleles", "rival_haplotypes", "place_rivals",
                "local_haplotypes", "fit_indel", "fit_complex", "comparable", "call_read", "trim_adapters", "count_variant",
                "read_variant_counts")
     for language, start in (("python", "def {}("), ("R", "{} <- function(")):

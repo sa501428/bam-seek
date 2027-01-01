@@ -450,16 +450,28 @@ struct LocalHaplotypes {
     // so a read of one fits the other far better than REF.
     // `commoner` tells whether more reads spell it out than ALT.
     // `as_common` tells whether at least as many do. Reads that fit both do not count.
-    struct Rival { std::string bases; std::int64_t net{}; bool commoner = false; bool as_common = false; };
+    // Its own bases are the `length` ones from `start`. `contexts` are the same with
+    // each of the sample's contexts below (see place_rivals).
+    struct Placed { std::string bases; std::int64_t net{}; };
+    struct Rival {
+        std::string bases;
+        std::int64_t net{};
+        bool commoner = false;
+        bool as_common = false;
+        std::int64_t start{};
+        std::int64_t length{};
+        std::vector<Placed> contexts{};
+    };
     std::vector<Rival> rivals;
-    // For a delins with a longer ALT: other alleles of its length that at least as
-    // many reads spell out.
+    // For a delins or a substitution of several bases: other alleles that change the
+    // length as much and that at least as many reads spell out.
     std::vector<std::string> rival_alleles;
     // Other sequences that the sample shows around the variant, each with REF and
     // with ALT: with a nearby insertion or deletion, or with an intron spliced out
     // or retained. A read of either allele may come from any of them.
-    // `net` is the change in length, and `moved` how far it moves the variant.
-    struct Context { std::string reference, alternate; std::int64_t net{}; std::int64_t moved{}; };
+    // `net` is the change in length, and `moved` how far it moves the variant. An
+    // insertion or deletion replaces the reference bases from `start` to `end`.
+    struct Context { std::string reference, alternate; std::int64_t net{}; std::int64_t moved{}; std::int64_t start{}; std::int64_t end{}; };
     std::vector<Context> contexts;
 
     std::int64_t change() const { return inserted - deleted; }
@@ -729,7 +741,7 @@ void add_neighbors(LocalHaplotypes& haplotypes, const std::vector<igv::Alignment
         auto moved = event;
         if (after) moved.start += haplotypes.change();
         haplotypes.contexts.push_back({std::move(applied), moved.applied(haplotypes.alternate),
-                                       event.net, before ? event.net : 0});
+                                       event.net, before ? event.net : 0, event.start, event_end});
     }
 }
 
@@ -791,7 +803,8 @@ void add_rivals(LocalHaplotypes& haplotypes, const std::vector<igv::Alignment>& 
                     if (base == 'N') base = haplotypes.alternate[static_cast<std::size_t>(index)];
                 }
             }
-            haplotypes.rivals.push_back({std::move(haplotype), other.event.net, other.count > alternate_count, as_common});
+            haplotypes.rivals.push_back({std::move(haplotype), other.event.net, other.count > alternate_count, as_common,
+                                         other.event.start, std::ssize(other.event.bases.raw)});
         }
     }
     if (haplotypes.inserted == 0) return;
@@ -800,19 +813,19 @@ void add_rivals(LocalHaplotypes& haplotypes, const std::vector<igv::Alignment>& 
     const auto own = haplotypes.alternate.substr(start, length);
     if (const auto shown = spelled_alternate(own, spelled); shown != own) {
         auto haplotype = haplotypes.alternate;
-        haplotypes.rivals.push_back({haplotype.replace(start, length, shown), net, true, true});
+        haplotypes.rivals.push_back({haplotype.replace(start, length, shown), net, true, true,
+                                     static_cast<std::int64_t>(start), haplotypes.inserted});
     }
 }
 
 AlleleCall call_complex_allele(
     const igv::Alignment& alignment, const VariantQuery& query, const LocalHaplotypes& haplotypes, ReadBases* observed = nullptr);
 
-// Fills rival_alleles. Only the first bases of a longer ALT are judged on their
+// Fills rival_alleles, and the rivals made of them. Not every base of ALT needs a good
 // quality, so a read of a similar allele could otherwise pass for ALT where they
 // differ. As in add_rivals, only reads that tell the two apart are compared.
 void add_rival_alleles(LocalHaplotypes& haplotypes, const VariantQuery& query,
                        const std::vector<igv::Alignment>& alignments, const FilterSettings& filters) {
-    if (query.alternate.size() <= query.reference.size()) return;
     std::map<std::tuple<std::ptrdiff_t, std::string, std::string>, std::int64_t> alleles;  // By number of unknown bases.
     for (const auto& alignment : alignments) {
         if (!include_alignment(alignment, filters)) continue;
@@ -828,7 +841,7 @@ void add_rival_alleles(LocalHaplotypes& haplotypes, const VariantQuery& query,
             alternates.push_back({0, {raw, bases}, count});
             continue;
         }
-        if (!half_known(bases)) continue;
+        if (!half_known(bases) || agree(bases, query.reference)) continue;
         const auto known = std::find_if(others.begin(), others.end(), [&bases](const auto& other) { return agree(other.first, bases); });
         if (known == others.end()) others.emplace_back(bases, count);
         else known->second += count;
@@ -842,6 +855,32 @@ void add_rival_alleles(LocalHaplotypes& haplotypes, const VariantQuery& query,
         if (count >= alternate_count) haplotypes.rival_alleles.push_back(bases);
     }
     if (auto shown = spelled_alternate(query.alternate, alternates); shown != query.alternate) haplotypes.rival_alleles.push_back(std::move(shown));
+    const auto first = query.position - haplotypes.window_start;
+    for (const auto& allele : haplotypes.rival_alleles) {
+        auto bases = haplotypes.reference;
+        bases.replace(static_cast<std::size_t>(first), query.reference.size(), allele);
+        haplotypes.rivals.push_back({std::move(bases), haplotypes.change(), true, true, first, std::ssize(allele)});
+    }
+}
+
+// Applies each rival to the sample's contexts too. REF and ALT are compared with and
+// without a nearby insertion or deletion, so a read that carries a rival and that
+// nearby one would otherwise fit ALT best, which differs from it by less. A rival
+// and a nearby change that make up ALT together are ALT, as an aligner may split it.
+void place_rivals(LocalHaplotypes& haplotypes) {
+    for (auto& rival : haplotypes.rivals) {
+        const auto end = rival.start + rival.length - rival.net;  // In the reference.
+        for (const auto& context : haplotypes.contexts) {
+            if (context.net != 0 && context.start <= end && context.end >= rival.start) continue;
+            const auto moved = context.net != 0 && context.end <= rival.start ? context.net : 0;
+            auto bases = context.reference;
+            bases.replace(static_cast<std::size_t>(rival.start + moved), static_cast<std::size_t>(rival.length - rival.net),
+                          rival.bases, static_cast<std::size_t>(rival.start), static_cast<std::size_t>(rival.length));
+            if (agree(bases, haplotypes.alternate) || std::any_of(haplotypes.contexts.begin(), haplotypes.contexts.end(),
+                    [&bases](const auto& other) { return agree(bases, other.alternate); })) continue;
+            rival.contexts.push_back({std::move(bases), context.net});
+        }
+    }
 }
 
 // How many reads show A, C, G and T at each reference position from `start` on.
@@ -1531,7 +1570,8 @@ HaplotypeVerdict fit_indel_haplotypes(
         // length that is as common, as in may_be_rival.
         auto rival_mismatches = std::numeric_limits<std::int64_t>::max();
         for (const auto& rival : haplotypes.rivals) {
-            const auto mismatches = best_fit(rival.bases, rival.net).mismatches;
+            auto mismatches = best_fit(rival.bases, rival.net).mismatches;
+            for (const auto& context : rival.contexts) mismatches = std::min(mismatches, best_fit(context.bases, rival.net, context.net).mismatches);
             const bool possible = rival.commoner || (rival.as_common && haplotypes.inserted > 0 && rival.net == haplotypes.inserted);
             if (possible || mismatches != alternate_fit.mismatches) rival_mismatches = std::min(rival_mismatches, mismatches);
         }
@@ -1750,7 +1790,9 @@ igv::Alignment without_introns(const igv::Alignment& alignment, const VariantQue
 class AlleleCaller {
 public:
     AlleleCaller(VariantQuery query, const std::vector<igv::Alignment>& alignments, const FilterSettings& filters)
-        : query_(std::move(query)), haplotypes_(transcript_haplotypes(query_, alignments, filters)) {}
+        : query_(std::move(query)), haplotypes_(transcript_haplotypes(query_, alignments, filters)) {
+        if (haplotypes_) place_rivals(*haplotypes_);
+    }
     const std::optional<LocalHaplotypes>& haplotypes() const { return haplotypes_; }
     // The read without the introns beside the variant, or nothing if it has none or they do not matter.
     std::optional<igv::Alignment> spliced(const igv::Alignment& alignment) const {
@@ -1788,7 +1830,7 @@ private:
             const auto allele = haplotypes->alternate.substr(first, query.alternate.size());
             auto alternate = reference;
             alternate.replace(first, query.reference.size(), allele);
-            haplotypes->contexts.push_back({std::move(reference), std::move(alternate), 0, 0});
+            haplotypes->contexts.push_back({std::move(reference), std::move(alternate)});
         }
         return haplotypes;
     }
@@ -1905,18 +1947,17 @@ private:
     // The call of a read that is clipped at, or ends within, a delins or a
     // substitution of several bases. As in call_complex_allele, the variant's
     // own bases must match, and it is judged on the quality of the same bases.
-    // With `exact`, at most one base near the variant may differ.
+    // With `exact`, at most one base near the variant may differ. A read that ends
+    // within a substitution is not called: another one can share the bases it shows.
     AlleleCall fit_complex_allele(const igv::Alignment& alignment, const bool exact = false) const {
-        auto haplotypes = *haplotypes_;
+        const auto& haplotypes = *haplotypes_;
         const auto first = query_.position - haplotypes.window_start;
-        for (const auto& allele : haplotypes.rival_alleles) {
-            auto rival = haplotypes.reference;
-            rival.replace(static_cast<std::size_t>(first), query_.reference.size(), allele);
-            haplotypes.rivals.push_back({std::move(rival), haplotypes.change(), false, true});
-        }
         const auto verdict = fit_indel_haplotypes(alignment, haplotypes);
         if (exact && verdict.mismatches > 1) return {Allele::no_call, 0};
         const auto offset = verdict.offset;
+        if (haplotypes.change() == 0 && (offset > first || offset + std::ssize(alignment.sequence) < first + std::ssize(query_.reference))) {
+            return {Allele::no_call, 0};
+        }
         const auto quality = [&](const std::string& allele) {
             return complex_allele_quality(alignment, query_, first - 1 - offset, allele.size()).value_or(verdict.minimum_base_quality);
         };
