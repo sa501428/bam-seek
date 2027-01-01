@@ -1,6 +1,6 @@
 BAM SEEK: KNOWN ISSUES
 
-Issues 1-20 apply to the desktop app and the stand-alone scripts unless noted. The
+Issues 1-19 apply to the desktop app and the stand-alone scripts unless noted. The
 figures come from simulated reads with a known VAF.
 
 
@@ -172,19 +172,13 @@ such reads pass every cutoff, in phasing too.
 Every read is counted as low quality, so VAF is N/A. For single-base changes, set the
 base quality cutoff to 0. Insertions, deletions and delins stay N/A even then.
 
-18. A COPY OF A BAM COUNTS AS ANOTHER SAMPLE
-
-The same file cannot be added twice, also under another path. A copy of it, or the same
-BAM once as a file and once by URL, is not recognized. If a copy of the current sample is
-among the historical BAMs, its ALT reads are described as prior evidence.
-
-19. "CONSENSUS READS" IN THE COMPARISON TEXT
+18. "CONSENSUS READS" IN THE COMPARISON TEXT
 
 The text calls the read counts "consensus reads" for ordinary reads too. BAM Seek does not
 check whether a BAM holds consensus sequences. Use the molecule counts for grouped
 evidence.
 
-20. NOT TESTED ON EVERY KIND OF SEQUENCING DATA
+19. NOT TESTED ON EVERY KIND OF SEQUENCING DATA
 
 Testing on sequencing data has been limited to bait-based (hybrid-capture) DNA. RNA,
 amplicon panels, whole-genome sequencing and other methods were only simulated or not
@@ -193,7 +187,7 @@ tested.
 
 PHASING
 
-21. SUBCLONAL VARIANTS STAY INDETERMINATE
+20. SUBCLONAL VARIANTS STAY INDETERMINATE
 
 When:    A variant in a minority of cells beside an inherited one, both on the same
          chromosome copy. Or a variant on both copies beside one on a single copy.
@@ -204,7 +198,7 @@ Cause:   Molecules of the cells without the variant look like support for trans.
 Until then: compare AB with Ab and aB. If most molecules with the rarer variant
          are AB, the two are on the same copy.
 
-22. TRANS IN A MIXTURE OF SUBCLONES
+21. TRANS IN A MIXTURE OF SUBCLONES
 
 When:    Two subclones each carry one of the variants, on the same parental copy.
 Effect:  Direct phasing gives trans (AB=0, Ab=25, aB=25, ab=50). That is right for the
@@ -212,7 +206,7 @@ Effect:  Direct phasing gives trans (AB=0, Ab=25, aB=25, ab=50). That is right f
          or in the same cells.
 Until then: phase both with an inherited variant nearby.
 
-23. TWO DESCRIPTIONS OF ONE DUPLICATION
+22. TWO DESCRIPTIONS OF ONE DUPLICATION
 
 When:    The same duplication is entered at both ends of the repeated bases, without
          matching annotations. Tested with 4, 30 and 52 bp.
@@ -220,17 +214,17 @@ Effect:  The two stay separate variants, in the reports too, and phasing calls t
          from the same 20 ALT reads.
 Until then: enter each duplication once.
 
-24. EXPERIMENTAL LOCAL PHASING CAN CALL CIS FOR A TRANS PAIR
+23. EXPERIMENTAL LOCAL PHASING CAN CALL CIS FOR A TRANS PAIR
 
 When:    "Also try experimental local phasing" is on, and a position between the
          variants has the same sequencing error in 3-6% of reads.
 Effect:  4 of 100 trans pairs were called cis. Direct phasing called none of them cis.
          It gave no wrong phase in 160 other pairs, apart from separate subclones
-         (issue 22).
+         (issue 21).
 Cause:   Such an error looks like a rare marker on both copies.
 Until then: do not report a local cis result without direct phasing.
 
-25. MANY PAIRS
+24. MANY PAIRS
 
 A run stops at 10,000 pairs, but the table has a row for every checked pair, also those
 that were not calculated. Phasing every pair of 100 variants took 15 s, of 140 variants
@@ -239,29 +233,21 @@ that were not calculated. Phasing every pair of 100 variants took 15 s, of 140 v
 
 DESKTOP APP
 
-26. VARIANTS THAT COULD NOT BE LOOKED UP
+25. VARIANTS THAT COULD NOT BE LOOKED UP
 
 When:    The contig is missing from every BAM, or a line cannot be read.
 Effect:  The variant has no card and no table row once the run ends. Only
          "N issue(s)" in the status line tells, with the reason in its tooltip.
 Until then: compare the number of cards with the number of variants entered.
 
-27. BAM REPLACED WHILE THE APP IS OPEN
+26. BAM REPLACED WHILE THE APP IS OPEN
 
 When:    A BAM is written again under the same path, then Calculate VAFs is clicked.
 Effect:  The VAFs of the old file are shown. Changing a filter does not help, since the
          old file stays open.
 Until then: remove the BAM and add it again, or restart the app.
 
-28. VARIANT LIST IN VISUALIZATION CAN BE UNREADABLE
-
-When:    The theme of the app differs from that of the system, such as the dark theme on
-         a light desktop.
-Effect:  The list takes its text color from the app and its background from the system:
-         white on white, or dark on dark. Seen in a test rendering, not on a desktop.
-Until then: switch the theme with the Light/Dark button.
-
-29. HISTOGRAM TEXT IN VISUALIZATION
+27. HISTOGRAM TEXT IN VISUALIZATION
 
 - Without a reference base (offline, or still loading) the line under the histogram
   shows "REF=?" and "non-ref 100%", whatever the reads show. A, C, G and T are right.
@@ -271,38 +257,38 @@ Until then: switch the theme with the Light/Dark button.
   histogram stays on the previous BAM. Click again.
 - With an empty quality box, the histogram uses a cutoff of 0.
 
-30. REFERENCE BUILD IN VISUALIZATION
+28. REFERENCE BUILD IN VISUALIZATION
 
 The gene track and the external links always use GRCh37/hg19. Choosing another reference
 changes only the bases shown. Neither Calculate VAFs nor Try phasing checks the entered
 REF alleles against it. Check the build of GRCh38 BAMs and variants yourself.
 
-31. SIMILAR BAM NAMES LOOK THE SAME
+29. SIMILAR BAM NAMES LOOK THE SAME
 
 Names are shortened in the middle, so "S1234567-tumor-2023-panel.dedup.bam" and the
 same name with 2024 look identical on cards and in phasing tables. The values are
 right. Hover for the full path, or use By sample.
 
-32. ROUNDING
+30. ROUNDING
 
 1 ALT read in 3,000 is shown as 0.0% in the Visualization list, and 1 in 25,000 as
 0.00% on the cards. 2,999 of 3,000 is shown as 100.0%. Read the counts beside it.
 
-33. NUMBER AND LOCUS BOXES
+31. NUMBER AND LOCUS BOXES
 
 - With the German locale, the phasing conflict box accepts "7,5" for 7.5% and uses 0%.
 - Where "," separates thousands, the count boxes accept "1,000" but use 0 or the
   lowest value.
 - The locus box rejects contig names with "-" or "*", such as HLA contigs.
 
-34. MANY VARIANTS, AND CLOSING THE APP
+32. MANY VARIANTS, AND CLOSING THE APP
 
 - The window does not respond while tables are built: about 6 s for 200 variants in 5
   BAMs, 25 s for 400.
 - Closing the window during a run leaves the process working until every lookup is
   done. Click Stop first.
 
-35. SMALLER POINTS
+33. SMALLER POINTS
 
 - Variants marked NOCALL stay hidden in Phasing and Visualization after BAMs are
   added, while the cards with the NOCALL button are gone. Calculate VAFs again.
@@ -315,7 +301,7 @@ right. Hover for the full path, or use By sample.
 
 STAND-ALONE SCRIPTS
 
-36. TRUNCATED BAM GIVES NO ERROR
+34. TRUNCATED BAM GIVES NO ERROR
 
 A BAM that was cut off and then indexed is read up to the cut. Variants beyond it read
 N/A with "No usable reads". Run samtools quickcheck on a BAM first.

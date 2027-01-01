@@ -77,10 +77,10 @@ void VafBar::paintEvent(QPaintEvent*) {
     painter.setRenderHint(QPainter::Antialiasing);
     const QRectF track(0.5, (height() - 8) / 2.0, width() - 1.0, 8);
     painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(dark_ ? "#2b3140" : "#e4e7ee"));
+    painter.setBrush(QColor(dark_ ? "#2f384a" : "#d9dee8"));
     painter.drawRoundedRect(track, 4, 4);
     if (!fraction_) {
-        painter.setPen(QPen(QColor(dark_ ? "#4a5163" : "#c5cad4"), 1, Qt::DashLine));
+        painter.setPen(QPen(QColor(dark_ ? "#8a96ab" : "#717c90"), 1, Qt::DashLine));
         painter.drawLine(QPointF(track.left() + 4, track.center().y()), QPointF(track.right() - 4, track.center().y()));
         return;
     }
@@ -91,7 +91,7 @@ void VafBar::paintEvent(QPaintEvent*) {
         painter.drawRoundedRect(QRectF(track.left(), track.top(), std::max(3.0, w), track.height()), 4, 4);
     }
     // 10% split tick.
-    painter.setPen(QPen(QColor(dark_ ? "#8a92a6" : "#8d95a5"), 1));
+    painter.setPen(QPen(QColor(dark_ ? "#a3aec2" : "#66718a"), 1));
     const double tick = track.left() + offset(0.1, track.width());
     painter.drawLine(QPointF(tick, track.top() - 2), QPointF(tick, track.bottom() + 2));
 }
@@ -227,7 +227,7 @@ void VariantCard::set_no_call(const bool no_call) {
     }
     if (no_call) {
         auto* fade = new QGraphicsOpacityEffect(body_);
-        fade->setOpacity(0.4);
+        fade->setOpacity(0.75);
         body_->setGraphicsEffect(fade);  // Replaces, and deletes, any earlier effect.
     } else {
         body_->setGraphicsEffect(nullptr);

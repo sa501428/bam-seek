@@ -24,7 +24,7 @@ The **Desktop packages** GitHub Actions workflow (`.github/workflows/packages.ym
 
 For batch variant reports and disease hotspot scans without the desktop app, see the [standalone Python and R scripts](stand-alone-scripts/README.md).
 
-1. Add, remove, or clear local and HTTPS BAMs in the dedicated **BAM sources** panel. Check at most one prepared BAM to designate it as the **Current** sample; every unchecked BAM is **Historical**. If none is checked, all BAMs are historical. A file is added only once, also when it is given through a link or another spelling of its path; a copy of it counts as another sample.
+1. Add, remove, or clear local and HTTPS BAMs in the dedicated **BAM sources** panel. Check at most one prepared BAM to designate it as the **Current** sample; every unchecked BAM is **Historical**. If none is checked, all BAMs are historical. A file is added only once, also when it is given through a link or another spelling of its path.
 2. BAMs are prepared asynchronously when added: BAM Seek opens the alignment, reads its header, and loads its index so later queries start quickly. It does not calculate read or molecule evidence until **Calculate VAFs** is clicked.
 3. For local BAMs, BAM Seek automatically looks beside each file for a `.bai` or `.csi` index. For HTTPS BAMs, the reader performs conventional remote index discovery. There is no manual index field and the application does not create or modify indexes.
 4. Enter one variant per line in either the **Current variants** or **Historical variants** box using any of these forms:

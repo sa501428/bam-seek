@@ -29,6 +29,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPalette>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
@@ -37,6 +38,7 @@
 #include <QSignalBlocker>
 #include <QSize>
 #include <QSplitter>
+#include <QStyleHints>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -435,7 +437,7 @@ QLabel#CategoryCurrent, QLabel#CategoryHistorical, QLabel#CategoryBoth {
 QLabel#CategoryCurrent { color: @CAT_CURRENT_TEXT@; background: @CAT_CURRENT_BG@; border: 1px solid @CAT_CURRENT_BORDER@; }
 QLabel#CategoryHistorical { color: @CAT_HISTORY_TEXT@; background: @CAT_HISTORY_BG@; border: 1px solid @CAT_HISTORY_BORDER@; }
 QLabel#CategoryBoth { color: @CAT_BOTH_TEXT@; background: @CAT_BOTH_BG@; border: 1px solid @CAT_BOTH_BORDER@; }
-QPlainTextEdit, QLineEdit, QComboBox, QListWidget, QTableWidget {
+QPlainTextEdit, QLineEdit, QComboBox, QListWidget, QTableWidget, QTreeWidget {
     background: @FIELD@;
     color: @TEXT@;
     border: 1px solid @FIELD_BORDER@;
@@ -444,7 +446,20 @@ QPlainTextEdit, QLineEdit, QComboBox, QListWidget, QTableWidget {
     selection-color: @SELECT_TEXT@;
 }
 QPlainTextEdit, QLineEdit, QComboBox, QListWidget { padding: 8px; }
-QPlainTextEdit:focus, QLineEdit:focus, QComboBox:focus, QListWidget:focus, QTableWidget:focus {
+QPlainTextEdit, QLineEdit { placeholder-text-color: @MUTED@; }
+QLineEdit:disabled, QComboBox:disabled { color: @DISABLED_TEXT@; background: @DISABLED_BG@; border-color: @DISABLED_BORDER@; }
+QComboBox { padding-right: 26px; }
+QComboBox::drop-down { border: 0; width: 26px; }
+QComboBox::down-arrow, QToolButton::menu-indicator { image: url(@ARROW@); width: 11px; height: 11px; }
+QComboBox QAbstractItemView {
+    background: @FIELD@;
+    color: @TEXT@;
+    border: 1px solid @FIELD_BORDER@;
+    selection-background-color: @LIST_SELECTED@;
+    selection-color: @SELECT_TEXT@;
+    outline: 0;
+}
+QPlainTextEdit:focus, QLineEdit:focus, QComboBox:focus, QListWidget:focus, QTableWidget:focus, QTreeWidget:focus {
     border: 1px solid #796cff;
 }
 QPlainTextEdit#SummaryBox {
@@ -453,8 +468,8 @@ QPlainTextEdit#SummaryBox {
     padding: 12px;
 }
 QListWidget::item { border-radius: 7px; padding: 6px; margin: 2px 0; }
-QListWidget::item:selected { background: @LIST_SELECTED@; color: @SELECT_TEXT@; }
-QPushButton {
+QListWidget::item:selected, QTreeWidget::item:selected { background: @LIST_SELECTED@; color: @SELECT_TEXT@; }
+QPushButton, QToolButton {
     background: @BUTTON@;
     color: @BUTTON_TEXT@;
     border: 1px solid @BUTTON_BORDER@;
@@ -462,8 +477,13 @@ QPushButton {
     padding: 8px 14px;
     font-weight: 600;
 }
-QPushButton:hover { background: @BUTTON_HOVER@; border-color: @BUTTON_HOVER_BORDER@; }
-QPushButton:pressed { background: @BUTTON_PRESSED@; }
+QPushButton:hover, QToolButton:hover { background: @BUTTON_HOVER@; border-color: @BUTTON_HOVER_BORDER@; }
+QPushButton:pressed, QToolButton:pressed { background: @BUTTON_PRESSED@; }
+QPushButton:checked { color: @IGV_TEXT@; background: @IGV_BG@; border-color: @IGV_BORDER@; }
+QPushButton#CompactButton { padding: 8px 0; }
+QPushButton#ToolbarButton { padding: 8px 9px; }
+QToolButton { padding-left: 9px; padding-right: 24px; }
+QToolButton::menu-indicator { subcontrol-origin: padding; subcontrol-position: center right; right: 8px; }
 QPushButton:disabled { color: @DISABLED_TEXT@; background: @DISABLED_BG@; border-color: @DISABLED_BORDER@; }
 QPushButton#PrimaryButton {
     color: #ffffff;
@@ -471,7 +491,7 @@ QPushButton#PrimaryButton {
     border: 1px solid #8575ff;
     padding: 10px 20px;
 }
-QPushButton#PrimaryButton:hover { background: #7d6bff; }
+QPushButton#PrimaryButton:hover { background: #5f4be6; }
 QPushButton#PrimaryButton:disabled {
     color: @DISABLED_TEXT@;
     background: @DISABLED_BG@;
@@ -496,13 +516,12 @@ QProgressBar {
     border: 1px solid @FIELD_BORDER@;
     border-radius: 6px;
     background: @FIELD@;
-    color: @MUTED@;
+    color: @TEXT@;
     text-align: center;
     max-height: 14px;
     font-size: 11px;
 }
-QProgressBar::chunk { background: @PILL_TEXT@; border-radius: 5px; }
-QPushButton#ViewToggle:checked { color: @IGV_TEXT@; background: @IGV_BG@; border-color: @IGV_BORDER@; font-weight: 600; }
+QProgressBar::chunk { background: @PROGRESS@; border-radius: 5px; }
 QHeaderView { background: @HEADER@; }
 QHeaderView::section {
     background: @HEADER@;
@@ -519,11 +538,35 @@ QTableWidget {
 QTableWidget::item { padding: 6px; }
 QTableWidget::item:selected { background: @TABLE_SELECT@; color: @SELECT_TEXT@; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QScrollBar::handle:vertical { background: @SCROLL@; border-radius: 5px; min-height: 28px; }
+QScrollBar::handle:vertical { background: @SCROLL@; border-radius: 3px; min-height: 28px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QScrollBar::handle:horizontal { background: @SCROLL@; border-radius: 3px; min-width: 28px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QSplitter::handle { background: transparent; width: 10px; height: 10px; }
 QCheckBox { spacing: 8px; color: @CHECK_TEXT@; }
-QCheckBox::indicator { width: 16px; height: 16px; }
+QCheckBox:disabled { color: @DISABLED_TEXT@; }
+QCheckBox::indicator, QListWidget::indicator {
+    width: 14px;
+    height: 14px;
+    background: @FIELD@;
+    border: 1px solid @CHECK_BORDER@;
+    border-radius: 4px;
+}
+QCheckBox::indicator:hover, QListWidget::indicator:hover { border-color: #7c6cff; }
+QCheckBox::indicator:checked, QListWidget::indicator:checked {
+    background: #6f5cf6;
+    border-color: #6f5cf6;
+    image: url(:/resources/check.png);
+}
+QCheckBox::indicator:disabled, QListWidget::indicator:disabled { border-color: @DISABLED_TEXT@; }
+QCheckBox::indicator:checked:disabled, QListWidget::indicator:checked:disabled { background: @DISABLED_TEXT@; }
+QMessageBox, QDialog { background: @CARD@; }
+QMenu { background: @CARD@; color: @TEXT@; border: 1px solid @FIELD_BORDER@; padding: 4px; }
+QMenu::item { padding: 6px 22px; border-radius: 5px; }
+QMenu::item:selected { background: @LIST_SELECTED@; color: @SELECT_TEXT@; }
+QMenu::item:disabled { color: @DISABLED_TEXT@; }
 QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @TOOLTIP_BORDER@; padding: 5px; }
 )QSS";
     const auto replace = [&style](const char* token, const char* dark_color, const char* light_color, const bool use_dark) {
@@ -531,7 +574,7 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
     };
     replace("@BG@", "#0a0e16", "#f4f6fa", dark);
     replace("@TEXT@", "#e8edf6", "#172033", dark);
-    replace("@MUTED@", "#8f9bb0", "#667085", dark);
+    replace("@MUTED@", "#98a4b9", "#5b667a", dark);
     replace("@TAB_SELECTED@", "#f4f7fb", "#172033", dark);
     replace("@TAB_HOVER@", "#cfd7e6", "#344054", dark);
     replace("@CARD@", "#111824", "#ffffff", dark);
@@ -556,7 +599,7 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
     replace("@CAT_BOTH_BG@", "#102f31", "#e5f7f4", dark);
     replace("@CAT_BOTH_BORDER@", "#245254", "#b9e4de", dark);
     replace("@FIELD@", "#0c121c", "#f8fafc", dark);
-    replace("@FIELD_BORDER@", "#273244", "#ccd5e1", dark);
+    replace("@FIELD_BORDER@", "#3a4860", "#b4bfcd", dark);
     replace("@SELECT@", "#5146a8", "#dcd8ff", dark);
     replace("@SELECT_TEXT@", "#ffffff", "#172033", dark);
     replace("@SUMMARY@", "#0e1521", "#fbfcfe", dark);
@@ -564,16 +607,16 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
     replace("@LIST_SELECTED@", "#242d47", "#e9e6ff", dark);
     replace("@BUTTON@", "#1a2331", "#ffffff", dark);
     replace("@BUTTON_TEXT@", "#dce3ef", "#344054", dark);
-    replace("@BUTTON_BORDER@", "#303c4f", "#cfd7e3", dark);
+    replace("@BUTTON_BORDER@", "#45546c", "#b7c1cf", dark);
     replace("@BUTTON_HOVER@", "#222d3d", "#f5f7fb", dark);
-    replace("@BUTTON_HOVER_BORDER@", "#46546b", "#aeb9c8", dark);
+    replace("@BUTTON_HOVER_BORDER@", "#62728c", "#8f9caf", dark);
     replace("@BUTTON_PRESSED@", "#151d29", "#e9edf3", dark);
     replace("@IGV_TEXT@", "#c9c2ff", "#563fd1", dark);
     replace("@IGV_BG@", "#28224e", "#efedff", dark);
     replace("@IGV_BORDER@", "#4a4084", "#d3ccff", dark);
     replace("@IGV_HOVER@", "#342d63", "#e5e1ff", dark);
     replace("@IGV_HOVER_BORDER@", "#6559a8", "#b9aeff", dark);
-    replace("@DISABLED_TEXT@", "#586477", "#98a2b3", dark);
+    replace("@DISABLED_TEXT@", "#6f7c93", "#727d90", dark);
     replace("@DISABLED_BG@", "#111722", "#f1f3f6", dark);
     replace("@DISABLED_BORDER@", "#202938", "#e1e5eb", dark);
     replace("@DANGER@", "#f1a5ad", "#c24155", dark);
@@ -581,16 +624,42 @@ QToolTip { color: @TOOLTIP_TEXT@; background: @TOOLTIP_BG@; border: 1px solid @T
     replace("@NOCALL_BG@", "#8a2c3c", "#c24155", dark);
     replace("@NOCALL_BORDER@", "#c2566a", "#a5354a", dark);
     replace("@HEADER@", "#151e2b", "#f2f5f9", dark);
-    replace("@HEADER_TEXT@", "#9eabc0", "#667085", dark);
+    replace("@HEADER_TEXT@", "#a3b0c5", "#5b667a", dark);
     replace("@HEADER_BORDER@", "#2a3547", "#dce2eb", dark);
     replace("@ALT_ROW@", "#0f1621", "#fafbfc", dark);
     replace("@TABLE_SELECT@", "#262e52", "#e9e6ff", dark);
-    replace("@SCROLL@", "#344055", "#c3cad5", dark);
+    replace("@PROGRESS@", "#4a4084", "#cfc8ff", dark);
+    replace("@CHECK_BORDER@", "#7b8aa5", "#717c90", dark);
+    replace("@ARROW@", ":/resources/arrow_dark.png", ":/resources/arrow_light.png", dark);
+    replace("@SCROLL@", "#56647f", "#98a3b4", dark);
     replace("@CHECK_TEXT@", "#cbd3e1", "#344054", dark);
     replace("@TOOLTIP_TEXT@", "#edf2fa", "#ffffff", dark);
     replace("@TOOLTIP_BG@", "#17202d", "#172033", dark);
     replace("@TOOLTIP_BORDER@", "#354156", "#344054", dark);
     return style;
+}
+
+// The same colors for what the stylesheet does not reach, such as dialogs, menus and the
+// parts that Qt draws itself. Without it they take the colors of the system's own theme.
+QPalette theme_palette(const bool dark) {
+    const auto color = [dark](const char* dark_color, const char* light_color) { return QColor(dark ? dark_color : light_color); };
+    const auto text = color("#e8edf6", "#172033");
+    const auto muted = color("#98a4b9", "#5b667a");
+    const auto disabled = color("#6f7c93", "#727d90");
+    QPalette palette(text, color("#1a2331", "#ffffff"), color("#45546c", "#ffffff"), color("#05080d", "#98a3b4"),
+                     color("#303c4f", "#b7c1cf"), text, QColor(Qt::white), color("#0c121c", "#f8fafc"), color("#111824", "#ffffff"));
+    palette.setColor(QPalette::AlternateBase, color("#0f1621", "#fafbfc"));
+    palette.setColor(QPalette::Highlight, color("#5146a8", "#dcd8ff"));
+    palette.setColor(QPalette::HighlightedText, color("#ffffff", "#172033"));
+    palette.setColor(QPalette::PlaceholderText, muted);
+    palette.setColor(QPalette::Link, color("#b9afff", "#5b48d6"));
+    palette.setColor(QPalette::LinkVisited, color("#b9afff", "#5b48d6"));
+    palette.setColor(QPalette::ToolTipBase, color("#17202d", "#172033"));
+    palette.setColor(QPalette::ToolTipText, color("#edf2fa", "#ffffff"));
+    for (const auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText}) {
+        palette.setColor(QPalette::Disabled, role, disabled);
+    }
+    return palette;
 }
 
 }  // namespace
@@ -1466,6 +1535,11 @@ void MainWindow::toggle_theme() {
 }
 
 void MainWindow::apply_theme() {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    // Title bar, file dialogs and other native parts.
+    QGuiApplication::styleHints()->setColorScheme(dark_mode_ ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
+#endif
+    QApplication::setPalette(theme_palette(dark_mode_));
     setStyleSheet(premium_style(dark_mode_));
     if (theme_button_ != nullptr) {
         theme_button_->setText(dark_mode_ ? "Light" : "Dark");
@@ -1478,6 +1552,7 @@ void MainWindow::apply_theme() {
 // Cheap, so it runs whenever results change; re-applying the stylesheet would
 // restyle every widget in the window.
 void MainWindow::apply_theme_colors() {
+    if (visualization_ != nullptr) visualization_->set_dark(dark_mode_);
     if (loaded_bams_ != nullptr) {
         const QColor current_color(dark_mode_ ? "#c8c1ff" : "#5541c8");
         const QColor historical_color(dark_mode_ ? "#8fddd2" : "#087568");
@@ -1512,7 +1587,7 @@ void MainWindow::apply_theme_colors() {
                 if (table->item(row, 5) != nullptr) table->item(row, 5)->setForeground(accent);
                 if (table->item(row, 8) != nullptr) table->item(row, 8)->setForeground(accent);
                 if (table->item(row, 1) != nullptr && no_call_keys_.contains(table->item(row, 1)->data(Qt::UserRole).toString())) {
-                    const QColor dimmed(dark_mode_ ? "#566074" : "#a7afbd");
+                    const QColor dimmed(dark_mode_ ? "#7a869c" : "#737e90");
                     for (int column = 0; column < table->columnCount(); ++column) {
                         if (auto* item = table->item(row, column)) item->setForeground(dimmed);
                     }

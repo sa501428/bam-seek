@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(bam_seek VERSION 0.1.15 LANGUAGES CXX)
+project(bam_seek VERSION 0.1.16 LANGUAGES CXX)
 
 include(CTest)
 
@@ -92,9 +92,10 @@ if(BAM_SEEK_BUILD_GUI)
         include/bamseek/visualization_panel.hpp
     )
     qt_add_executable(bam-seek src/main.cpp ${bam_seek_gui_sources})
+    set(bam_seek_gui_resources resources/arrow_dark.png resources/arrow_light.png resources/check.png)
     qt_add_resources(bam-seek bam_seek_resources
         PREFIX "/"
-        FILES logo.svg
+        FILES logo.svg ${bam_seek_gui_resources}
     )
     target_link_libraries(bam-seek PRIVATE
         bamseek::core
@@ -138,6 +139,8 @@ if(BAM_SEEK_BUILD_GUI)
     if(BUILD_TESTING)
         if(SAMTOOLS_EXECUTABLE)
             add_executable(bam_seek_gui_regression_tests tests/test_gui_regressions.cpp ${bam_seek_gui_sources})
+            qt_add_resources(bam_seek_gui_regression_tests bam_seek_gui_test_resources
+                PREFIX "/" FILES ${bam_seek_gui_resources})
             add_dependencies(bam_seek_gui_regression_tests bam_seek_qc_fail_bam bam_seek_viewer_b_bam
                 bam_seek_panel_grch37_bam bam_seek_panel_grch38_bam)
             target_compile_definitions(bam_seek_gui_regression_tests PRIVATE

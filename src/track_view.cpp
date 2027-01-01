@@ -45,10 +45,10 @@ constexpr std::uint16_t flag_supplementary = 0x800;
 const QColor background(255, 255, 255);
 const QColor name_background(246, 247, 249);
 const QColor separator(214, 218, 224);
-const QColor muted_text(110, 116, 126);
+const QColor muted_text(91, 98, 110);
 const QColor text_color(40, 44, 52);
-const QColor forward_color(230, 150, 150);
-const QColor reverse_color(150, 150, 230);
+const QColor forward_color(235, 170, 170);
+const QColor reverse_color(170, 170, 235);
 const QColor coverage_color(175, 175, 175);
 const QColor insertion_color(138, 94, 161);
 const QColor gene_color(0, 0, 178);
@@ -69,6 +69,17 @@ QColor base_color(const char base) {
         case 'G': return {209, 113, 5};
         case 'T': return {255, 0, 0};
         default: return {110, 110, 110};
+    }
+}
+
+// Darker than the blocks, so that letters can be read on white and on a read.
+QColor letter_color(const char base) {
+    switch (std::toupper(static_cast<unsigned char>(base))) {
+        case 'A': return {0, 110, 0};
+        case 'C': return {0, 0, 255};
+        case 'G': return {150, 72, 0};
+        case 'T': return {190, 0, 0};
+        default: return {90, 90, 90};
     }
 }
 
@@ -734,7 +745,7 @@ void TrackView::paint_sequence(QPainter& painter, const ViewFrame& frame, const 
         const double x0 = frame.x(static_cast<double>(position));
         const double x1 = frame.x(static_cast<double>(position + 1));
         if (letters) {
-            painter.setPen(base_color(base));
+            painter.setPen(letter_color(base));
             painter.drawText(QRectF(x0, band.top, x1 - x0, sequence_row_height), Qt::AlignCenter, QString(QChar(base)));
         } else {
             painter.fillRect(QRectF(x0, band.top + 3, std::max(1.0, x1 - x0), sequence_row_height - 6), base_color(base));
@@ -874,7 +885,7 @@ void TrackView::paint_reads(QPainter& painter, const ViewFrame& frame, const Bam
     const auto paint_base = [&](const std::int64_t position, const char base, const int quality, const int y) {
         const double x0 = frame.x(static_cast<double>(position));
         const double x1 = frame.x(static_cast<double>(position + 1));
-        QColor color = base_color(base);
+        QColor color = letters ? letter_color(base) : base_color(base);
         color.setAlpha(quality_alpha(quality));
         if (letters) {
             painter.setPen(color);
@@ -1246,9 +1257,9 @@ constexpr double histogram_max_bases = 300.0;
 const QColor histogram_colors[] = {
     QColor(22, 163, 74),   // A
     QColor(37, 99, 235),   // C
-    QColor(209, 154, 0),   // G
+    QColor(185, 131, 0),   // G
     QColor(220, 38, 38),   // T
-    QColor(161, 98, 7),    // N
+    QColor(107, 114, 128), // N
     QColor(162, 28, 175),  // deletion
     QColor(8, 145, 178),   // insertion
 };
@@ -1325,7 +1336,7 @@ void BaseHistogram::paintEvent(QPaintEvent*) {
         } else if (!view_ || view_->contig.empty()) placeholder = "Loading base counts…";
     }
     if (!placeholder.isEmpty()) {
-        painter.setPen(QColor(110, 116, 126));
+        painter.setPen(muted_text);
         painter.drawText(QRect(left + 8, 0, std::max(10, plot_width - 16), height()), Qt::AlignLeft | Qt::AlignVCenter, placeholder);
         return;
     }
@@ -1334,11 +1345,11 @@ void BaseHistogram::paintEvent(QPaintEvent*) {
                                                                            {50, true}, {75, false}, {100, true}}}) {
         painter.setPen(strong ? QColor(205, 210, 218) : QColor(230, 233, 238));
         painter.drawLine(QPointF(left, y_for(value)), QPointF(left + plot_width, y_for(value)));
-        painter.setPen(QColor(120, 126, 136));
+        painter.setPen(muted_text);
         painter.drawText(QRectF(left - 44, y_for(value) - 7, 40, 14), Qt::AlignRight | Qt::AlignVCenter,
                          QString("%1%").arg(value));
     }
-    for (const auto& [value, color] : std::array<std::pair<int, QColor>, 2>{{{2, QColor(251, 191, 36)}, {5, QColor(249, 115, 22)}}}) {
+    for (const auto& [value, color] : std::array<std::pair<int, QColor>, 2>{{{2, QColor(190, 130, 0)}, {5, QColor(234, 88, 12)}}}) {
         painter.setPen(QPen(color, 1, Qt::DashLine));
         painter.drawLine(QPointF(left, y_for(value)), QPointF(left + plot_width, y_for(value)));
     }
@@ -1396,7 +1407,7 @@ void BaseHistogram::paintEvent(QPaintEvent*) {
     painter.drawLine(QPointF(center_x, histogram_top), QPointF(center_x, histogram_top + plot_height));
     painter.restore();
 
-    painter.setPen(QColor(120, 126, 136));
+    painter.setPen(muted_text);
     for (const auto position : {first, (first + last) / 2, last - 1}) {
         const double x = (frame_.x(static_cast<double>(position)) + frame_.x(static_cast<double>(position + 1))) / 2;
         painter.drawText(QRectF(x - 50, height() - 14, 100, 12), Qt::AlignCenter, thousands(position + 1));

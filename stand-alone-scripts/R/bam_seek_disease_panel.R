@@ -1553,11 +1553,17 @@ filter_usage <- paste(
   sep = "\n"
 )
 
-# The first two arguments that name one BAM file, also through a link or another spelling of its path.
-repeated_bams <- function(bams) {
-  files <- normalizePath(bams, mustWork = FALSE)
-  second <- which(duplicated(files))
-  if (length(second)) bams[c(match(files[second[1L]], files), second[1L])]
+# The historical BAMs to use, and a note on each one left out: the current BAM is only current, and a file
+# counts once, also through a link or another spelling of its path.
+distinct_bams <- function(current, historical) {
+  historical <- as.character(historical)
+  files <- normalizePath(historical, mustWork = FALSE)
+  is_current <- files %in% normalizePath(as.character(current), mustWork = FALSE)
+  again <- duplicated(files) & !is_current
+  notes <- character(length(historical))
+  notes[is_current] <- paste(historical[is_current], "is the current BAM, so it is not used as historical")
+  notes[again] <- paste(historical[again], "is listed more than once, so it is used once")
+  list(bams = historical[!is_current & !again], notes = notes[is_current | again])
 }
 
 parse_options <- function(args) {
@@ -1606,10 +1612,6 @@ parse_options <- function(args) {
   }
   if (is.null(options$out_prefix)) stop("--out-prefix is required")
   if (is.null(options$current_bam) && is.null(options$historical_bam)) stop("provide at least one BAM")
-  repeated <- repeated_bams(c(options$current_bam, options$historical_bam))
-  if (!is.null(repeated)) {
-    stop("give each BAM once, as current or historical; these are the same file: ", paste(repeated, collapse = " and "))
-  }
   if (!options$molecule_tag %in% c("auto", "read-name") &&
       !grepl("^[A-Za-z][A-Za-z0-9]$", options$molecule_tag)) {
     stop("a selected BAM tag must contain exactly two valid tag characters")
@@ -1677,10 +1679,12 @@ scan_bam <- function(samtools, bam, label, current, hotspots, options, fields, o
 
 run_panel <- function(options) {
   samtools <- find_samtools()
+  historical <- distinct_bams(options$current_bam, options$historical_bam)
+  for (note in historical$notes) message("bam_seek_disease_panel.R: ", note)
   hotspots <- panel_hotspots()
   fields <- c(table_fields, "genome_build", "disease_groups", "status")
   write_reports(options$out_prefix, fields, function(output) {
-    bams <- c(options$current_bam, options$historical_bam)
+    bams <- c(options$current_bam, historical$bams)
     labels <- bam_labels(bams)
     summaries <- vapply(seq_along(bams), function(index) {
       current <- !is.null(options$current_bam) && index == 1L

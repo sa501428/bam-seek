@@ -11,23 +11,36 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHeaderView>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QScrollArea>
 #include <QSemaphore>
 #include <QSettings>
+#include <QSignalBlocker>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QtConcurrent>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <utility>
 
 namespace bamseek {
 
@@ -672,6 +685,225 @@ struct GuiRegressionTests {
         finish(window);
         expect(window.loaded_bam_paths_.size() == 2, "another BAM was taken for the same file");
     }
+
+    // WCAG contrast of two colors, 1 (the same) to 21 (black on white).
+    static double contrast(const QColor& first, const QColor& second) {
+        const auto luminance = [](const QColor& color) {
+            const auto linear = [](const double value) { return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4); };
+            return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) + 0.0722 * linear(color.blueF());
+        };
+        const double a = luminance(first), b = luminance(second);
+        return (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05);
+    }
+
+    // The colors of the text drawn in an area and of its background: the commonest color, and the one that
+    // stands out most from it. The image has three pixels per point, so letters have pixels of their full color.
+    static std::pair<QColor, QColor> drawn_colors(const QImage& image, const QRect& area) {
+        const QRect pixels = QRect(area.topLeft() * 3, area.size() * 3).intersected(image.rect());
+        QHash<QRgb, int> counts;
+        for (int y = pixels.top(); y <= pixels.bottom(); ++y) {
+            const auto* line = reinterpret_cast<const QRgb*>(image.constScanLine(y));
+            for (int x = pixels.left(), start = x; x <= pixels.right(); ++x) {
+                if (x < pixels.right() && line[x + 1] == line[x]) continue;
+                counts[line[x] | 0xff000000] += x + 1 - start;
+                start = x + 1;
+            }
+        }
+        QRgb common = 0;
+        for (auto item = counts.cbegin(); item != counts.cend(); ++item) if (item.value() > counts.value(common)) common = item.key();
+        QColor text(common);
+        for (auto item = counts.cbegin(); item != counts.cend(); ++item) {
+            if (item.value() >= 6 && contrast(QColor(item.key()), QColor(common)) > contrast(text, QColor(common))) text = QColor(item.key());
+        }
+        return {text, QColor(common)};
+    }
+
+    // Checks every text in a widget, as drawn: 4.5 or more, or 3 where it is disabled or dimmed on purpose.
+    static void check_contrast(QWidget* root, const QString& place, const QSet<QString>& no_calls = {}) {
+        QImage image(root->size() * 3, QImage::Format_RGB32);
+        image.setDevicePixelRatio(3);
+        image.fill(Qt::magenta);
+        root->render(&image);
+        int texts = 0;
+        const auto check = [&](const QWidget* widget, const QRect& area, const QString& text, const bool dimmed) {
+            if (text.trimmed().isEmpty() || area.width() < 4 || area.height() < 4) return;
+            const QRect place_in_root(widget->mapTo(root, area.topLeft()), area.size());
+            QRect visible = place_in_root;
+            for (auto* parent = widget; parent != root; parent = parent->parentWidget()) {
+                visible &= QRect(parent->mapTo(root, QPoint()), parent->size());
+            }
+            if (visible != place_in_root) return;  // Scrolled out of view, or partly.
+            const auto drawn = drawn_colors(image, place_in_root);
+            ++texts;
+            double found = contrast(drawn.first, drawn.second);
+            // Parts of a text with a color of their own. The colored squares of a legend are not read.
+            static const QRegularExpression part("color:(#[0-9a-f]{6})'>(.)");
+            for (auto match = part.globalMatch(text); match.hasNext();) {
+                const auto found_part = match.next();
+                const double own = contrast(QColor(found_part.captured(1)), drawn.second);
+                found = std::min(found, found_part.captured(2) == QChar(0x25A0) && own >= 3.0 ? found : own);
+            }
+            if (found >= (dimmed ? 3.0 : 4.5)) return;
+            std::cerr << "FAIL: contrast " << found << " in " << (place + ": " + widget->metaObject()->className() + " \""
+                + text.left(50)).toStdString() << "\"\n";
+            ++failures;
+        };
+        const auto dimmed = [&](const QWidget* widget) {
+            for (; widget != nullptr && widget != root; widget = widget->parentWidget()) if (widget->graphicsEffect() != nullptr) return true;
+            return false;
+        };
+        auto widgets = root->findChildren<QWidget*>();
+        widgets.prepend(root);
+        for (auto* widget : widgets) {
+            if (widget != root && !widget->isVisibleTo(root)) continue;
+            const auto inner = widget->rect().adjusted(5, 4, -5, -4);
+            const bool faint = !widget->isEnabled() || dimmed(widget);
+            if (auto* label = qobject_cast<QLabel*>(widget)) {
+                check(label, label->rect().adjusted(2, 2, -2, -2), label->text(), faint);
+            } else if (auto* button = qobject_cast<QAbstractButton*>(widget)) {
+                const bool box = qobject_cast<QCheckBox*>(widget) != nullptr;
+                check(button, box ? widget->rect().adjusted(20, 1, -1, -1) : inner, button->text(), faint);
+                if (box) check(button, QRect(0, 0, 18, button->height()), "its box", true);
+            } else if (auto* line = qobject_cast<QLineEdit*>(widget)) {
+                check(line, inner, line->text().isEmpty() ? line->placeholderText() : line->text(), faint);
+            } else if (auto* combo = qobject_cast<QComboBox*>(widget)) {
+                check(combo, inner.adjusted(0, 0, -24, 0), combo->currentText(), faint);
+            } else if (auto* text = qobject_cast<QPlainTextEdit*>(widget)) {
+                check(text->viewport(), text->viewport()->rect(), text->toPlainText().isEmpty() ? text->placeholderText() : text->toPlainText(), faint);
+            } else if (auto* tabs = qobject_cast<QTabBar*>(widget)) {
+                for (int i = 0; i < tabs->count(); ++i) check(tabs, tabs->tabRect(i).adjusted(4, 4, -4, -5), tabs->tabText(i), false);
+            } else if (auto* header = qobject_cast<QHeaderView*>(widget)) {
+                for (int i = 0; i < header->count() && header->orientation() == Qt::Horizontal; ++i) {
+                    check(header->viewport(), QRect(header->sectionViewportPosition(i) + 3, 3, header->sectionSize(i) - 6, header->height() - 6),
+                          header->model()->headerData(i, Qt::Horizontal).toString(), false);
+                }
+            } else if (auto* view = qobject_cast<QAbstractItemView*>(widget)) {
+                const std::function<void(const QModelIndex&)> rows = [&](const QModelIndex& parent) {
+                    for (int row = 0; row < view->model()->rowCount(parent); ++row) {
+                        for (int column = 0; column < view->model()->columnCount(parent); ++column) {
+                            const auto index = view->model()->index(row, column, parent);
+                            const auto area = view->visualRect(index).intersected(view->viewport()->rect());
+                            const bool box = index.data(Qt::CheckStateRole).isValid();
+                            check(view->viewport(), area.adjusted(box ? 30 : 3, 3, -3, -3), index.data().toString(),
+                                  faint || no_calls.contains(index.siblingAtColumn(1).data(Qt::UserRole).toString()));
+                            if (box) check(view->viewport(), QRect(area.left(), area.top(), 28, area.height()), "its box", true);
+                        }
+                        rows(view->model()->index(row, 0, parent));
+                    }
+                };
+                rows({});
+            }
+        }
+        expect(texts > 0, "a page without text was checked for contrast");
+    }
+
+    // Every text stays readable in both themes, whatever the colors of the system are.
+    static void readable_themes() {
+        const auto system_palette = QApplication::palette();
+        for (const bool dark_system : {false, true}) {
+            for (const bool dark : {false, true}) {
+                QPalette palette(dark_system ? QColor(50, 50, 50) : QColor(236, 236, 236));
+                palette.setColor(QPalette::Base, dark_system ? QColor(30, 30, 30) : QColor(Qt::white));
+                palette.setColor(QPalette::Text, dark_system ? QColor(Qt::white) : QColor(Qt::black));
+                QApplication::setPalette(palette);
+                readable_theme(dark, QString("%1 theme on a %2 system").arg(dark ? "dark" : "light", dark_system ? "dark" : "light"));
+            }
+        }
+        QApplication::setPalette(system_palette);
+        QSettings().remove("appearance/dark_mode");
+    }
+
+    static void readable_theme(const bool dark, const QString& theme) {
+        MainWindow window;
+        window.resize(1440, 980);
+        if (window.dark_mode_ != dark) window.toggle_theme();
+        const auto page = [&](const int tab) {
+            QWidget* shown = window.tabs_->widget(tab);
+            if (auto* area = qobject_cast<QScrollArea*>(shown)) shown = area->widget();
+            return shown;
+        };
+        const auto check_tabs = [&](const QString& state) {
+            for (int tab = 0; tab < window.tabs_->count(); ++tab) {
+                {
+                    // Without the signal, the Visualization tab loads nothing from the network.
+                    const QSignalBlocker blocker(window.tabs_);
+                    window.tabs_->setCurrentIndex(tab);
+                }
+                for (int pass = 0; pass < 4; ++pass) QCoreApplication::processEvents();  // Lets the layout settle.
+                check_contrast(page(tab), theme + ", " + window.tabs_->tabText(tab) + state, window.no_call_keys_);
+            }
+        };
+        window.show();
+        check_tabs(" when empty");
+        check_contrast(window.tabs_->tabBar(), theme + ", tabs");
+
+        window.start_bam_preparation({BAM_SEEK_QC_BAM, BAM_SEEK_VIEWER_B_BAM, BAM_SEEK_PANEL_GRCH37_BAM}, true);
+        finish(window);
+        window.loaded_bams_->item(0)->setCheckState(Qt::Checked);
+        window.skip_historical_->setChecked(false);
+        window.current_query_text_->setPlainText("GENE1 missense c.10A>T p.K4N chr1:110 A>T\nchr1 112 A G\nchr1 116 A C");
+        window.historical_query_text_->setPlainText("chr1 112 A G\nchr1 114 A C");
+        window.run_queries();
+        finish(window);
+        window.run_disease_panel();
+        finish(window);
+        window.phasing_include_local_->setChecked(true);
+        for (const auto& choice : window.phasing_choices_) choice.box->setChecked(true);
+        window.run_phasing();
+        finish(window);
+        window.append_received_command("/load?file=sample.bam");
+        window.update_viewer_state();
+        window.visualization_->position_info_->setText("chr1:110  REF=A  A:1");
+        window.visualization_->hover_label_->setText("chr1:110");
+        check_tabs(" with results");
+
+        // Tables, dimmed NOCALL results, selected rows, notes on outdated results, and disabled controls.
+        window.results_by_sample_button_->setChecked(true);
+        window.set_no_call(window.result_variants_.back().query, true);
+        window.minimum_baseq_->setText("30");
+        window.visualization_->set_selector_->setCurrentIndex(1);
+        window.update_viewer_state();
+        for (auto* view : window.findChildren<QAbstractItemView*>()) view->setCurrentIndex(view->model()->index(0, 0));
+        window.loaded_bams_->item(0)->setSelected(true);
+        check_tabs(" with selected and outdated results");
+        window.results_by_variant_button_->setChecked(true);
+        window.set_run_controls_enabled(false);
+        check_tabs(" during a run");
+        window.set_run_controls_enabled(true);
+
+        const auto& viewer = *window.visualization_;
+        QList<QWidget*> toolbar{viewer.back_button_, viewer.forward_button_, viewer.locus_edit_, viewer.squished_button_,
+                                viewer.expanded_button_, viewer.first_of_pair_button_, viewer.read_strand_button_, viewer.reference_button_};
+        for (auto* button : viewer.findChildren<QPushButton*>("CompactButton")) if (!toolbar.contains(button)) toolbar.append(button);
+        for (const auto* first : toolbar) {
+            for (const auto* second : toolbar) {
+                expect(first == second || !first->geometry().intersects(second->geometry()), "controls of the viewer cover each other");
+            }
+        }
+
+        // What opens outside the window takes its colors too.
+        QMessageBox box(QMessageBox::Information, "Title", "A message", QMessageBox::Ok | QMessageBox::Cancel, &window);
+        box.show();
+        QCoreApplication::processEvents();
+        check_contrast(&box, theme + ", message");
+        auto* menu = window.visualization_->reference_button_->menu();
+        menu->popup({});
+        QCoreApplication::processEvents();
+        QImage image(menu->size() * 3, QImage::Format_RGB32);
+        image.setDevicePixelRatio(3);
+        menu->render(&image);
+        for (auto* action : menu->actions()) {
+            const auto drawn = drawn_colors(image, menu->actionGeometry(action).adjusted(3, 3, -3, -3));
+            expect(contrast(drawn.first, drawn.second) >= 4.5, "the reference menu is hard to read");
+        }
+        menu->close();
+        for (auto* combo : {window.molecule_mode_, window.visualization_->set_selector_}) {
+            combo->showPopup();
+            QCoreApplication::processEvents();
+            check_contrast(combo->view(), theme + ", list of choices");
+            combo->hidePopup();
+        }
+    }
 };
 
 }  // namespace bamseek
@@ -699,6 +931,7 @@ int main(int argc, char** argv) {
     bamseek::GuiRegressionTests::edited_variants();
     bamseek::GuiRegressionTests::changed_settings();
     bamseek::GuiRegressionTests::repeated_bam();
+    bamseek::GuiRegressionTests::readable_themes();
     if (bamseek::GuiRegressionTests::failures != 0) return EXIT_FAILURE;
     std::cout << "GUI regression tests passed\n";
     return EXIT_SUCCESS;

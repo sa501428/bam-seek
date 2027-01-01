@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from urllib.parse import urlsplit
 
@@ -1408,13 +1409,21 @@ class StoreOnce(argparse.Action):
         setattr(namespace, self.dest, value)
 
 
-def repeated_bams(bams):
-    """The first two arguments that name one BAM file, also through a link or another spelling of its path."""
-    for i, second in enumerate(bams):
-        for first in bams[:i]:
-            if first == second or (os.path.exists(first) and os.path.exists(second) and os.path.samefile(first, second)):
-                return first, second
-    return None
+def distinct_bams(current, historical):
+    """The historical BAMs to use, and a note on each one left out: the current BAM is only current, and a file
+    counts once, also through a link or another spelling of its path."""
+    def same(first, second):
+        return first == second or (os.path.exists(first) and os.path.exists(second) and os.path.samefile(first, second))
+
+    kept, notes = [], []
+    for bam in historical:
+        if current and same(bam, current):
+            notes.append(f"{bam} is the current BAM, so it is not used as historical")
+        elif any(same(bam, other) for other in kept):
+            notes.append(f"{bam} is listed more than once, so it is used once")
+        else:
+            kept.append(bam)
+    return kept, notes
 
 
 def parse_options():
@@ -1431,9 +1440,6 @@ def parse_options():
     options = parser.parse_args()
     if not options.current_bam and not options.historical_bam:
         parser.error("provide at least one BAM")
-    repeated = repeated_bams([bam for bam in (options.current_bam, *options.historical_bam) if bam])
-    if repeated:
-        parser.error("give each BAM once, as current or historical; these are the same file: " + " and ".join(repeated))
     if not options.out_prefix:
         parser.error("--out-prefix requires a nonempty path")
     if not all(0 <= quality <= 255 for quality in (options.min_mapq, options.min_baseq)):
@@ -1510,10 +1516,13 @@ def scan_bam(samtools, bam, label, current, options, writer):
 
 def run_panel(options):
     samtools = find_samtools()
+    historical_bams, notes = distinct_bams(options.current_bam, options.historical_bam)
+    for note in notes:
+        print(f"bam_seek_disease_panel.py: {note}", file=sys.stderr)
 
     def write_counts(writer):
         summaries = [f"BAM Seek disease panel (GRCh37/hg19) — {len(HOTSPOTS)} hotspots, {len(DISEASE_GROUPS)} disease groups."]
-        bams = [(bam, True) for bam in (options.current_bam,) if bam] + [(bam, False) for bam in options.historical_bam]
+        bams = [(bam, True) for bam in (options.current_bam,) if bam] + [(bam, False) for bam in historical_bams]
         for (bam, is_current), label in zip(bams, bam_labels([bam for bam, _ in bams])):
             summaries.append(scan_bam(samtools, bam, label, is_current, options, writer))
         summaries.append("TP53 whole-gene review is pipeline-managed and is not a manual hotspot check.")

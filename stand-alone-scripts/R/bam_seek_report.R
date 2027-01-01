@@ -1948,11 +1948,13 @@ write_reports <- function(out_prefix, fields, write_counts) {
 
 run_report <- function(options) {
   samtools <- find_samtools()
+  historical <- distinct_bams(options$current_bam, options$historical_bam)
+  for (note in historical$notes) message("bam_seek_report.R: ", note)
   loaded <- load_variants(options$current_variants, options$historical_variants)
   variants <- loaded$variants
   skipped <- loaded$skipped
   write_reports(options$out_prefix, table_fields, function(output) {
-    bams <- c(options$current_bam, options$historical_bam)
+    bams <- c(options$current_bam, historical$bams)
     labels <- bam_labels(bams)
     samples <- lapply(seq_along(bams), function(index) {
       evaluate_bam(samtools, bams[index], labels[index], !is.null(options$current_bam) && index == 1L, variants, output,
@@ -1995,11 +1997,17 @@ usage <- paste(
   sep = "\n"
 )
 
-# The first two arguments that name one BAM file, also through a link or another spelling of its path.
-repeated_bams <- function(bams) {
-  files <- normalizePath(bams, mustWork = FALSE)
-  second <- which(duplicated(files))
-  if (length(second)) bams[c(match(files[second[1L]], files), second[1L])]
+# The historical BAMs to use, and a note on each one left out: the current BAM is only current, and a file
+# counts once, also through a link or another spelling of its path.
+distinct_bams <- function(current, historical) {
+  historical <- as.character(historical)
+  files <- normalizePath(historical, mustWork = FALSE)
+  is_current <- files %in% normalizePath(as.character(current), mustWork = FALSE)
+  again <- duplicated(files) & !is_current
+  notes <- character(length(historical))
+  notes[is_current] <- paste(historical[is_current], "is the current BAM, so it is not used as historical")
+  notes[again] <- paste(historical[again], "is listed more than once, so it is used once")
+  list(bams = historical[!is_current & !again], notes = notes[is_current | again])
 }
 
 parse_options <- function(args, variant_inputs = TRUE) {
@@ -2050,10 +2058,6 @@ parse_options <- function(args, variant_inputs = TRUE) {
   }
   if (is.null(options$out_prefix)) stop("--out-prefix is required")
   if (is.null(options$current_bam) && is.null(options$historical_bam)) stop("provide at least one BAM")
-  repeated <- repeated_bams(c(options$current_bam, options$historical_bam))
-  if (!is.null(repeated)) {
-    stop("give each BAM once, as current or historical; these are the same file: ", paste(repeated, collapse = " and "))
-  }
   if (variant_inputs && is.null(options$current_variants) && is.null(options$historical_variants)) {
     stop("provide at least one variant list")
   }
