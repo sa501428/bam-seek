@@ -397,7 +397,7 @@ right. Hover for the full path, or use By sample.
 - The same BAM listed twice as historical counts as two samples. See also item 8.
 
 
-FIXED AFTER 0.1.13
+FIXED IN 0.1.14
 
 Versions up to 0.1.13 have these errors. Items keep their numbers, so 9, 17, 25 and 31
 are missing above. Calculate results again for variants that 17, 25 or 31 describes.
